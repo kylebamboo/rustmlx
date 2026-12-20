@@ -126,7 +126,7 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
                 return Ok(vec![None; 4]);
             }
             let (qs, meta) = (&inputs[2], &inputs[3]);
-            let (e, n, k) = (qs.shape()[0], qs.shape()[1], qs.shape()[2] * fmt.per_word());
+            let (e, n, k) = (qs.shape()[0], qs.shape()[1], fmt.k_of_qs_row(qs.shape()[2]).ok_or_else(|| Error::InvalidArgument(format!("{fmt:?}: qs rows of {} words", qs.shape()[2])))?);
             let flat = |a: &Array| a.try_reshape(&[e * n, a.shape()[2]]);
             let w = Array::op(Prim::GgufDequantize(fmt), g.dtype(), vec![e * n, k], g.device(), vec![flat(qs)?, flat(meta)?])?;
             Ok(vec![Some(g.try_gather_matmul(&inputs[1], &w.try_reshape(&[e, n, k])?)?), None, None, None])

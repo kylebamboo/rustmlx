@@ -47,6 +47,26 @@ impl Default for Ia3Config {
     }
 }
 
+/// Training-CLI flags that configure only LoRA / DoRA adapters (IA³ has no rank, alpha, `lora_A`
+/// / `lora_B` pair, random init or dropout).
+const LORA_ONLY_CLI_FLAGS: [&str; 8] =
+    ["--rank", "--alpha", "--rslora", "--dropout", "--seed", "--rank-pattern", "--alpha-pattern", "--loraplus-lr-ratio"];
+
+/// Refuses explicitly passed adapter-creation flags that would be ignored: the LoRA-only flags
+/// with `--ia3`, and `--feedforward-modules` without it. `seen` holds every `--flag` the user passed.
+pub fn check_ia3_cli_flags<'a>(use_ia3: bool, seen: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let seen: Vec<&str> = seen.into_iter().collect();
+    if use_ia3 {
+        let bad: Vec<&str> = LORA_ONLY_CLI_FLAGS.into_iter().filter(|f| seen.contains(f)).collect();
+        if !bad.is_empty() {
+            return Err(Error::InvalidArgument(format!("{} configure LoRA adapters only and do not apply with --ia3", bad.join(", "))));
+        }
+    } else if seen.contains(&"--feedforward-modules") {
+        return Err(Error::InvalidArgument("--feedforward-modules configures IA3 adapters only: pass --ia3".into()));
+    }
+    Ok(())
+}
+
 impl Ia3Config {
     /// Recommended IA³ targets for `c`: `k_proj, v_proj, down_proj` (plus `in_proj_qkv, out_proj`
     /// on hybrid linear-attention layers) on dense/hybrid models, and `k_proj, v_proj, o_proj`
@@ -388,10 +408,12 @@ impl LoraAdapter {
     /// Construct a fresh IA³ adapter (`peft_type = "IA3"`; `ia3_l = 1.0_f32` when
     /// `config.init_ia3_weights == true`, leaving base model outputs 0-ULP bit-identical).
     pub fn new_ia3(model: &LlamaModel, config: Ia3Config) -> Result<LoraAdapter> {
+        model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("IA3 is not supported on --f32-residual models".into()));
         }
         let c = &model.config;
+        super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let dev = model.device;
         let init_val = if config.init_ia3_weights { 1.0f32 } else { 0.0f32 };
@@ -532,6 +554,7 @@ fn strip_ia3_suffix(rest: &str) -> Option<&str> {
 pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
     let ia3_cfg = Ia3Config::from_json(j)?;
     let c = &model.config;
+    super::config::refuse_gemma4_expert_targets(model, &ia3_cfg.target_modules)?;
     ia3_cfg.validate(c)?;
     let saved_kinds = saved::resolve(&ia3_cfg.modules_to_save, model)?;
     if !allow_saved && !saved_kinds.is_empty() {

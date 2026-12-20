@@ -9,6 +9,20 @@ commands that reproduce the measurements are in [QUANTIZE_MEASUREMENTS.md](QUANT
 
 `rustmlx::hf_to_gguf` converts `LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
 directories (dense, F16/BF16/F32 safetensors, byte-level BPE `tokenizer.json`) to F32/F16/BF16 GGUF.
+It also converts Mistral Small 4 (`Mistral4ForCausalLM`, or `Mistral3ForConditionalGeneration` with a
+`mistral4` `text_config`, vision tower dropped) to GGUF `mistral4`: `kv_b_proj` is split into the
+absorbed `attn_k_b` / `attn_v_b`, the stacked experts stay fused (`ffn_gate_up_exps`, `ffn_down_exps`),
+and `attention.temperature_scale` / `temperature_length` carry the Llama-4 query temperature (the
+reference converter omits them). FP8 checkpoints (`quantization_config`) are refused: convert from
+a bfloat16 export. The tiny random `tests/fixtures/mistral4_tiny` checks the result against
+transformers 5.x (logits agree to f32 round-off). `--pre pixtral` names the tokenizer's pre-tokenizer.
+It also converts `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM` and Qwen3.5
+(`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`, and their `ForConditionalGeneration` text configs)
+through `hf_to_gguf/hybrid_moe.rs` (2-D, v5 3-D and packed 3-D experts, zero-centred norms,
+`A_log`, value-head tiling); this page derives and measures the dense path. Those MoE and
+Qwen3.5 directories (including v5 fused float experts) also load directly in `LlamaModel::load`,
+and the `tests/quantize_ext` round-trip checks that the converted GGUF gives logits bit-identical
+to the directory on CPU and GPU (synthetic checkpoints).
 llama.cpp 1579b02 splits the converter into `convert_hf_to_gguf.py` plus `conversion/` (`base.py`,
 `llama.py`, `qwen.py`) and `gguf-py/gguf/` (`gguf_writer.py`, `vocab.py`, `metadata.py`,
 `utility.py`, `quants.py`, `tensor_mapping.py`). What it does for these architectures, and what we
@@ -42,6 +56,26 @@ reproduce:
   (biases) are F32; matrices take `--outtype`. BF16 sources go through f32 (exact); F16 output is
   numpy `astype(float16)` (round to nearest even, overflow to inf); BF16 output is
   `(n + 0x7fff + ((n >> 16) & 1)) >> 16` (round to nearest even). We refuse non-finite weights.
+- **Llama 3.1 `rope_type: "llama3"`** (`LlamaModel.generate_extra_tensors`, `llama.py` 311;
+  `hf_to_gguf::rope_freqs`): the converter writes no RoPE scaling key but generates
+  `rope_freqs.weight`, F32 `[head_dim / 2]`, as the **first** tensor (it is counted in
+  `general.size_label`). It computes in `torch.float32`: `freqs = 1 / base ** (arange(0, dim, 2) /
+  dim)`, `wavelen = 2π / freq`, then 1 below `orig / high_freq_factor`, `factor` above
+  `orig / low_freq_factor`, else `1 / ((1 - s) / factor + s)` with `s = (orig / wavelen - low) /
+  (high - low)`. Bit-exactness needs torch's own operations: a Python number divided by a tensor is
+  `t.reciprocal() * number`, `1 - t` is `rsub`, and the scalar-base `pow` is SLEEF 3.6
+  `Sleef_powf4_u10` (AdvSIMD, fused multiply-add) on arm64. libm `powf` and correctly rounded
+  powers each differ on about 2% of inputs, so we port SLEEF's `powf`. The port matched torch 2.16
+  on 6.5M inputs, and the factors match on 11 parameter sets, including Llama 3.1 and 3.2 1B/3B
+  (`tests/fixtures/llama3_rope_freqs.json`, `scripts/gen_llama3_rope_freqs_fixture.py`).
+  `factor`, `low_freq_factor`, `high_freq_factor` and `original_max_position_embeddings` are
+  required, as transformers 4.57 requires them. Each must be positive, with `high > low`.
+  `rope_type` or the older `type` must say `llama3`. We refuse other keys, a `rope_theta` that
+  differs from the top-level one, `rope_parameters` and `rope_scaling` that differ, and llama3 on
+  non-Llama architectures. A synthetic Llama 3.1 directory converts to a whole file
+  byte-identical to the reference converter's (llama.cpp tree of 2026-12-09, `--outtype f16`,
+  fingerprint patched). rustmlx loads such a GGUF: a plain `llama` file's `rope_freqs.weight` becomes
+  `Scaling::FreqDivisors` (llama.cpp's `freq_factors`; [FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)).
 - **llama Q/K permutation** (`LlamaModel.permute`, `llama.py` 176; applied in `modify_tensors` 267):
   `w.reshape(n_head, 2, rows/n_head/2, ...).swapaxes(1, 2)` for q (and its bias) with the head count
   and for k with the KV head count. Qwen2/Qwen3 are not permuted.
@@ -61,14 +95,22 @@ reproduce:
   `<unk>` token to the vocabulary.
 - **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
   `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
-  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2. We compute it with rustmlx's tokenizer.json
+  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35. We compute it with rustmlx's tokenizer.json
   implementation and a zero-dependency SHA-256. The converter's `tokenizer` is transformers'
   `AutoTokenizer`, which (4.57.6, `PreTrainedTokenizerFast.__init__`) rebuilds a **top-level**
   pre-tokenizer that has an `add_prefix_space` key with `tokenizer_config.json`'s
   `add_prefix_space` (default false; a non-boolean value makes the rebuild fail, which it ignores);
   a `Sequence` keeps its nested ByteLevel's flag. We apply the same override before hashing
-  (`dir_pre_tokenizer_hash`). `--pre llama-bpe|qwen2` (ours only) names the
+  (`dir_pre_tokenizer_hash`). `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral` (ours only) names the
   pre-tokenizer for a tokenizer whose fingerprint is not in the table (the converter refuses those).
+  When `tokenizer_config.json` names `tokenizer_class: LlamaTokenizerFast` (DeepSeek-R1-Distill-Qwen
+  does), transformers replaces tokenizer.json's post-processor with one that adds the bos
+  (`add_bos_token`, default true) and eos (`add_eos_token`, default false), so the fingerprint text
+  starts with the bos token; we apply the same template before hashing. That gives the reference
+  table's `deepseek-r1-qwen` hash (`b3f499bb4255…`), so DeepSeek-R1-Distill-Qwen is recognised
+  without `--pre`. Without that template it would hash as plain `qwen2`. Such a config whose
+  `unk_token` is missing, or not null and not in the vocabulary, is refused: transformers would add
+  a default `"<unk>"` token, which changes the vocabulary.
 - **`general.name` and friends** (`hf_to_gguf::metadata`, a port of gguf-py `metadata.py`
   `Metadata.load` / `apply_metadata_heuristic` / `get_model_id_components` / `id_to_title` /
   `set_gguf_meta_model`, and `base.py` `prepare_metadata`). First set wins:
@@ -122,13 +164,23 @@ reproduce:
   rule, word-size removal, trailing-version basename, the `/` count, key order, the Norway fix,
   card key priority, base-model repo URL, non-string entries, empty strings, the size-label
   fallback, canonicalised directory names) are all caught by that test.
-- **Refused**: other architectures, MoE, RoPE scaling (including llama3's generated `rope_freqs`
-  tensor), sentencepiece (`tokenizer.model`) or byte-fallback tokenizers, rerankers and
+- **Refused**: other architectures (e.g. Mistral, Mixtral, Phi-4, Gemma), RoPE scaling: a
+  non-null `rope_scaling` or `rope_parameters` with any key other than `rope_theta` and
+  `rope_type`/`type: "default"` (plus `partial_rotary_factor` and `mrope_*` on Qwen3.5;
+  `hybrid_moe::check_rope_config`), except Llama `rope_type: "llama3"` (above); sentencepiece (`tokenizer.model`) or byte-fallback tokenizers, rerankers and
   sentence-transformers directories, multimodal or quantised checkpoints, unknown tensors.
 
-`quantize --input <dir> --type q4_k_m` converts losslessly to a temporary GGUF next to the output
-(F16 if every matrix is F16, BF16 if every one is BF16, else F32) and quantises that; the result
-equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints.
+`quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
+F16, BF16 if every one is BF16, else F32) one tensor at a time as it is read from the
+memory-mapped shards (`gguf_quantize::HfSource`, a `QuantSource` like an opened GGUF file), with no
+intermediate file. The output is byte-identical to converting to a GGUF file and quantising that
+(test `quantize_hf_stream`: synthetic llama with permuted Q/K, Llama 3.1 `rope_freqs`, qwen2,
+qwen3 with mixed dtypes, Qwen3-MoE with v5 3-D experts, Qwen3.5 and Qwen3.5-MoE; K-quant mixes,
+pure, legacy, imatrix types, `--tensor-type` / `--output-tensor-type`; 1 and 3 threads); the result
+equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints. The
+measurements below were taken with `llama-quantize` 1.1.1 (historical). The pinned reference is now
+1.2.0, whose quantised files differ only in their 4-dimension tensor headers, and we now write those
+too ([QUANTIZE.md](QUANTIZE.md), Reference pin).
 
 ## Measurements
 
@@ -139,6 +191,7 @@ equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF1
 | synthetic llama (F16, untied, permuted Q/K, sampling config, chat template), qwen2 (BF16, tied, biases), qwen3 (F32 tied; BF16 untied) | `--outtype f16/bf16/f32` (fingerprint patched: synthetic tokenizers) | 12 / 12 whole files identical |
 | synthetic llama/qwen2/qwen3 with dashed names (`Qwen3-0.6B-Instruct-v2`, `Meta-Llama-3.1-8B-Instruct`, `tiny-7b-32k`, `Mixtral-8x7B-v0.1`, ...), Qwen3- and Llama-3.1-style model cards, base models, datasets and `_name_or_path` values | `--outtype f16` (fingerprint patched) | 8 / 8 whole files identical |
 | the f16 directory, `--type q4_k_m --imatrix` | `convert_hf_to_gguf.py` + `llama-quantize --imatrix` | whole file identical |
+| Qwen3.5-9B (BF16, 4 shards, 18.0 GB), `--type q4_k_m` | the earlier two-step path (temporary BF16 GGUF, then quantise) | whole file identical (5,681,018,240 bytes); peak extra disk 23.6 GB -> 5.6 GB (the 18.0 GB temporary file is gone); max RSS 18.9-25.0 GB -> 14.0 GB, peak footprint 12.3-12.7 GB both; 34.9 s -> 26.8 s wall, warm page cache, all cores |
 
 The real-weight directories were built from the F16 GGUF (no bf16 HF checkpoint of a supported
 architecture was on disk; the MLX one is 4-bit), so the f16 one is exactly those weights.

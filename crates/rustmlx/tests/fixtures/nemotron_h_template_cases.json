@@ -1,0 +1,748 @@
+{
+ "user": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "user_nothink": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ "system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "no_gen_prompt": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n"
+ },
+ "multi_turn": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "d <think>x</think> e"
+    },
+    {
+     "role": "user",
+     "content": "f"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think></think>d <think>x</think> e<|im_end|>\n<|im_start|>user\nf<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "reasoning_hist": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning_content": "because"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tools": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tools_system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Sys"
+    },
+    {
+     "role": "user",
+     "content": "Weather?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\nSys\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tool_call_hist": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "days": 3,
+         "extra": {
+          "a": [
+           1,
+           2
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "sunny"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=extra>\n{\"a\": [1, 2]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "two_calls_two_results": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "let me check",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": {}
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "pong"
+    },
+    {
+     "role": "tool",
+     "content": "rain"
+    },
+    {
+     "role": "assistant",
+     "content": "done"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>let me check\n<tool_call>\n<function=ping>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npong\n</tool_response>\n<tool_response>\nrain\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think></think>done<|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "call_reasoning_then_user": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "hmm",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "pong"
+    },
+    {
+     "role": "assistant",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "y"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npong\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>user\ny<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ "unicode": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "héllo ✓ 日本語"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nhéllo ✓ 日本語<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "truncate_off": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>t</think>b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "d"
+    }
+   ],
+   "add_generation_prompt": false,
+   "truncate_history_thinking": false,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>"
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think><think>t</think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think></think>d<|im_end|>\n"
+ },
+ "low_effort": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "low_effort": true
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc\n\n{reasoning effort: low}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "low_effort_nothink": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "low_effort": true,
+   "enable_thinking": false
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nc\n\n{reasoning effort: low}<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ "tool_call_multiline": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": {
+         "text": "line one\nline two"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "pong"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ]
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>\n<tool_call>\n<function=ping>\n<parameter=text>\nline one\nline two\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npong\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "reasoning_hist_kept": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b",
+     "reasoning_content": "because"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "truncate_history_thinking": false
+  },
+  "out": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\nbecause\n</think>\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "call_with_text_old": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>q</think>checking",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "pong"
+    },
+    {
+     "role": "assistant",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "y"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ]
+  },
+  "out": "<|im_start|>system\n\n\n# Tools\n<tools>\n[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}]\n</tools>\nTo call a tool, write <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call> with one parameter element per argument, on separate lines.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><think>q</think>checking\n<tool_call>\n<function=ping>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\npong\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>user\ny<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ }
+}

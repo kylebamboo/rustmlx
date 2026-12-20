@@ -129,6 +129,32 @@ In decode (T = 1), and in prefill with one head (H = 1, e.g. an MQA k), the `[1,
 transpose moves a size-1 axis: an alias view, so q/k-norm + RoPE is one dispatch per tensor. In prefill with
 H > 1 the transpose is a copy, and RoPE fuses with that copy instead.
 
+## GGUF and architecture-specific variants
+
+The tables and the rotation above are shared; these loaders choose the pair layout and adjust the
+inverse frequencies themselves:
+- **Interleaved pairs (`traditional = true`).** `llama` GGUF files store `attn_q` / `attn_k` rows in
+  interleaved order and are un-permuted on load to split-half ([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md) §1).
+  Three architectures keep the interleaved order and rotate pairs `(2i, 2i + 1)`: `llama4` on its
+  chunked RoPE layers ([FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md) §1.2; its NoPE layers skip RoPE),
+  `muse-glimmer` on its SWA layers ([FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md) §1.1;
+  global layers are NoPE), and the MLA decoders (`deepseek2` family, the `qk_rope_head_dim` part).
+- **Per-frequency divisors (`rope_freqs.weight`, F32 `[rotary_dim / 2]`).** Each f64 inverse frequency
+  is divided by `f64(rope_freqs[j])` before the tables are built: `llama4` on every RoPE layer
+  ([FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md) §1.1; entries must be finite and > 0), and `gemma4`
+  on its global layers only, split-half, with `+inf` mapping the frequency to `0.0`
+  ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.3 step 4; a per-layer `rope_freqs` on an SWA layer
+  is refused).
+  A plain `llama` GGUF (Llama 3.1+, written by our converter or `convert_hf_to_gguf.py`) with a global
+  `rope_freqs.weight` and no other scaling loads it as `Scaling::FreqDivisors` (split-half; entries
+  finite and > 0; per-layer or long/short factors, or another scaling on top, are refused). It runs in
+  every table site: forward, batch decode, KV shift, imatrix and taps. The divisors are the
+  converter's f32 factors, not HF's f64 llama3 formula. The smoothed-band inverse frequencies
+  therefore differ from a safetensors load by up to ~5e-7 relative. Logits match a safetensors load
+  bit for bit only when that load is given the same divisors
+  (`tests/hf_to_gguf.rs::llama31_gguf_loads_with_rope_freqs`).
+- **Separate bases.** `gemma4` and `muse-glimmer` read `rope.freq_base_swa` for their SWA layers.
+
 ## Evidence
 
 - `rustmlx/tests/rope.rs`: rotation GPU == CPU == `reference::rope::rotate` in f32/f16/bf16, both layouts,

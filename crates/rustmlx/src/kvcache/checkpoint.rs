@@ -54,6 +54,8 @@ pub(crate) struct Checkpoint {
 #[derive(Clone)]
 pub(crate) struct KvPrefixSnapshot {
     len: usize,
+    /// multi-axis RoPE positions of rows `0 .. len` (empty: text-only)
+    mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
     linear: super::NewLinear,
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
@@ -107,6 +109,8 @@ impl KvSharedPrefix {
         }
         let mut out = self.clone();
         out.snap.len = prefix_len;
+        let rows = &out.snap.mm_pos[..out.snap.mm_pos.len().min(prefix_len)];
+        out.snap.mm_pos = if rows.iter().enumerate().all(|(i, p)| *p == [i as u32; 3]) { Default::default() } else { std::sync::Arc::new(rows.to_vec()) };
         Some(out)
     }
 
@@ -269,6 +273,7 @@ impl KvCache {
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
         self.len = ck.len;
+        self.mm_trim();
         self.linear = ck.linear;
         self.qwen4_ple_conv = ck.qwen4_ple_conv;
         self.qwen4_prev_tokens = ck.qwen4_prev_tokens;
@@ -435,6 +440,28 @@ impl KvCache {
         Ok(())
     }
 
+    /// Empty a pure-attention cache without evaluating anything it holds (after a failed forward
+    /// whose graph must not run again): every store and captured residual is dropped, the length is
+    /// 0 and a poisoned cache is usable again (nothing of the inconsistent state is left).
+    pub(crate) fn forget_stateless(&mut self) -> Result<()> {
+        if self.has_recurrent_state() {
+            return Err(Error::Unsupported("forget_stateless requires a pure-attention cache without recurrent state".into()));
+        }
+        self.layers.iter_mut().for_each(|l| *l = None);
+        self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
+        self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
+        self.mla_kv.iter_mut().for_each(|l| *l = None);
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
+        self.qwen4_capture_res_hc = false;
+        self.qwen4_last_res_hc = None;
+        self.poisoned = false;
+        self.reserve = 0;
+        self.len = 0;
+        self.mm_trim();
+        Ok(())
+    }
+
     /// Rewind a pure-attention full-mode [`KvCache`] to an arbitrary `prefix_len <= self.len` in O(1).
     pub fn truncate_stateless(&mut self, prefix_len: usize) -> Result<()> {
         if self.has_recurrent_state() {
@@ -443,6 +470,7 @@ impl KvCache {
         self.verify_prefix_stores(prefix_len)?;
         crate::eval(&self.arrays())?;
         if prefix_len == 0 {
+            self.reserve = 0;
             self.layers.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
@@ -451,6 +479,7 @@ impl KvCache {
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.len = prefix_len;
+        self.mm_trim();
         Ok(())
     }
 
@@ -471,6 +500,9 @@ impl KvCache {
         tokens: &[u32],
     ) -> Result<Array> {
         self.spec_steps = None;
+        if model.nemotron_h.is_some() {
+            return Err(Error::Unsupported("speculative verification is not supported on Nemotron-H models (no per-step Mamba2 state snapshots)".into()));
+        }
         if let Some(c) = self.config.chunk()
             && tokens.len() > c
         {
@@ -479,8 +511,8 @@ impl KvCache {
                 tokens.len()
             )));
         }
-        self.capture_spec_steps =
-            tokens.len() > 1 && (model.config.hybrid.is_some() || model.qwen4.is_some());
+        self.capture_spec_steps = tokens.len() > 1
+            && (model.config.hybrid.is_some() || model.qwen4.is_some() || model.glm5.is_some());
         let res = model.forward(tokens, self, false);
         self.capture_spec_steps = false;
         res
@@ -533,6 +565,7 @@ impl KvCache {
             self.qwen4_prev_tokens = steps.qwen4_prev_tokens[idx].clone();
         }
         self.len = keep;
+        self.mm_trim();
         Ok(())
     }
 
@@ -544,6 +577,7 @@ impl KvCache {
         crate::eval(&self.arrays())?;
         Ok(KvPrefixSnapshot {
             len: self.len,
+            mm_pos: self.mm_prefix(self.len),
             linear: self.linear.clone(),
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
@@ -561,6 +595,7 @@ impl KvCache {
         self.verify_prefix_stores(snap.len)?;
         crate::eval(&self.arrays())?;
         if snap.len == 0 {
+            self.reserve = 0;
             self.layers.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
             self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
@@ -573,6 +608,8 @@ impl KvCache {
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.len = snap.len;
+        self.mm_pos = snap.mm_pos.clone();
+        self.mm_trim();
         Ok(())
     }
 
@@ -622,6 +659,7 @@ impl KvCache {
             mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: KvPrefixSnapshot {
                 len: prefix_len,
+                mm_pos: self.mm_prefix(prefix_len),
                 linear: vec![None; n],
                 qwen4_ple_conv: vec![None; n],
                 qwen4_prev_tokens: Vec::new(),
@@ -640,6 +678,7 @@ impl KvCache {
             return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
         }
         self.poisoned = false;
+        self.reserve = 0;
         self.layers = shared.layers.clone();
         self.qwen4_idx_k = shared.qwen4_idx_k.clone();
         self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
@@ -651,6 +690,8 @@ impl KvCache {
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.len = shared.snap.len;
+        self.mm_pos = shared.snap.mm_pos.clone();
+        self.mm_trim();
         Ok(())
     }
 }

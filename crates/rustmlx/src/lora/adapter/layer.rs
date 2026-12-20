@@ -7,7 +7,10 @@ use crate::lora::ia3::{self, Ia3State};
 use crate::random::Key;
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+/// The inference `-B` cache: `(B's node, -B)` (see [`LoraLayer::neg_b`]).
+type NegBCache = Option<(Weak<crate::array::Node>, Array)>;
 
 /// Domain-separation mask for dropout RNG seed (distinct from A initialisation).
 const DROPOUT_SEED_MASK: u64 = 0x4452_4F50_4F55_5400;
@@ -61,7 +64,10 @@ pub struct LoraLayer {
     pub(in crate::lora) slot: Option<DropoutSlot>,
     pub(in crate::lora) dora: Option<DoraState>,
     pub(in crate::lora) ia3: Option<Ia3State>,
-    neg_b_cache: Arc<Mutex<Option<(usize, Array)>>>,
+    /// `(B's node, -B)`: a `Weak` (not B's bare address) identifies B, and while held keeps
+    /// that address from being handed to a new `B` (an address key served a dropped `B`'s
+    /// `-B` once the allocator reused it); it does not keep B's storage alive.
+    neg_b_cache: Arc<Mutex<NegBCache>>,
 }
 
 impl LoraLayer {
@@ -86,24 +92,24 @@ impl LoraLayer {
     }
 
     /// `-B`: during inference (`!grad::is_tracing()`) when `self.b` is a ready weight leaf,
-    /// caches the `Array` keyed by `self.b.ptr_id()` so `neg(B)` evaluates once on the first
-    /// forward and is reused (`State::Ready`) on every subsequent token (eliminating hundreds of
-    /// MiB/tok of 3-D MoE expert negations). Reassigning `self.b` changes `ptr_id()` and
-    /// invalidates automatically; during `vjp` tracing, emits a live `Unary(Neg)` node.
+    /// caches the `Array` keyed by a `Weak` to `self.b`'s node so `neg(B)` evaluates once on the
+    /// first forward and is reused (`State::Ready`) on every subsequent token (eliminating
+    /// hundreds of MiB/tok of 3-D MoE expert negations). Reassigning `self.b` invalidates it
+    /// (the `Weak` pins the old node's address, so a new `B` can never match it); during `vjp`
+    /// tracing, emits a live `Unary(Neg)` node.
     pub(in crate::lora) fn neg_b(&self) -> Result<Array> {
         if crate::grad::is_tracing() || self.b.storage().is_none() {
             return self.b.try_neg();
         }
-        let id = self.b.ptr_id() as usize;
         if let Ok(g) = self.neg_b_cache.lock()
-            && let Some((cached_id, arr)) = g.as_ref()
-            && *cached_id == id
+            && let Some((cached_b, arr)) = g.as_ref()
+            && std::ptr::eq(cached_b.as_ptr(), self.b.ptr_id())
         {
             return Ok(arr.clone());
         }
         let nb = self.b.try_neg()?;
         if let Ok(mut g) = self.neg_b_cache.lock() {
-            *g = Some((id, nb.clone()));
+            *g = Some((Arc::downgrade(&self.b.0), nb.clone()));
         }
         Ok(nb)
     }

@@ -24,10 +24,10 @@ inline float4 t1_moe_qmv_load4(device const T* X, long base, uint off, long cs, 
 template <uint W_PER_SEG>
 static inline void t1_moe_load_seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
     if (W_PER_SEG == 4u) {
-        const uint4 v = *reinterpret_cast<device const uint4*>(QS + qbase);
+        const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
         out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
     } else if (W_PER_SEG == 2u) {
-        const uint2 v = *reinterpret_cast<device const uint2*>(QS + qbase);
+        const packed_uint2 v = *reinterpret_cast<device const packed_uint2*>(QS + qbase);
         out[0] = v.x; out[1] = v.y;
     } else {
         out[0] = QS[qbase];
@@ -70,8 +70,7 @@ template <typename T, typename F>
     const long x_row = P.x_off + long(tok) * P.x_ts + long(slot) * P.x_js;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const ulong words_per_row = ulong(P.k / F::PER);
-    const ulong e_col_base = ulong(e) * P.n;
+    const ulong e_col_base = ulong(e) * t1_gg_exp_rows(P, P.n);
 
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
@@ -84,8 +83,8 @@ template <typename T, typename F>
         const uint k0 = seg << 4;
         const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
         const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
-        const ulong qbase0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-        const ulong qbase1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+        const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
         uint ws0[W_PER_SEG], ws1[W_PER_SEG];
         t1_moe_load_seg_words<W_PER_SEG>(QS, qbase0, ws0);
         if (has1) t1_moe_load_seg_words<W_PER_SEG>(QS, qbase1, ws1);
@@ -157,8 +156,7 @@ template <typename T, typename F>
     const long x_row = P.x_off + long(tok) * P.x_ts + long(slot) * P.x_js;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const ulong words_per_row = ulong(P.k / F::PER);
-    const ulong e_col_base = ulong(e) * P.n;
+    const ulong e_col_base = ulong(e) * t1_gg_exp_rows(P, P.n);
 
     float acc_g[NR];
     float acc_u[NR];
@@ -177,8 +175,8 @@ template <typename T, typename F>
         const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
         const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
         const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-        const ulong qbase0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-        const ulong qbase1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+        const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+        const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
         uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
         t1_moe_load_seg_words<W_PER_SEG>(G_QS, qbase0, wgs0);
         t1_moe_load_seg_words<W_PER_SEG>(U_QS, qbase0, wus0);
@@ -265,3 +263,4 @@ RX_T1_MOE_QMV_FMT(iq2_xs, T1GgufIQ2XS)
 RX_T1_MOE_QMV_FMT(iq2_s, T1GgufIQ2S)
 RX_T1_MOE_QMV_FMT(iq3_xxs, T1GgufIQ3XXS)
 RX_T1_MOE_QMV_FMT(iq3_s, T1GgufIQ3S)
+RX_T1_MOE_QMV_FMT(mxfp4, T1GgufMXFP4)

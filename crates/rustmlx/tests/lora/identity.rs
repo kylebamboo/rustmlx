@@ -80,3 +80,30 @@ fn stacked_and_separate_projections_agree_with_adapters() {
         assert_eq!(logits(&fused, &TOKENS), logits(&sep, &TOKENS), "{k:?}: stacked != separate");
     }
 }
+
+/// The inference cache of `-B` follows `B` itself, never `B`'s address: replace `B` many times,
+/// each new `B` built right after the previous one is dropped, so the allocator hands its
+/// address straight back (a cache keyed by the bare address then served the dropped `B`'s `-B`:
+/// a training step after a forward with the old `B` ran on stale weights, which made
+/// moe_lora's GGUF GPU == CPU check fail under load). Every forward must use the current `B`.
+#[test]
+fn neg_b_cache_never_serves_a_dropped_b() {
+    let (n_out, n_in, r) = (4, 8, 2);
+    let mut rng = Rng::new(17);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut vals = |n: usize| (0..n).map(|_| rng.uniform(-1.0, 1.0)).collect::<Vec<f32>>();
+        let (a, x, b0) = (vals(r * n_in), vals(2 * n_in), vals(n_out * r));
+        let xa = Array::from_slice(&x, &[2, n_in], dev).unwrap();
+        let base = Array::scalar(0.0, dev).unwrap().broadcast_to(&[2, n_out]).contiguous();
+        let mut layer = LoraLayer::new(Array::from_slice(&a, &[r, n_in], dev).unwrap(), Array::from_slice(&b0, &[n_out, r], dev).unwrap(), 1.0);
+        for i in 0..64 {
+            layer.apply(&xa, &base).unwrap().eval().unwrap(); // caches -B of the current B
+            let placeholder = Array::scalar(0.0, dev).unwrap();
+            drop(std::mem::replace(&mut layer.b, placeholder));
+            let b_new = vals(n_out * r);
+            layer.b = Array::from_slice(&b_new, &[n_out, r], dev).unwrap();
+            let want = LoraLayer::new(layer.a.clone(), layer.b.clone(), 1.0).apply(&xa, &base).unwrap();
+            assert_eq!(bits(&layer.apply(&xa, &base).unwrap()), bits(&want), "{dev:?} replacement {i}: the forward used a stale -B");
+        }
+    }
+}

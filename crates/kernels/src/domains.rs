@@ -73,7 +73,7 @@ impl Domain {
         } else if name.starts_with("t1_mhc_") || name.starts_with("t1_kda_") {
             return Domain::FastGlm5;
         }
-        let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s"]
+        let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s", "_mxfp4", "_iq1_s", "_iq1_m", "_tq1_0", "_tq2_0"]
             .iter()
             .any(|s| name.contains(s));
         if is_iq23 && (name.starts_with("gguf_") || name.starts_with("gather_gguf_")) {
@@ -92,7 +92,7 @@ impl Domain {
             Domain::MlaAttn
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
-        } else if name.starts_with("gdr_") || name.starts_with("gdn_") || name.starts_with("hc_") {
+        } else if name.starts_with("gdr_") || name.starts_with("mamba2_") || name.starts_with("gdn_") || name.starts_with("hc_") {
             Domain::LinearAttn
         } else if name.starts_with("attention_") || name.starts_with("attn_") || name.starts_with("kv_") {
             Domain::AttnKv
@@ -149,7 +149,7 @@ impl Domain {
             ),
             Domain::LinearAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
-                &["linear_attention.metal", "gdn_decode.metal", "linear_attention_grad.metal"],
+                &["linear_attention.metal", "gdn_decode.metal", "linear_attention_grad.metal", "mamba2.metal"],
             ),
             Domain::QuantAffine => (
                 &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal"],
@@ -189,24 +189,24 @@ impl Domain {
                     "moe.metal",
                     "gguf_moe.metal",
                 ],
-                &["gguf_iq3.metal", "gguf_iq2.metal", "gguf_iq2s.metal"],
+                &["gguf_iq3.metal", "gguf_iq2.metal", "gguf_iq2s.metal", "gguf_fp4.metal", "gguf_iq1.metal"],
             ),
             Domain::Probe => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
                 &["probe.metal"],
             ),
-            Domain::FastDense => (&[], &["dense_matmul_t1.metal"]),
+            Domain::FastDense => (&[], &["dense_matmul_t1.metal", "dense_mv_t1.metal"]),
             Domain::FastGguf => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal"],
-                &["gguf_mm_t1.metal", "gguf_qmv_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal"],
+                &["gguf_mm_t1.metal", "gguf_qmv_t1.metal", "gguf_q4k_t1.metal", "gguf_q5k_t1.metal", "gguf_q6k_t1.metal", "gguf_q40_t1.metal"],
             ),
             Domain::FastMoe => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal"],
                 &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal"],
             ),
             Domain::FastAttn => (
                 &[],
-                &["flash_attn_t1.metal", "flash_attn_mla_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal", "shortconv_t1.metal", "mla_attn_t1.metal", "mla_prefill_t1.metal"],
+                &["flash_attn_t1.metal", "flash_attn_mla_t1.metal", "flash_decode_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal", "shortconv_t1.metal", "norm_t1.metal", "mla_attn_t1.metal", "mla_prefill_t1.metal", "mla_decode_mm_t1.metal"],
             ),
             Domain::MlaAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],

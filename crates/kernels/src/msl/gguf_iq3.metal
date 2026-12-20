@@ -15,7 +15,7 @@
 // Every factor is exact in f32 (<= 21 significant bits; nonzero values >= 2^-24, never
 // subnormal; grid magnitudes strictly positive, so inf * 0 never occurs).
 
-// llama.cpp iq3xxs_grid[256]: 4 x uint8 magnitudes {4, 12, 20, 28, 36, 44, 52, 62} per u32
+// GGUF reference iq3xxs_grid[256]: 4 x uint8 magnitudes {4, 12, 20, 28, 36, 44, 52, 62} per u32
 constant uint RX_IQ3XXS_GRID[256] = {
     0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
     0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
@@ -51,7 +51,7 @@ constant uint RX_IQ3XXS_GRID[256] = {
     0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
 };
 
-// llama.cpp iq3s_grid[512]: 4 x uint8 magnitudes {1, 3, 5, 7, 9, 11, 13, 15} per u32
+// GGUF reference iq3s_grid[512]: 4 x uint8 magnitudes {1, 3, 5, 7, 9, 11, 13, 15} per u32
 constant uint RX_IQ3S_GRID[512] = {
     0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
     0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
@@ -119,7 +119,7 @@ constant uint RX_IQ3S_GRID[512] = {
     0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
 };
 
-// llama.cpp ksigns_iq2xs[s7] (s7 in 0..128): bit 7 restores even popcount across all 8 bits.
+// GGUF reference ksigns_iq2xs[s7] (s7 in 0..128): bit 7 restores even popcount across all 8 bits.
 static inline uint rx_ksigns_iq2xs(uint s7) {
     return s7 | ((uint(popcount(s7)) & 1u) << 7);
 }

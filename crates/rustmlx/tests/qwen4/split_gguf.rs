@@ -183,8 +183,7 @@ fn write_synth_qwen4_split(dir: &Path, stem: &str) -> SynthSplit {
 
 #[test]
 fn qwen4exp_split_gguf_inference_chunked_prefill_and_expert_qlora_gpu_eq_cpu() {
-    let dir = std::env::temp_dir().join(format!("rustmlx-qwen4-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-qwen4", "e2e");
     let SynthSplit { p1, .. } = write_synth_qwen4_split(&dir, "q4");
 
     let g_gpu = Gguf::open(&p1, Device::Gpu).unwrap();
@@ -297,8 +296,7 @@ fn qwen4exp_split_gguf_inference_chunked_prefill_and_expert_qlora_gpu_eq_cpu() {
 
 #[test]
 fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
-    let dir = std::env::temp_dir().join(format!("rustmlx-qwen4-err-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-qwen4", "err");
     let SynthSplit { md1, s1_ts, s2_ts, .. } = write_synth_qwen4_split(&dir, "base");
 
     // Missing any required hc_*, indexer.*, or ple_* tensor in shard 1 is refused naming the missing tensor

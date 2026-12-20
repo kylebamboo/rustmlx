@@ -1,4 +1,4 @@
-//! Synthetic Qwen3.5 (`qwen35`) GGUF files, converted as llama.cpp's converter does (A_log ->
+//! Synthetic Qwen3.5 (`qwen35`) GGUF files, converted as the GGUF reference's converter does (A_log ->
 //! -exp, conv squeezed, norms + 1, value heads tiled), == the Hugging Face checkpoint loaded
 //! from safetensors: logits bit for bit on GPU and CPU.
 
@@ -77,7 +77,7 @@ pub(crate) fn hybrid_config_hd(hd: usize, factor: f64) -> String {
 }
 
 /// Tiled value-head order along `axis` (0 rows, 1 columns) from `start`, heads of `hd`:
-/// stored head `r * HK + g` = Hugging Face head `g * (HV / HK) + r` (llama.cpp's
+/// stored head `r * HK + g` = Hugging Face head `g * (HV / HK) + r` (the GGUF reference's
 /// `_reorder_v_heads`).
 fn tile(v: &[f32], shape: &[usize], axis: usize, start: usize, hd: usize) -> Vec<f32> {
     let (rows, cols) = (shape[0], v.len() / shape[0]);
@@ -92,20 +92,20 @@ fn tile(v: &[f32], shape: &[usize], axis: usize, start: usize, hd: usize) -> Vec
     out
 }
 
-/// The GGUF conversion of llama.cpp's `Qwen3_5TextModel` (every value f32 first): norms other
+/// The GGUF conversion of the GGUF reference's `Qwen3_5TextModel` (every value f32 first): norms other
 /// than the gated one + 1, `ssm_a = -exp(A_log)` (here with the owned exp, as our safetensors
 /// path computes it), conv squeezed to [C, K] (F32), 1-D tensors F32, value heads tiled;
 /// matrices in `mat`.
-/// `stacked`: the layout of llama.cpp 1579b02's converter: `attn_qkv_gate` = [qkv | z] and
+/// `stacked`: the layout of GGUF reference 1579b02's converter: `attn_qkv_gate` = [qkv | z] and
 /// `ssm_beta_alpha` = [b | a] stacked by rows, `attention.recurrent_layers`, and an MTP block
 /// appended (`nextn_predict_layers` 1, block_count + 1).
-pub(crate) fn hybrid_to_gguf_layout(s: &Synth, mat: GgmlType, rope_dims: Option<usize>, stacked: bool, tag: &str) -> PathBuf {
+pub(crate) fn hybrid_to_gguf_layout(s: &Synth, mat: GgmlType, rope_dims: Option<usize>, stacked: bool, tag: &str) -> TmpPath {
     hybrid_to_gguf_with(s, mat, &[], rope_dims, stacked, tag)
 }
 
 /// As [`hybrid_to_gguf_layout`], with per-tensor type overrides (GGUF name -> type), as
-/// llama.cpp's per-tensor quantisation overrides and dynamic quants produce.
-pub(crate) fn hybrid_to_gguf_with(s: &Synth, mat: GgmlType, over: &[(&str, GgmlType)], rope_dims: Option<usize>, stacked: bool, tag: &str) -> PathBuf {
+/// the GGUF reference's per-tensor quantisation overrides and dynamic quants produce.
+pub(crate) fn hybrid_to_gguf_with(s: &Synth, mat: GgmlType, over: &[(&str, GgmlType)], rope_dims: Option<usize>, stacked: bool, tag: &str) -> TmpPath {
     let a = "qwen35";
     let mut md = base_md(a, LAYERS + usize::from(stacked), D, I);
     // the attention head size of the checkpoint (its q_norm)
@@ -171,8 +171,8 @@ pub(crate) fn hybrid_to_gguf_with(s: &Synth, mat: GgmlType, over: &[(&str, GgmlT
     write_gguf(&md, ts.iter().map(|(g, v, sh, ty)| gt(g, v, sh, *ty)).collect(), tag)
 }
 
-/// The older (llama.cpp 312cf03) layout: one tensor per projection.
-pub(crate) fn hybrid_to_gguf(s: &Synth, mat: GgmlType, rope_dims: Option<usize>, tag: &str) -> PathBuf {
+/// The older (GGUF reference 312cf03) layout: one tensor per projection.
+pub(crate) fn hybrid_to_gguf(s: &Synth, mat: GgmlType, rope_dims: Option<usize>, tag: &str) -> TmpPath {
     hybrid_to_gguf_layout(s, mat, rope_dims, false, tag)
 }
 
@@ -433,8 +433,7 @@ fn qwen35moe_split_gguf_inference_and_expert_qlora_gpu_eq_cpu() {
         gts.push(gt(&g, &v, &shape, ty));
     }
 
-    let dir = std::env::temp_dir().join(format!("rustmlx-q35moe-split-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-q35moe", "split");
     let write_at = |path: &std::path::Path, m: &[(String, Value)], slice: &[GTensor]| {
         let specs = slice.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
         let f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
@@ -464,7 +463,12 @@ fn qwen35moe_split_gguf_inference_and_expert_qlora_gpu_eq_cpu() {
     for dev in [Device::Gpu, Device::Cpu] {
         let g = Gguf::open(&shard1, dev).unwrap();
         assert_eq!((g.shard_count(), g.tensors().len()), (2, gts.len()));
+        assert_eq!(g.released_bytes(), 0);
         let mut m = g.load_model().unwrap();
+        // every block-quantised tensor's file pages, in both shards, are released once repacked
+        let quantised: usize = g.tensors().iter().filter(|t| t.ty.dtype().is_none()).map(|t| t.nbytes).sum();
+        assert!(quantised > 0);
+        assert_eq!(g.released_bytes(), quantised, "{dev:?}: quantised bytes released across shards");
         assert!(m.config.moe.as_ref().unwrap().norm_topk_prob);
         assert_eq!(logits(&m, &toks), base_logits, "{dev:?}: split qwen35moe != single");
         let mut cache = m.new_cache();

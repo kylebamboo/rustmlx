@@ -4,6 +4,10 @@
 //! deduplication, and long-context relative-sink attention regression tests
 //! (`docs/FP_CONTRACT_INKLING2.md`).
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::alloc;
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -11,7 +15,7 @@ use rustmlx::inkling2::try_rel_sink_attention;
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::lora::{LoraAdapter, LoraConfig};
 use rustmlx::{Array, BinaryOp, Device, Dtype, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -193,26 +197,16 @@ fn write_large_q8_inkling_gguf(path: &Path) -> usize {
     std::fs::metadata(path).unwrap().len() as usize
 }
 
-struct TempFile(PathBuf);
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 #[test]
 fn q8_inkling2_detaches_file_image_and_deduplicates_weight_bytes() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempFile(std::env::temp_dir().join(format!(
-        "rustmlx_inkling2_detach_{}_{}.gguf",
-        std::process::id(),
-        alloc::host_time()
-    )));
-    let file_len = write_large_q8_inkling_gguf(&tmp.0);
+    let tmp = TmpPath::new("rustmlx_inkling2", "detach.gguf");
+    let file_len = write_large_q8_inkling_gguf(&tmp);
     assert!(file_len > 3 * 1024 * 1024, "expected >= 3 MiB synthetic Q8_0 GGUF, got {file_len}");
 
     let before = alloc::live_bytes();
-    let gguf = Gguf::open(&tmp.0, Device::Gpu)?;
+    let gguf = Gguf::open(&tmp, Device::Gpu)?;
     let with_mmap = alloc::live_bytes();
     assert!(
         (with_mmap - before) as usize >= file_len,
@@ -427,14 +421,10 @@ fn rel_sink_attention_gpu_eq_cpu_eq_oracle_vjp_and_mutations() -> Result<()> {
     // 4. End-to-end looped Inkling 2 model past 256 tokens (`270 > 256` and `>> swa_w = 8`):
     //    cacheless == one-shot == chunked (`chunk = 64`) == 1-by-1 decode (F32 KV), plus default
     //    16-bit BF16 KV GPU == CPU.
-    let tmp = TempFile(std::env::temp_dir().join(format!(
-        "rustmlx_inkling2_long_e2e_{}_{}.gguf",
-        std::process::id(),
-        alloc::host_time()
-    )));
-    let _ = write_large_q8_inkling_gguf(&tmp.0);
-    let mg = Gguf::open(&tmp.0, Device::Gpu)?.load_model()?;
-    let mc = Gguf::open(&tmp.0, Device::Cpu)?.load_model()?;
+    let tmp = TmpPath::new("rustmlx_inkling2", "long_e2e.gguf");
+    let _ = write_large_q8_inkling_gguf(&tmp);
+    let mg = Gguf::open(&tmp, Device::Gpu)?.load_model()?;
+    let mc = Gguf::open(&tmp, Device::Cpu)?.load_model()?;
     let seq: Vec<u32> = (0..270u32).map(|i| (i * 7 + 3) % 45).collect();
 
     let uncached = mg.logits_from_hidden(&mg.hidden_states(&seq)?)?.try_slice(0, 269, 270)?.to_bits()?;

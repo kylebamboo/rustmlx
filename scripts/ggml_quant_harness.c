@@ -1,5 +1,5 @@
-// Dev harness for the GGUF encoder agreement test (crates/reference/tests/gguf_quant_llama.rs):
-// drives the installed llama.cpp ggml-base library's own quantisers directly.
+// Dev harness for the GGUF encoder agreement test (crates/reference/tests/gguf_quant_reference.rs):
+// drives the installed GGUF reference ggml-base library's own quantisers directly.
 //
 // Build (Homebrew ggml):
 //   cc -O2 -o /tmp/ggml_quant_harness scripts/ggml_quant_harness.c \
@@ -12,7 +12,7 @@
 //   ggml_quant_harness <q8_0|q4_0|q5_0|q5_1|q3_K|q4_K|q5_K|q6_K> in out weights n_per_row
 //                                                 the same through `quantize_<type>(src, dst, nrow, n_per_row,
 //                                                 quant_weights)` with the n_per_row f32 importance weights in
-//                                                 `weights` (one per column, as llama-quantize passes an imatrix):
+//                                                 `weights` (one per column, as the reference quantiser passes an imatrix):
 //                                                 the weighted `quantize_row_*_impl` path
 #include <stdint.h>
 #include <stdio.h>

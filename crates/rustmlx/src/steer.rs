@@ -5,8 +5,11 @@
 //! so T2 (GPU == CPU bit-exact), fusion invariance, and reverse-mode autodiff hold by
 //! construction with zero new Metal kernels or `Prim` variants.
 
+mod cvec;
 mod procrustes;
 mod tap;
+
+pub use cvec::load_control_vectors;
 
 pub use procrustes::{FitAudit, ProcrustesMap};
 pub use reference::procrustes::{
@@ -17,6 +20,44 @@ use crate::{Array, BinaryOp, Device, Dtype, Error, Result};
 
 /// Safetensors schema version written by [`ProcrustesMap::save`].
 pub const FORMAT_VERSION: &str = "1";
+
+/// FNV-1a over little-endian bytes (stable across builds, unlike `DefaultHasher`).
+struct Fnv(u64);
+
+impl Fnv {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn array(&mut self, a: &Array) -> Result<()> {
+        self.u64(a.ndim() as u64);
+        for &d in a.shape() {
+            self.u64(d as u64);
+        }
+        for v in a.to_vec()? {
+            self.bytes(&v.to_bits().to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn opt_array(&mut self, a: Option<&Array>) -> Result<()> {
+        self.u64(u64::from(a.is_some()));
+        a.map_or(Ok(()), |a| self.array(a))
+    }
+
+    fn op(&mut self, tag: u64, alpha: f32, a: &Array) -> Result<()> {
+        self.u64(tag);
+        self.u64(u64::from(alpha.to_bits()));
+        self.array(a)
+    }
+}
 
 fn inv(msg: impl Into<String>) -> Error {
     Error::InvalidArgument(msg.into())
@@ -91,6 +132,44 @@ impl ResidualSteer {
     /// Compose multiple per-layer [`ResidualSteer`] hooks into one [`LlamaModel::steer`] attachment.
     pub fn multi(hooks: Vec<ResidualSteer>) -> Result<Self> {
         Self::new(0, PositionTarget::All, SteerOp::Multi(hooks))
+    }
+
+    /// A stable 64-bit FNV-1a digest of this hook: layers, positions, ops, scalars and every
+    /// array's shape and values. Steering changes every hidden state after its layer, so this is
+    /// part of the identity of persisted KV (slot files, the disk prompt cache).
+    pub fn content_digest(&self) -> Result<u64> {
+        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        self.digest_into(&mut h)?;
+        Ok(h.0)
+    }
+
+    fn digest_into(&self, h: &mut Fnv) -> Result<()> {
+        h.u64(self.layer as u64);
+        h.bytes(format!("{:?}", self.position).as_bytes());
+        match &self.op {
+            SteerOp::Transform { map } => {
+                h.u64(0);
+                for d in [map.d_in(), map.d_out(), map.rank()] {
+                    h.u64(d as u64);
+                }
+                h.u64(u64::from(map.scale().to_bits()));
+                for a in [map.r(), map.u(), map.v(), map.mu_x(), map.mu_y()] {
+                    h.opt_array(a)?;
+                }
+            }
+            SteerOp::BlendTarget { target, alpha } => h.op(1, *alpha, target)?,
+            SteerOp::ProjectOut { dir, alpha } => h.op(2, *alpha, dir)?,
+            SteerOp::ProjectOutSubspace { basis, alpha } => h.op(3, *alpha, basis)?,
+            SteerOp::AddDirection { dir, alpha } => h.op(4, *alpha, dir)?,
+            SteerOp::Multi(hooks) => {
+                h.u64(5);
+                h.u64(hooks.len() as u64);
+                for k in hooks {
+                    k.digest_into(h)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validate position bounds, finiteness, and basic target metadata (no GPU sync).

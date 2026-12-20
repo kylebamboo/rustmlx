@@ -5,6 +5,10 @@
 //! and across runs), gradients against a hand-written graph and finite differences, the
 //! loss against a host oracle, PEFT save/load round trips and malformed adapters.
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::grad::value_and_grad;

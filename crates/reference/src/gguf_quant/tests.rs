@@ -26,7 +26,7 @@ fn constants() {
     }
 }
 
-/// The two candidate-grid sites that llama.cpp's build fuses give the same iscale numerators
+/// The two candidate-grid sites that the GGUF reference's build fuses give the same iscale numerators
 /// fused or not, for every grid index: unfusing them is an equivalent form, not a mutant
 /// (it survives every byte-level test, as this predicts).
 #[test]
@@ -56,9 +56,12 @@ fn zero_rows_are_zero_bytes() {
         }
         assert_eq!(q(fmt, &vec![0.0; k]), zero, "{fmt:?}");
         assert!(dequant(fmt, &zero, k).iter().all(|&v| v == 0.0), "{fmt:?}");
-        // -0 and subnormals (read as zero, DAZ) too
+        // -0 alone is zero too
+        assert_eq!(q(fmt, &vec![-0.0; k]), q(fmt, &vec![0.0; k]), "{fmt:?}");
+        // subnormals are kept (IEEE, as llama.cpp computes): they quantise without error; their
+        // bytes are llama.cpp's (ignored tests/gguf_quant_reference.rs::subnormal_rows_match_ggml)
         let tiny: Vec<f32> = (0..k).map(|i| if i % 2 == 0 { -0.0 } else { f32::from_bits(1 + i as u32) * if i % 4 == 1 { -1.0 } else { 1.0 } }).collect();
-        assert_eq!(q(fmt, &tiny), q(fmt, &vec![0.0; k]), "{fmt:?}");
+        assert!(quantize(fmt, &tiny, None).is_ok(), "{fmt:?}");
     }
 }
 
@@ -182,7 +185,7 @@ fn weights_for(x: &[f32], seed: u64) -> Vec<f32> {
     (0..x.len()).map(|i| col[i % 256]).collect()
 }
 
-/// Q8_0 ignores weights; Q6_K with the weights `x^2` is the unweighted Q6_K (llama.cpp's
+/// Q8_0 ignores weights; Q6_K with the weights `x^2` is the unweighted Q6_K (the GGUF reference's
 /// `make_qx_quants` uses `x*x` exactly when it has no weights).
 #[test]
 fn weights_identities() {
@@ -199,7 +202,8 @@ fn weights_identities() {
 
 /// Subnormal weights read as zero (DAZ), as subnormal inputs do.
 #[test]
-fn subnormal_weights_read_as_zero() {
+/// Subnormal weights are kept (IEEE) but negligible next to the normal ones here.
+fn subnormal_weights_are_negligible() {
     let x = rows(19, 4);
     let mut w = weights_for(&x, 3);
     let mut wz = w.clone();
@@ -399,5 +403,73 @@ fn grid(fmt: GgufFormat, blk: &[u8], j: usize) -> (f64, f64) {
         let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]])) as f64;
         let s = d * (blk[192 + j] as i8) as f64;
         (s, -32.0 * s)
+    }
+}
+
+#[test]
+fn mxfp4_round_trip() {
+    use crate::gguf::KVALUES_MXFP4;
+    let fmt = GgufFormat::MXFP4;
+    // exactly representable rows (E2M1 * 2^s, amax 6 * 2^s) survive bit-exactly
+    for s in [-20i32, -3, 0, 5, 40] {
+        let mut row: Vec<f32> = (0..64).map(|i| KVALUES_MXFP4[(i * 7) % 16] as f32 * 0.5 * 2f32.powi(s)).collect();
+        row[3] = 6.0 * 2f32.powi(s);
+        row[35] = -6.0 * 2f32.powi(s);
+        let raw = quantize(fmt, &row, None).unwrap();
+        assert_eq!(raw.len(), 2 * 17);
+        let p = repack(fmt, &raw, 1, 64).unwrap();
+        for (k, &x) in row.iter().enumerate() {
+            assert_eq!(dequant_f32(fmt, &p, 64, 0, k), x, "s {s} k {k}");
+        }
+    }
+    // random rows: every value decodes to its nearest grid point of the block's scale, and the
+    // relative RMS error is that of a 4-bit float grid
+    let mut r = Rng::new(0x3f4);
+    let row: Vec<f32> = (0..32 * 64).map(|_| r.uniform(-1.0, 1.0) * 2f32.powi((r.next_u32() % 9) as i32 - 4)).collect();
+    let raw = quantize(fmt, &row, None).unwrap();
+    let p = repack(fmt, &raw, 1, row.len()).unwrap();
+    let (mut num, mut den) = (0f64, 0f64);
+    for (k, &x) in row.iter().enumerate() {
+        let w = dequant_f32(fmt, &p, row.len(), 0, k);
+        let d = f32::from_bits(crate::gguf::e8m0_to_f32_half_bits(raw[17 * (k / 32)])) as f64;
+        let best = KVALUES_MXFP4.iter().map(|&q| (q as f64 * d - x as f64).abs()).fold(f64::INFINITY, f64::min);
+        assert_eq!((w as f64 - x as f64).abs(), best, "k {k}");
+        num += (w as f64 - x as f64).powi(2);
+        den += (x as f64).powi(2);
+    }
+    // (the OCP shared exponent floor(log2(amax)) - 2 clips magnitudes in [6, 8) * 2^s to 6 * 2^s)
+    assert!((num / den).sqrt() < 0.16, "relative RMS {}", (num / den).sqrt());
+    assert_eq!(quantize(fmt, &[0.0; 32], None).unwrap()[0], 0, "all-zero block: e = 0");
+    assert!(quantize(fmt, &[1.0; 31], None).is_err());
+}
+
+/// `quantize_mxfp4` == the GGUF reference's `ggml_quantize_chunk(GGML_TYPE_MXFP4, ...)` (Homebrew
+/// ggml 1.3.0, run once offline on these values): FNV-1a of the block bytes.
+#[test]
+fn mxfp4_matches_pinned_reference_quantize() {
+    let x: Vec<f32> = (0..32 * 256).map(|i: i64| (((i * 7919) % 2001 - 1000) as f64 / 37.0 * 2f64.powi(((i / 32) % 9 - 4) as i32)) as f32).collect();
+    let raw = quantize(GgufFormat::MXFP4, &x, None).unwrap();
+    let h = raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    assert_eq!((raw.len(), h), (4352, 0xca9b_b33e_b7be_46c6));
+}
+
+/// Q4_1 and Q5_1 == the GGUF reference's `ggml_quantize_chunk` (Homebrew ggml 1.3.0, run once
+/// offline on these values; weighted: one imatrix row repeated for the 8 rows): FNV-1a of the bytes.
+#[test]
+fn q4_1_and_q5_1_match_pinned_reference_quantize() {
+    let (nr, npr) = (8usize, 256usize);
+    let x: Vec<f32> = (0..(nr * npr) as i64).map(|i| (((i * 7919) % 2001 - 1000) as f64 / 37.0 * 2f64.powi(((i / 32) % 9 - 4) as i32)) as f32).collect();
+    let w: Vec<f32> = (0..npr).map(|j| (1.0 + ((j * 31) % 17) as f64 / 8.0) as f32).collect();
+    let fnv = |raw: &[u8]| raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    for (fmt, plain, weighted) in [
+        (GgufFormat::Q4_1, 0x075c_4a69_9e94_3baau64, 0xb034_8a80_2b6c_229du64),
+        (GgufFormat::Q5_1, 0x7d8f_9fc9_d8dd_6c1f, 0x370e_53a0_0e17_7923),
+    ] {
+        assert_eq!(fnv(&quantize(fmt, &x, None).unwrap()), plain, "{fmt:?} plain");
+        let mut raw = Vec::new();
+        for row in x.chunks(npr) {
+            raw.extend(quantize(fmt, row, Some(&w)).unwrap());
+        }
+        assert_eq!(fnv(&raw), weighted, "{fmt:?} weighted");
     }
 }

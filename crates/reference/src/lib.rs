@@ -22,6 +22,7 @@ pub mod inkling2;
 pub mod kvcache;
 pub mod linalg;
 pub mod linear_attention;
+pub mod mamba2;
 pub mod math;
 pub mod mla;
 pub mod moe;

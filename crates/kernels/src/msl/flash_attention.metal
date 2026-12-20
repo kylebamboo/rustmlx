@@ -2,7 +2,7 @@
 // pinned in docs/FP_CONTRACT.md, "Flash attention (opt-in)": blocks of RX_FL_B keys (one
 // simdgroup lane per key), segments of RX_FL_S keys, an online softmax per segment in block
 // order, then segment partials merged in ascending order. Layouts as attention.metal (q/o
-// [B, H, Tq, D] row-major; k/v [B, Hkv, Tk, D] rows contiguous, heads kv_hs apart; D <= 256).
+// [B, H, Tq, D] row-major; k/v [B, Hkv, Tk, D] rows contiguous, heads kv_hs apart; D <= 512).
 //
 // Decode body (rx_fl_body; the tiled prefill is below). A threadgroup (RX_FL_NT = 128 threads) owns
 // up to R rows of one (b, kv head) GQA group (row r = g * Tq + i: query head hk * G + g,
@@ -11,7 +11,7 @@
 //      K row read feeds R dot chains);
 //   2. one simdgroup per row: per block, max / skip / rescale / exp / butterfly sum
 //      (steps 2.1-2.7, 2.9), then the segment merge coefficients (step 3);
-//   3. thread t owns dims t (and t + 128) of every row: the block chains of step 2.8 (one V
+//   3. thread t owns dims t + 128 c (c < DC) of every row: the block chains of step 2.8 (one V
 //      read feeds R value chains), then step 3.
 // Decode writes each segment's (m, l, o) as exact f32 partials and `flash_combine` merges
 // them (or, with one segment, applies the merge itself).
@@ -34,6 +34,8 @@
 #define RX_FL_NB (RX_FL_S / RX_FL_B)
 #define RX_FL_NT 128u  // = RX_FL_S: one key per thread
 #define RX_FL_SG (RX_FL_NT / RX_SIMD)
+// threadgroup q row width for DC = ceil(D / 128) dims per thread (DC 1, 2: 256; DC 4: 512)
+#define RX_FL_QW(DC) ((DC) > 2u ? 128u * (DC) : 256u)
 #define RX_FL_SKIP 0xffffffffu  // al[r][blk] bits of a skipped block (never an exp result:
                                 // rx_exp returns the canonical NaN 0x7fc00000)
 
@@ -131,7 +133,8 @@ struct RxFlQ8 {
     }
 };
 
-// R rows per threadgroup; DC = ceil(D / 128) output dims per thread (dims t and t + 128).
+// R rows per threadgroup; DC output dims per thread (dims t + 128 c, c < DC; DC 1, 2 or 4:
+// D <= 512, docs/FP_CONTRACT_FLASH_KV.md "Head dims above 256").
 // Thread t owns key js + t of every segment (scores of all R rows: one K row read feeds R
 // dot chains) and dims t + 128 c (all R rows: one V read feeds R value chains).
 template <typename T, typename KS, uint R, uint DC>
@@ -139,7 +142,7 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename K
                        device const typename KS::elem* V, device typename T::bits* O, device float* part,
                        constant RxAttnParams& P, constant RxFlashParams& F,
                        uint seg_lo, uint seg_hi, uint pslot, uint chunk, uint bz, uint t,
-                       threadgroup float (*qs)[256], threadgroup float (*ps)[RX_FL_S],
+                       threadgroup float (*qs)[RX_FL_QW(DC)], threadgroup float (*ps)[RX_FL_S],
                        threadgroup float (*al)[RX_FL_NB], threadgroup float* mg, threadgroup uint* rw) {
     // mg per row: [0] merge a, [1] merge c, [2] merge skip (0/1), [3] L, [4] segment m, [5] segment l
     constexpr uint KR = (R + RX_FL_SG - 1) / RX_FL_SG; // rows per simdgroup (rows sg + 4k)
@@ -330,8 +333,8 @@ static void rx_fl_body(device const typename T::bits* Q, device const typename K
     #undef RX_FL_POS
 }
 
-#define RX_FL_TG_MEM(R)                         \
-    threadgroup float qs[R][256];               \
+#define RX_FL_TG_MEM(R, DC)                     \
+    threadgroup float qs[R][RX_FL_QW(DC)];      \
     threadgroup float ps[R][RX_FL_S];           \
     threadgroup float al[R][RX_FL_NB];          \
     threadgroup float mg[R * 6];                \
@@ -351,7 +354,7 @@ template <typename T, typename KS, uint R, uint DC>
                              device float*               part [[buffer(6)]],
                              uint3 tg [[threadgroup_position_in_grid]],
                              uint3 lt [[thread_position_in_threadgroup]]) {
-    RX_FL_TG_MEM(R)
+    RX_FL_TG_MEM(R, DC)
     const uint seg = tg.x < F.nsk ? tg.x : F.wseg + (tg.x - F.nsk);
     rx_fl_body<T, KS, R, DC>(Q, K, V, O, part, P, F, seg, seg + 1, tg.x, tg.y, tg.z, lt.x, qs, ps, al, mg, rw);
 }
@@ -402,7 +405,11 @@ template <typename T>
     RX_INST_FLASH_RD(TN, Q, T, KS, 4, 1)   \
     RX_INST_FLASH_RD(TN, Q, T, KS, 4, 2)   \
     RX_INST_FLASH_RD(TN, Q, T, KS, 8, 1)   \
-    RX_INST_FLASH_RD(TN, Q, T, KS, 8, 2)
+    RX_INST_FLASH_RD(TN, Q, T, KS, 8, 2)   \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 1, 4)   \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 2, 4)   \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 4, 4)   \
+    RX_INST_FLASH_RD(TN, Q, T, KS, 8, 4)
 #define RX_INST_FLASH_DEC(TN, T)                        \
     RX_INST_FLASH_DEC_KS(TN, "", T, RxFlDense<T>)       \
     RX_INST_FLASH_DEC_KS(TN, "_q8", T, RxFlQ8<T>)       \

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Nodes per window of the level sort: bounds how far a node moves from its depth-first
 /// position (and so how many extra intermediates are live at once). Qwen3 0.6B decode
-/// (ROADMAP, "Performance analysis"): 500 barriers per token without the sort, 419 with
+/// (docs/PERFORMANCE.md, "Performance analysis"): 500 barriers per token without the sort, 419 with
 /// windows of 64, 417-418 with 256 or 4096 (same speed), so 64.
 const LEVEL_WINDOW: usize = 64;
 

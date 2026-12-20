@@ -6,7 +6,9 @@
 //! `layer_output_scale`, and `lm_head` + `final_logit_softcapping`) across `[1, M_tot, D]` so
 //! every model weight is read **once** across all `B` slots, while running heterogeneous 5:1 SWA /
 //! global `k_eq_v` attention (`D = 256 / 512`) independently at each slot's arbitrary context offset
-//! (`0-ULP` identical to `B` independent `forward()` calls under `ExecMode::Exact`).
+//! (`0-ULP` identical to `B` independent `forward()` calls under `ExecMode::Exact`). The active LoRA
+//! adapter (shared by every slot of the call) adapts `q/k/v/o` and the dense MLP as in the
+//! single-slot forward.
 
 use super::{Gemma4Extra, geglu, run_gemma4_moe};
 use crate::kvcache::KvCache;
@@ -125,6 +127,9 @@ pub(crate) fn forward_batch_tokens_selected(
     };
 
     // Post-embedding sqrt(D) scaling (docs/FP_CONTRACT_GEMMA4.md §2.2)
+    if flat_tokens.iter().any(|&t| crate::vision::media::is_media(t)) {
+        return Err(Error::Unsupported("Gemma 4 image tokens run in the single-sequence forward (non-causal image block)".into()));
+    }
     let emb = model.embed.forward(&flat_tokens, dev)?.try_reshape(&[1, m_tot, c.hidden_size])?;
     let dt = emb.dtype();
     let sqrt_d = reference::ops::sqrt(c.hidden_size as f32);
@@ -144,17 +149,20 @@ pub(crate) fn forward_batch_tokens_selected(
         let Mixer::Attention(a) = &layer.mixer else {
             return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
         };
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+        use crate::lora::Module as M;
         let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
         let h_in = layer.input_norm.forward(&x)?;
 
         let (yq, yk, yv) = if gl.has_v_proj {
-            let qkv = a.qkv.forward_with(&h_in, mm)?;
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else {
                 return Err(Error::Internal("SWA qkv yields three outputs".into()));
             };
             (yq.clone(), yk.clone(), yv.clone())
         } else {
-            let qk = a.qkv.forward_with(&h_in, mm)?;
+            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
             let [yq, yk] = qk.as_slice() else {
                 return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
             };
@@ -233,7 +241,7 @@ pub(crate) fn forward_batch_tokens_selected(
             let o_refs: Vec<&Array> = slot_outs.iter().collect();
             Array::try_concatenate(&o_refs, 1)?
         };
-        let yo = a.o.forward_with(&o, mm)?;
+        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
         let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
 
         // Batched dense GeGLU branch (Block.mlp)
@@ -241,16 +249,19 @@ pub(crate) fn forward_batch_tokens_selected(
             return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
         };
         let h_mlp = layer.post_attn_norm.forward(&u)?;
-        let act_mlp = if let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)? {
+        let act_mlp = if lora(M::Gate).is_none()
+            && lora(M::Up).is_none()
+            && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
+        {
             fused
         } else {
-            let gu = mlp.gate_up.forward_with(&h_mlp, mm)?;
+            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
             let [yg, yu] = gu.as_slice() else {
                 return Err(Error::Internal("gate_up yields two outputs".into()));
             };
             geglu(yg, yu)?
         };
-        let yd_mlp = mlp.down.forward_with(&act_mlp, mm)?;
+        let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
 
         // Batched parallel MoE branch (reads router + expert weights once across all M_tot tokens)
         let y_ffn = match &gl.moe {

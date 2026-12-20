@@ -191,6 +191,7 @@ impl LoraAdapter {
     }
 
     fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
+        model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
         }
@@ -202,6 +203,7 @@ impl LoraAdapter {
         }
         let config = LoraConfig::from_json(&parsed_json)?;
         let c = &model.config;
+        super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
         if !allow_saved && !saved_kinds.is_empty() {

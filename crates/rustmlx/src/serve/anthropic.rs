@@ -1,13 +1,15 @@
 //! Anthropic Messages API (`POST /v1/messages` and `POST /v1/messages/count_tokens`) for
 //! drop-in compatibility with Anthropic SDKs, Claude Code, and IDE agents.
 
-use super::chat::{ChatMessage, json_quote};
+use super::chat::json_quote;
+#[cfg(test)]
+use super::chat::ChatMessage;
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_sse, write_json};
 use super::params::parse_gen_opts;
 use super::parse_json_body;
 use super::tools::{
-    ToolChoice, ToolDef, ToolFamily, compile_tool_grammar, serialize_json,
+    ToolChoice, ToolDef, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
 };
 use crate::grammar::cached_compile_json_schema;
 use crate::json::Json;
@@ -120,206 +122,9 @@ fn parse_anthropic_tools(
     Ok((tools, choice))
 }
 
-fn parse_anthropic_messages(
-    root: &Json,
-    family: ToolFamily,
-) -> std::result::Result<(Vec<ChatMessage>, bool), (u16, &'static str, String)> {
-    let bad = |m: String| (400u16, "invalid_request_error", m);
-    let mut out = Vec::new();
-
-    // Top-level `"system"` (string or array of `{type:"text", text, cache_control}`)
-    if let Some(sys) = root.get("system").filter(|v| !v.is_null()) {
-        match sys {
-            Json::String(s) if !s.is_empty() => out.push(ChatMessage {
-                role: "system".into(),
-                content: s.clone(),
-                reasoning: String::new(),
-                cache_prefix_bytes: None,
-            }),
-            Json::Array(parts) => {
-                let mut text = String::new();
-                let mut cache_at = None;
-                for p in parts {
-                    let ty = p.get("type").and_then(Json::as_str).unwrap_or("text");
-                    if ty != "text" {
-                        return Err(bad(format!("unsupported system block type {ty:?}")));
-                    }
-                    if let Some(t) = p.get("text").and_then(Json::as_str) {
-                        text.push_str(t);
-                    }
-                    if p.get("cache_control").is_some_and(|v| !v.is_null()) {
-                        cache_at = Some(text.len());
-                    }
-                }
-                if !text.is_empty() {
-                    out.push(ChatMessage {
-                        role: "system".into(),
-                        content: text,
-                        reasoning: String::new(),
-                        cache_prefix_bytes: cache_at,
-                    });
-                }
-            }
-            Json::String(_) => {}
-            _ => return Err(bad("\"system\" must be a string or array of text blocks".into())),
-        }
-    }
-
-    let Some(msgs) = root.get("messages").and_then(Json::as_array) else {
-        return Err(bad("missing array \"messages\" field".into()));
-    };
-    if msgs.is_empty() {
-        return Err(bad("\"messages\" array must not be empty".into()));
-    }
-
-    for (idx, item) in msgs.iter().enumerate() {
-        let Some(role) = item.get("role").and_then(Json::as_str) else {
-            return Err(bad(format!("messages[{idx}] missing string \"role\"")));
-        };
-        if role != "user" && role != "assistant" {
-            return Err(bad(format!(
-                "messages[{idx}] unsupported Anthropic role {role:?} (expected \"user\" or \"assistant\")"
-            )));
-        }
-        match item.get("content") {
-            Some(Json::String(s)) => {
-                let cache_at = item
-                    .get("cache_control")
-                    .is_some_and(|v| !v.is_null())
-                    .then_some(s.len());
-                out.push(ChatMessage {
-                    role: role.to_string(),
-                    content: s.clone(),
-                    reasoning: String::new(),
-                    cache_prefix_bytes: cache_at,
-                });
-            }
-            Some(Json::Array(blocks)) => {
-                if blocks.is_empty() {
-                    return Err(bad(format!("messages[{idx}].content array must not be empty")));
-                }
-                let mut text = String::new();
-                let mut reasoning = String::new();
-                let mut cache_at = None;
-                let mut tool_results: Vec<String> = Vec::new();
-
-                for b in blocks {
-                    let bty = b.get("type").and_then(Json::as_str).unwrap_or("text");
-                    match bty {
-                        "text" => {
-                            if let Some(t) = b.get("text").and_then(Json::as_str) {
-                                text.push_str(t);
-                            }
-                            if b.get("cache_control").is_some_and(|v| !v.is_null()) {
-                                cache_at = Some(text.len());
-                            }
-                        }
-                        "thinking" => {
-                            if let Some(th) = b.get("thinking").and_then(Json::as_str) {
-                                reasoning.push_str(th);
-                            }
-                        }
-                        "redacted_thinking" => {}
-                        "tool_use" => {
-                            let name = b.get("name").and_then(Json::as_str).unwrap_or("tool");
-                            let input_json = b
-                                .get("input")
-                                .map(serialize_json)
-                                .unwrap_or_else(|| "{}".into());
-                            if !text.is_empty() && !text.ends_with('\n') {
-                                text.push('\n');
-                            }
-                            match family {
-                                ToolFamily::QwenJson => {
-                                    text.push_str(&format!(
-                                        "<tool_call>\n{{\"name\": {}, \"arguments\": {}}}\n</tool_call>",
-                                        json_quote(name),
-                                        input_json
-                                    ));
-                                }
-                                ToolFamily::Qwen4Xml => {
-                                    text.push_str(&format!("<tool_call>\n<function={name}>\n"));
-                                    if let Some(Json::Object(kvs)) = b.get("input") {
-                                        for (k, v) in kvs {
-                                            let vt = match v {
-                                                Json::String(s) => s.clone(),
-                                                other => serialize_json(other),
-                                            };
-                                            text.push_str(&format!(
-                                                "<parameter={k}>\n{vt}\n</parameter>\n"
-                                            ));
-                                        }
-                                    }
-                                    text.push_str("</function>\n</tool_call>");
-                                }
-                                ToolFamily::LlamaPythonTag => {
-                                    text.push_str(&format!(
-                                        "<|python_tag|>{{\"name\": {}, \"parameters\": {}}}",
-                                        json_quote(name),
-                                        input_json
-                                    ));
-                                }
-                            }
-                        }
-                        "tool_result" => {
-                            let res_txt = match b.get("content") {
-                                Some(Json::String(s)) => s.clone(),
-                                Some(Json::Array(sub)) => {
-                                    let mut acc = String::new();
-                                    for sp in sub {
-                                        if let Some(t) = sp.get("text").and_then(Json::as_str) {
-                                            acc.push_str(t);
-                                        }
-                                    }
-                                    acc
-                                }
-                                Some(other) => serialize_json(other),
-                                None => String::new(),
-                            };
-                            tool_results.push(res_txt);
-                        }
-                        other => {
-                            return Err(bad(format!(
-                                "unsupported Anthropic content block type {other:?}"
-                            )));
-                        }
-                    }
-                }
-
-                for tr in tool_results {
-                    out.push(ChatMessage {
-                        role: "tool".into(),
-                        content: tr,
-                        reasoning: String::new(),
-                        cache_prefix_bytes: None,
-                    });
-                }
-                if !text.is_empty() || !reasoning.is_empty() || out.is_empty() {
-                    out.push(ChatMessage {
-                        role: role.to_string(),
-                        content: text,
-                        reasoning,
-                        cache_prefix_bytes: cache_at,
-                    });
-                }
-            }
-            _ => {
-                return Err(bad(format!(
-                    "messages[{idx}].content must be a string or array of content blocks"
-                )));
-            }
-        }
-    }
-
-    // Anthropic `thinking: {"type": "disabled"}` vs `"enabled"`
-    let disable_thinking = match root.get("thinking").and_then(|t| t.get("type")).and_then(Json::as_str) {
-        Some("disabled") => true,
-        Some("enabled") => false,
-        _ => super::chat::thinking_disabled(root),
-    };
-    Ok((out, disable_thinking))
-}
-
+/// Anthropic `stop_reason` for an engine `finish_reason`: a turn cut by the token budget is
+/// `max_tokens` even when it carried calls; `tool_calls` (a turn that ended on its own with calls)
+/// is `tool_use`.
 fn map_stop_reason(finish_reason: &str) -> &'static str {
     match finish_reason {
         "tool_calls" => "tool_use",
@@ -339,11 +144,18 @@ pub fn handle_count_tokens(
     let root = parse_json_body(req)?;
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
-    let (msgs, disable_think) = parse_anthropic_messages(&root, family)?;
-    let enc = sched
+    let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
+    let (msgs, extras, disable_think, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let root = match sched.vision() {
+        Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
+        _ => root,
+    };
+    let mut enc = sched
         .chat_render
-        .encode_anthropic_request(tok, &root, &msgs, &tools, &choice, family, disable_think)
+        .encode_anthropic_request(tok, &root, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let files = media.map(|m| m.files).unwrap_or_default();
+    super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let body = format!("{{\"input_tokens\":{}}}", enc.tokens.len());
     let _ = write_json(stream, 200, &body);
     Ok(())
@@ -381,30 +193,37 @@ pub fn handle_messages(
 
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
-    let (msgs, disable_think) = parse_anthropic_messages(&root, family)?;
-    let enc = sched
+    let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
+    let (msgs, extras, disable_think, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let root = match sched.vision() {
+        Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
+        _ => root,
+    };
+    let mut enc = sched
         .chat_render
-        .encode_anthropic_request(tok, &root, &msgs, &tools, &choice, family, disable_think)
+        .encode_anthropic_request(tok, &root, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
-
-    if enc.tokens.len() >= sched.ctx_size {
-        return Err((
-            400,
-            "invalid_request_error",
-            format!(
-                "prompt length ({} tokens) exceeds server ctx_size ({})",
-                enc.tokens.len(),
-                sched.ctx_size
-            ),
-        ));
+    let files = media.map(|m| m.files).unwrap_or_default();
+    let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let n_prompt = enc.tokens.len();
+    enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
+        (400, "invalid_request_error", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
+    })?;
+    if !images.is_empty() && enc.tokens.len() != n_prompt {
+        return Err((400, "invalid_request_error", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),
-        None => compile_tool_grammar(&tools, &choice, family)
+        None => compile_tool_grammar_with(
+            &tools,
+            &choice,
+            family,
+            parse_parallel_tool_calls(&root).unwrap_or(family.default_parallel()),
+        )
             .map_err(|e| (400, "invalid_request_error", e.to_string()))?,
     };
 
-    let max_new = opts.max_tokens.min(sched.ctx_size - enc.tokens.len());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
     let req_id = sched.alloc_req_id();
     let msg_id = format!("msg_rx_{req_id}");
@@ -419,10 +238,11 @@ pub fn handle_messages(
     let prompt_len = enc.tokens.len();
 
     sched
-        .enqueue(GenerationJob {
+        .try_enqueue(GenerationJob {
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
+            history_calls: enc.history_calls,
             explicit_prefix_len,
             cache_prompt: opts.cache_prompt,
             stream: opts.stream,
@@ -441,10 +261,21 @@ pub fn handle_messages(
             } else {
                 None
             },
+            ext: Default::default(),
+            lora: opts.lora,
+            media: images,
             cancelled: Arc::clone(&cancelled),
             tx,
         })
-        .map_err(|e| (529, "overloaded_error", e.to_string()))?;
+        .map_err(|e| match e {
+            super::engine::EnqueueError::QueueFull { limit } => (
+                429,
+                "rate_limit_error",
+                format!("model request queue is full (limit={limit})"),
+            ),
+            super::engine::EnqueueError::Shutdown => (529, "overloaded_error", "server is shutting down".into()),
+            super::engine::EnqueueError::Internal(m) => (500, "api_error", m),
+        })?;
 
     let id_q = json_quote(&msg_id);
     let model_q = json_quote(&model_name);
@@ -491,6 +322,7 @@ pub fn handle_messages(
                     reasoning,
                     content,
                     tool_calls,
+                    ..
                 } => {
                     if !reasoning.is_empty() {
                         if cur_block.map(|(_, k)| k) != Some("thinking") {
@@ -661,11 +493,7 @@ pub fn handle_messages(
                             json_quote(&tc.name)
                         ));
                     }
-                    let sr = if !tool_calls.is_empty() {
-                        "tool_use"
-                    } else {
-                        map_stop_reason(finish_reason)
-                    };
+                    let sr = map_stop_reason(finish_reason);
                     let body = format!(
                         "{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[{}],\"stop_reason\":{},\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_tokens},\"cache_read_input_tokens\":{reused_tokens},\"output_tokens\":{completion_tokens}}}}}",
                         blocks.join(","),
@@ -682,3 +510,9 @@ pub fn handle_messages(
         Err((500, "api_error", "scheduler channel closed unexpectedly".into()))
     }
 }
+
+mod parse;
+use parse::parse_anthropic_messages;
+
+#[cfg(test)]
+mod tests;

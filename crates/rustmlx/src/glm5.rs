@@ -11,6 +11,7 @@
 pub mod kpool;
 pub mod mhc_t1;
 pub mod model;
+pub mod mtp;
 pub use kpool::{
     DSA_INVALID_IDX, GLM5_DEFAULT_INDEX_KPOOL, dsa_select_topk_kpool, index_kpool_compress,
 };
@@ -18,6 +19,7 @@ pub use mhc_t1::{
     T1_MHC_MAX_STREAMS, kda_recurrence_mode, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode,
 };
 pub use model::{Glm5Config, Glm5Extra, Glm5LayerKind};
+pub use mtp::{GLM5_MTP_DEFAULT_K, Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm, Glm5MtpState};
 
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 

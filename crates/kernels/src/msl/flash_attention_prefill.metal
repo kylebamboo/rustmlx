@@ -14,18 +14,22 @@
 // sliding window lets any row see to the last one at or before the last row's position (the others
 // have m = -inf for every row: step 3 skips them). Every chain keeps the definition's order, so the
 // bits equal the decode schedule's and the reference's for any tile.
-// Sweeps on M3 Ultra (Tq 2048 at depth 0 / 32k / 64k, H 32 / Hkv 8 / D 128; ROADMAP, "Flash
+// Sweeps on M3 Ultra (Tq 2048 at depth 0 / 32k / 64k, H 32 / Hkv 8 / D 128; PERFORMANCE.md, "Flash
 // attention (opt-in)"): bf16 is fastest with 256 threads (2 rows x 4 dims per value thread), f32
 // with 128 (4 rows x 4 dims; 256 threads were 17% slower than the earlier 8-row schedule there);
 // 32 or 8 rows, 64 threads, 32- or 128-key chunks, 8 or 16 rows per score thread were slower;
 // vector K/V loads (vec4: same, vec2: slower) and a max_total_threads_per_threadgroup bound
-// changed nothing. Threadgroup tiles are plain float arrays written one element per thread: a
+// changed nothing. Head dims 257..512 (DC = 4, DP = 512) take R = 8 rows and one 128-key chunk
+// per segment (RX_FT_R_WIDE, RX_FT_KC_WIDE): 16 rows of 512 dims would need 32 KiB of q tile
+// alone, the threadgroup memory limit (docs/FP_CONTRACT_FLASH_KV.md "Head dims above 256"). Threadgroup tiles are plain float arrays written one element per thread: a
 // float4-typed tile written per component by different threads compiles to a 16-byte
 // read-modify-write and loses updates.
 #define RX_FT_NT 256      // threads; f32 Q and K/V with D <= 128: RX_FT_NT_F32
 #define RX_FT_NT_F32 128
 #define RX_FT_R 16
 #define RX_FT_KC 64u
+#define RX_FT_R_WIDE 8
+#define RX_FT_KC_WIDE 128u
 
 #define RX_FT_TG_MEM(R, DP, KC)  \
     threadgroup float qs[R][DP]; \
@@ -276,19 +280,20 @@ static void rx_ft_body(device const typename T::bits* Q, device const typename K
     uint2 tg [[threadgroup_position_in_grid]],                  \
     uint2 lt [[thread_position_in_threadgroup]]
 
-template <typename T, typename KS, uint DC, uint NT>
+template <typename T, typename KS, uint R, uint DC, uint NT, uint KC>
 [[kernel]] void flash_prefill(RX_FT_ARGS) {
-    RX_FT_TG_MEM(RX_FT_R, 128u * DC, RX_FT_KC)
-    rx_ft_body<T, KS, RX_FT_R, DC, NT, RX_FT_KC>(Q, K, V, O, P, F, tg, lt, qs, ps, al, mg, rw);
+    RX_FT_TG_MEM(R, 128u * DC, KC)
+    rx_ft_body<T, KS, R, DC, NT, KC>(Q, K, V, O, P, F, tg, lt, qs, ps, al, mg, rw);
 }
 
 
-// Prefill instantiations: flash_prefill{,_q8}_r16_t{128,256}_d{1,2}_{dt}.
+// Prefill instantiations: flash_prefill{,_q8}_r16_t{128,256}_d{1,2}_{dt}, flash_prefill{,_q8}_r8_t256_d4_{dt}.
 #define RX_FT_STR2(x) #x
 #define RX_FT_STR(x) RX_FT_STR2(x)
 #define RX_INST_FLASH_PRE_KS(TN, Q, T, KS, NT1) \
-    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, 1, NT1) \
-    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, 2, RX_FT_NT)
+    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, RX_FT_R, 1, NT1, RX_FT_KC) \
+    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, RX_FT_R, 2, RX_FT_NT, RX_FT_KC) \
+    RX_INSTANTIATE("flash_prefill" Q "_r" RX_FT_STR(RX_FT_R_WIDE) "_t" RX_FT_STR(RX_FT_NT) "_d4_" #TN, flash_prefill, T, KS, RX_FT_R_WIDE, 4, RX_FT_NT, RX_FT_KC_WIDE)
 #define RX_INST_FLASH_PRE(TN, T, NT1)                   \
     RX_INST_FLASH_PRE_KS(TN, "", T, RxFlDense<T>, NT1)  \
     RX_INST_FLASH_PRE_KS(TN, "_q8", T, RxFlQ8<T>, NT1)

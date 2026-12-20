@@ -9,6 +9,7 @@
 use super::batch_prefill::{complete_slot, fail_slot};
 use super::batch_sample::sample_for_slot;
 use super::engine::SharedScheduler;
+use super::spec::SpecCtx;
 use super::radix::{
     EngineSlot, RadixPrefixCache, emit_verified_token, flush_pending_mtp,
     publish_completed_anchors,
@@ -21,77 +22,12 @@ use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
 use std::sync::atomic::Ordering;
 
+mod mtp_depth;
+use mtp_depth::effective_chunk_mtp_k;
+
 /// Maximum slots folded into one ragged batched decode forward pass (matches
 /// `MAX_GDN_BATCH = 16` and `MAX_FLASH_DECODE_BATCH = 16` so `--slots 8..16` share one weight read).
-const MAX_DECODE_BATCH: usize = 16;
-
-/// Batch-adaptive Qwen4 MTP draft depth `K(B)`:
-/// - `B == 1`: full `K = configured_k.min(3)` (`M_tot = 4, rows = 32`, `+30%` on M3 Ultra).
-/// - `B >= 2`: `K = 0` (`M_tot = B <= 4, rows <= 32`) — avoids the `E = 256` MoE coupon-collector
-///   fan-out (`30.5 -> 102` experts/layer) and 4× GDN spec-capture explosion (`+68%` at `B = 4`
-///   on M3 Ultra: `49.6 -> 83.1 tok/s`, `1.82x` scaling). Skipping `blk.N` sync while `B >= 2`
-///   also avoids both `blk.N` compute overhead and unbounded lazy graph buildup in `mtp_state`.
-pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usize) -> usize {
-    if batch_slots <= 1 {
-        if configured_k < 3 { configured_k } else { 3 }
-    } else {
-        0
-    }
-}
-
-/// Chunk-aware adaptive MTP depth for `B >= 2` using slow EMA acceptance (`alpha = 0.10`):
-/// - Strict-grammar slots: warmup (`< 8` steps) at `K <= 3`, then `>= 0.65 => K <= 3`,
-///   `>= 0.35 => K <= 2`, else `0` (tolerant of short rejection bursts without clearing `mtp_state`).
-/// - Non-grammar slots: 4-step probe at `K <= 2`, then `>= 0.85 => K <= 3`,
-///   `>= 0.65 => K <= 2`, else `0` (disables MTP on low-acceptance creative prose).
-#[inline]
-fn slot_batch_mtp_k(has_grammar: bool, draft_steps: usize, accept_rate: Option<f32>, configured_k: usize) -> usize {
-    if configured_k == 0 {
-        return 0;
-    }
-    if has_grammar {
-        if draft_steps < 8 {
-            return configured_k.min(3);
-        }
-        match accept_rate {
-            Some(r) if r >= 0.65 => configured_k.min(3),
-            Some(r) if r >= 0.35 => configured_k.min(2),
-            _ => 0,
-        }
-    } else if draft_steps < 4 {
-        configured_k.min(2)
-    } else {
-        match accept_rate {
-            Some(r) if r >= 0.85 => configured_k.min(3),
-            Some(r) if r >= 0.65 => configured_k.min(2),
-            _ => 0,
-        }
-    }
-}
-
-fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
-    if configured_k == 0 {
-        return 0;
-    }
-    let base = effective_batch_mtp_k(chunk.len(), configured_k);
-    if base > 0 {
-        return base;
-    }
-    chunk
-        .iter()
-        .map(|item| {
-            slots[item.idx].active.as_ref().map_or(0, |act| {
-                slot_batch_mtp_k(
-                    act.grammar_session.is_some(),
-                    act.mtp_stats.draft_steps,
-                    act.mtp_stats.rolling_accept_rate(),
-                    configured_k,
-                )
-            })
-        })
-        .min()
-        .unwrap_or(0)
-}
+pub(super) const MAX_DECODE_BATCH: usize = 16;
 
 struct ReadySlot {
     idx: usize,
@@ -145,7 +81,8 @@ fn collect_mut_mtp_and_probes<'a>(
         let ms = head
             .mtp_state
             .as_mut()
-            .ok_or_else(|| Error::Internal("batch mtp slot missing mtp_state".into()))?;
+            .and_then(crate::mtp::MtpState::as_qwen4_mut)
+            .ok_or_else(|| Error::Internal("batch mtp slot missing Qwen4 mtp_state".into()))?;
         let probe = head
             .active
             .as_mut()
@@ -172,7 +109,7 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
 fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     q4_mtp: Option<&Qwen4MtpHead>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
-    mtp_draft_k: usize, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
+    mtp_draft_k: usize, spec: &SpecCtx<'_>, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
     clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot],
     piggyback: Option<super::batch_prefill::PiggybackPrefill>,
     prof: &mut super::batch_profile::BatchStepClock,
@@ -233,6 +170,7 @@ fn run_decode_chunk(
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let can_mtp = allow_spec_lookup
             && q4_mtp.is_some()
+            && slot.lora.adapter.is_none()
             && mtp_draft_k > 0
             && rem_budget > 0
             && slot.mtp_state.as_ref().is_some_and(|ms| ms.len() + 1 == slot.cached_tokens.len())
@@ -302,7 +240,24 @@ fn run_decode_chunk(
             }
         }
     }
+    // 2b. Draft-model / n-gram drafts for plain 1-token decode slots (`serve/spec.rs`).
+    if allow_spec_lookup && q4_mtp.is_none() && spec.batched_enabled() {
+        let pos: Vec<usize> = (0..plans.len())
+            .filter(|&i| plans[i].prefill.is_none() && plans[i].tokens.len() == 1 && !plans[i].mtp_anchor_committed)
+            .collect();
+        let cands: Vec<(usize, u32)> = pos.iter().map(|&i| (plans[i].idx, plans[i].tokens[0])).collect();
+        // Draft-model failures are absorbed inside (empty drafts, that request drafts no more); an
+        // internal error here only costs this tick's speculation.
+        let drafts = super::spec::propose_batch_drafts(spec, stop_ids, vocab_trie, slots, &cands)
+            .inspect_err(|e| eprintln!("speculative drafting skipped this step: {e}"))
+            .unwrap_or_default();
+        for (i, d) in pos.into_iter().zip(drafts) {
+            plans[i].draft_len = d.len();
+            plans[i].tokens.extend(d);
+        }
+    }
     prof.mark_draft();
+    sched.metrics.inc_decode();
     // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens_selected`) + ONE `eval`.
     let any_spec = plans.iter().any(|p| p.draft_len > 0);
     let plan_indices: Vec<usize> = plans.iter().map(|p| p.idx).collect();
@@ -310,8 +265,11 @@ fn run_decode_chunk(
     let m_tot: usize = token_slices.iter().map(|s| s.len()).sum();
     let all_rows_per_slot: Vec<bool> = plans.iter().map(|p| p.draft_len > 0).collect();
     let all_logits = {
+        let adapters: Vec<_> = plan_indices.iter().map(|&i| slots[i].lora.adapter.clone()).collect();
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
-        model.forward_batch_tokens_selected(&token_slices, &mut chunk_caches, any_spec, &all_rows_per_slot)?
+        super::lora_set::forward_batch_by_adapter(
+            model, &adapters, &token_slices, &mut chunk_caches, any_spec, &all_rows_per_slot,
+        )?
     };
     let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());
     for p in &plans {
@@ -322,7 +280,7 @@ fn run_decode_chunk(
         if let Some((pstart, _)) = p.prefill {
             let ch_hc = batch_hcs[pi].take();
             if let Some(lhc) = super::batch_prefill::advance_prefill_mtp(
-                model, q4_mtp, &mut slots[p.idx], pstart, &p.tokens, ch_hc,
+                model, q4_mtp.map(crate::mtp::MtpHeadRef::Qwen4), &mut slots[p.idx], pstart, &p.tokens, ch_hc,
             )? {
                 prefill_new_hc = Some((pi, lhc));
             }
@@ -404,6 +362,14 @@ fn run_decode_chunk(
 
         if p.draft_len == 0 {
             slot.cache.clear_speculative();
+            // A decode step of an MTP-capable slot without a draft (chunk depth 0, or an empty
+            // draft) drives the backed-off re-probe in `slot_batch_mtp_k`.
+            if q4_mtp.is_some()
+                && slot.lora.adapter.is_none()
+                && let Some(act) = slot.active.as_mut()
+            {
+                act.mtp_stats.note_undrafted_token();
+            }
             // Non-speculative slot (forced-run, 1-token decode, or empty MTP draft).
             if p.mtp_anchor_committed {
                 // `propose_draft_batch` already committed the anchor token (`ms.len() == L`);
@@ -440,31 +406,40 @@ fn run_decode_chunk(
             continue;
         }
 
-        // Speculative MTP verification slot (`tokens = [sampled, draft[0..draft_len]]`).
-        let batch_hc = hc_opt.ok_or_else(|| Error::Internal("Qwen4 batch MTP verify missing res_hc".into()))?;
+        // Speculative verification slot (`tokens = [sampled, draft[0..draft_len]]`): Qwen4 MTP, or a
+        // `serve/spec.rs` draft-model / n-gram draft (no `blk.N` hidden state to sync).
+        let mtp_hc = match hc_opt {
+            Some(h) if p.mtp_anchor_committed => Some(h),
+            None if p.mtp_anchor_committed => return Err(Error::Internal("Qwen4 batch MTP verify missing res_hc".into())),
+            _ => None,
+        };
         let Some(oi) = mtp_outcome_pos[pi] else { continue };
         let outcome = mtp_outcomes[oi]
             .take()
             .ok_or_else(|| Error::Internal("missing MTP verify outcome".into()))??;
         let draft = &p.tokens[1..];
         if let Some(act_ref) = slot.active.as_mut() {
-            act_ref.mtp_stats.record_step(draft.len(), outcome.step_accepted);
+            if p.mtp_anchor_committed {
+                act_ref.mtp_stats.record_step(draft.len(), outcome.step_accepted);
+            } else {
+                spec.record(act_ref, spec.batch_source(), draft.len(), outcome.step_accepted);
+            }
         }
         if outcome.rejected_or_done {
             let i = outcome.stop_idx;
             let keep = p.base_len + 1 + i;
             slot.cache.truncate_speculative_no_eval(keep)?;
             slot.cached_tokens.truncate(keep);
-            if i > 0 {
+            if i > 0 && let Some(batch_hc) = mtp_hc.as_ref() {
                 sync_slot_indices.push(p.idx);
                 sync_hcs.push(batch_hc.try_slice(1, 0, i)?);
                 sync_tokens.push(draft[..i].to_vec());
             }
             if outcome.done {
-                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?);
+                slot.mtp_last_hc = mtp_hc.map(|h| h.try_slice(1, i, i + 1)?.try_contiguous()).transpose()?;
                 completed_indices.push(p.idx);
             } else {
-                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?.try_copy()?);
+                slot.mtp_last_hc = mtp_hc.map(|h| h.try_slice(1, i, i + 1)?.try_copy()).transpose()?;
                 let cached_len = slot.cached_tokens.len();
                 if let Some(act_ref) = slot.active.as_mut() {
                     act_ref.pending_token = Some(outcome.rejected_tok);
@@ -474,10 +449,12 @@ fn run_decode_chunk(
         } else {
             slot.cache.clear_speculative();
             let n_d = draft.len();
-            sync_slot_indices.push(p.idx);
-            sync_hcs.push(batch_hc.try_slice(1, 0, n_d)?);
-            sync_tokens.push(draft.to_vec());
-            slot.mtp_last_hc = Some(batch_hc.try_slice(1, n_d, n_d + 1)?.try_copy()?);
+            if let Some(batch_hc) = mtp_hc {
+                sync_slot_indices.push(p.idx);
+                sync_hcs.push(batch_hc.try_slice(1, 0, n_d)?);
+                sync_tokens.push(draft.to_vec());
+                slot.mtp_last_hc = Some(batch_hc.try_slice(1, n_d, n_d + 1)?.try_copy()?);
+            }
             let cached_len = slot.cached_tokens.len();
             if let Some(act_ref) = slot.active.as_mut() {
                 act_ref.next_logits = Some(all_logits.try_slice(0, lo + n_d, lo + n_d + 1)?);
@@ -533,8 +510,8 @@ fn run_decode_chunk(
 pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     kv_cfg: KvCacheConfig, step_prefill_chunk: usize, allow_prefix_reuse: bool,
-    allow_spec_lookup: bool, mtp_draft_k: usize, radix: &mut RadixPrefixCache,
-    sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
+    allow_spec_lookup: bool, allow_piggyback: bool, mtp_draft_k: usize, spec: &SpecCtx<'_>,
+    radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
     // 1. Cancellation pass across all active slots.
     for slot in slots.iter_mut() {
@@ -589,12 +566,15 @@ pub(super) fn step_ready_decode_batch(
                 continue;
             }
         };
+        // A chunked (window) cache takes at most `chunk` tokens per batched forward: the sampled
+        // token plus at most `chunk - 1` forced ones.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
-        let forced_run = if rem_budget > 0
+        let max_run = slot.cache.config().chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
+        let forced_run = if max_run > 0
             && act.job.stop_strings.is_empty()
             && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
         {
-            match gs.peek_forced_run(trie, rem_budget) {
+            match gs.peek_forced_run(trie, max_run) {
                 Ok(run) => run,
                 Err(e) => {
                     fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
@@ -618,7 +598,7 @@ pub(super) fn step_ready_decode_batch(
 
     // 3. Piggyback at most 1 prefill slot onto the decode batch (true continuous batching);
     //    single-slot or unsupported models fall back to `step_slot`.
-    let piggyback = if !ready_decode.is_empty() && model.supports_batch_decode() {
+    let piggyback = if allow_piggyback && !ready_decode.is_empty() && model.supports_batch_decode() {
         super::batch_prefill::select_piggyback_prefill(
             model, step_prefill_chunk, allow_prefix_reuse, radix, *clock, slots, &mut fallback_slots,
         )
@@ -648,7 +628,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
-            0, radix, sched, clock, slots, first, Some(pb), &mut prof,
+            0, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
                 let slot = &mut slots[idx];
@@ -667,7 +647,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, q4_mtp, allow_prefix_reuse, allow_spec_lookup,
-            chunk_mtp_k, radix, sched, clock, slots, chunk, None, &mut prof,
+            chunk_mtp_k, spec, radix, sched, clock, slots, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];
@@ -681,43 +661,3 @@ pub(super) fn step_ready_decode_batch(
     (fallback_slots, prefill_stepped)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{effective_batch_mtp_k, slot_batch_mtp_k};
-
-    #[test]
-    fn effective_batch_mtp_k_caps_single_and_disables_batched() {
-        assert_eq!(effective_batch_mtp_k(0, 3), 3);
-        assert_eq!(effective_batch_mtp_k(1, 0), 0);
-        assert_eq!(effective_batch_mtp_k(1, 1), 1);
-        assert_eq!(effective_batch_mtp_k(1, 3), 3);
-        assert_eq!(effective_batch_mtp_k(1, 5), 3);
-        assert_eq!(effective_batch_mtp_k(2, 3), 0);
-        assert_eq!(effective_batch_mtp_k(4, 3), 0);
-        assert_eq!(effective_batch_mtp_k(8, 3), 0);
-        assert_eq!(effective_batch_mtp_k(4, 0), 0);
-        assert_eq!(super::MAX_DECODE_BATCH, 16);
-    }
-
-    #[test]
-    fn adaptive_batch_mtp_tiers_by_grammar_and_rolling_acceptance() {
-        assert_eq!(slot_batch_mtp_k(false, 0, None, 3), 2);
-        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.90), 3), 3);
-        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.70), 3), 2);
-        assert_eq!(slot_batch_mtp_k(false, 4, Some(0.40), 3), 0);
-        assert_eq!(slot_batch_mtp_k(true, 0, None, 3), 3);
-        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.88), 3), 3);
-        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.50), 3), 2);
-        assert_eq!(slot_batch_mtp_k(true, 8, Some(0.34), 3), 0);
-        assert_eq!(slot_batch_mtp_k(true, 8, None, 3), 0);
-        // Short burst of 3 consecutive 0/3 rejections after a 94% run must not kill MTP.
-        let mut st = crate::qwen4::MtpRequestStats::default();
-        for _ in 0..20 {
-            st.record_step(3, 3);
-        }
-        for _ in 0..3 {
-            st.record_step(3, 0);
-        }
-        assert!(slot_batch_mtp_k(true, st.draft_steps, st.rolling_accept_rate(), 3) >= 2);
-    }
-}

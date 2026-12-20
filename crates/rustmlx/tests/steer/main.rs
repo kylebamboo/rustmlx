@@ -6,12 +6,15 @@
 //! (incl. `LastInCall` and hybrid linear-attention recurrent states), plan-cache stability,
 //! early-exit `hidden_states_at`, reverse-mode autodiff (T3 + T2), mutation checks, and real-model test.
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::nn::{Config, KvCache, LlamaModel, Weights};
 use rustmlx::steer::{ProcrustesConfig, ProcrustesMap};
 use rustmlx::{Array, Device, Dtype, GgufFormat, GgufWeight, json, quantize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::RwLock;
 
 mod core;
@@ -21,8 +24,8 @@ mod mutations;
 /// Shared read lock for normal GPU tests; exclusive write lock for dispatch-counting tests.
 static GPU_LOCK: RwLock<()> = RwLock::new(());
 
-fn tmp_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("rustmlx-steer-{}-{tag}.safetensors", std::process::id()))
+fn tmp_path(tag: &str) -> TmpPath {
+    TmpPath::new("rustmlx-steer", &format!("{tag}.safetensors"))
 }
 
 fn rand_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {

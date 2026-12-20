@@ -7,7 +7,9 @@
 //!   it up to 2^-126.
 //!
 //! Every reference op must be built only from these functions (plus exact operations:
-//! comparisons, `rint`, bit manipulation, int<->float of exactly representable values).
+//! comparisons, `rint`, bit manipulation, int<->float of exactly representable values). The
+//! exception is the GGUF block encoder (`gguf_quant`), which reproduces a CPU library and uses
+//! [`ieee`]: plain IEEE-754 binary32 with subnormals kept.
 
 use crate::fp::{CANONICAL_NAN_F32, flush};
 
@@ -123,4 +125,38 @@ pub fn round(a: f32) -> f32 {
 #[inline]
 pub fn sqrt_f64(a: f64) -> f64 {
     a.sqrt()
+}
+
+/// Plain IEEE-754 binary32 arithmetic with subnormals kept (no DAZ/FTZ): the CPU semantics of
+/// llama.cpp's quantiser (macOS arm64 leaves `FPCR.FZ` off). Used by `gguf_quant` only.
+pub mod ieee {
+    #[inline]
+    pub fn add(a: f32, b: f32) -> f32 {
+        a + b
+    }
+    #[inline]
+    pub fn sub(a: f32, b: f32) -> f32 {
+        a - b
+    }
+    #[inline]
+    pub fn mul(a: f32, b: f32) -> f32 {
+        a * b
+    }
+    #[inline]
+    pub fn div(a: f32, b: f32) -> f32 {
+        a / b
+    }
+    #[inline]
+    pub fn fma(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+    #[inline]
+    pub fn sqrt(a: f32) -> f32 {
+        a.sqrt()
+    }
+    /// C `roundf`: ties away from zero.
+    #[inline]
+    pub fn round(a: f32) -> f32 {
+        a.round()
+    }
 }

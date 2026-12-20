@@ -16,6 +16,8 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    /// Raw query string after `?` (empty when absent), e.g. `action=save` on `/slots/0?action=save`.
+    pub query: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
@@ -108,7 +110,10 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
     if parts.next().is_some() {
         return Err(Error::Format("malformed HTTP request line".into()));
     }
-    let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut headers = HashMap::new();
     let mut saw_blank_terminator = false;
@@ -159,7 +164,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
         Vec::new()
     };
     let _ = stream.set_read_timeout(None);
-    Ok(Some(HttpRequest { method, path, headers, body }))
+    Ok(Some(HttpRequest { method, path, query, headers, body }))
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -170,22 +175,29 @@ fn status_reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Response",
     }
 }
 
 /// Write a complete `application/json` HTTP/1.1 response with permissive local CORS headers.
+/// Every `429` (OpenAI-, Anthropic- and Ollama-format bodies alike) carries `Retry-After: 1`.
 pub fn write_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     let reason = status_reason(code);
     let bytes = body.as_bytes();
+    let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
     write!(
         stream,
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
          Content-Length: {}\r\n\
+         {retry_after}\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\

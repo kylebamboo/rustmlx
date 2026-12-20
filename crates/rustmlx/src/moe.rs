@@ -18,12 +18,14 @@ use crate::array::{Array, Prim, invalid};
 use crate::{BinaryOp, Dtype, Error, Result};
 use kernels::{MatmulParams, THREADGROUP};
 
+mod cpu;
 mod dispatch;
 mod fast_dispatch;
 mod layer;
 mod vjp;
 
-pub(crate) use dispatch::{encode_gpu, par_map, run_cpu};
+pub(crate) use cpu::{par_map, run_cpu};
+pub(crate) use dispatch::encode_gpu;
 pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig, route_v3};
 pub(crate) use vjp::vjp;
 
@@ -363,7 +365,7 @@ impl Array {
         } else {
             GATHER_QMV_MAX_ROWS
         };
-        if gate.format() != up.format() || gate.shape() != up.shape() || rows > max_rows {
+        if !fusable_experts(gate, up) || rows > max_rows {
             return Array::try_swiglu(
                 &self.try_fast_gather_gguf_matmul(idx, gate)?,
                 &self.try_fast_gather_gguf_matmul(idx, up)?,
@@ -386,7 +388,7 @@ impl Array {
     pub fn try_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
-        if gate.format() != up.format() || gate.shape() != up.shape() || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
+        if !fusable_experts(gate, up) || shape[0] * shape[1] > GATHER_QMV_MAX_ROWS {
             return Array::try_swiglu(&self.try_gather_gguf_matmul(idx, gate)?, &self.try_gather_gguf_matmul(idx, up)?);
         }
         let ins = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
@@ -415,7 +417,7 @@ impl Array {
         } else {
             GATHER_QMV_MAX_ROWS
         };
-        if gate.format() != up.format() || gate.shape() != up.shape() || rows > max_qmv {
+        if !fusable_experts(gate, up) || rows > max_qmv {
             let g = if mm == crate::MatmulImpl::Fast {
                 self.try_fast_gather_gguf_matmul(idx, gate)?
             } else {
@@ -442,14 +444,19 @@ impl Array {
         let &[e, n, k] = w.shape() else {
             return Err(invalid(format!("gather_gguf_matmul: experts of shape {:?} must be [E, N, K]", w.shape())));
         };
-        if w.device() != self.device() || e.checked_mul(n).is_none_or(|r| u32::try_from(r).is_err()) {
-            return Err(invalid(format!("gather_gguf_matmul: x on {:?}, experts {:?} on {:?} (E * N must be below 2^32)", self.device(), w.shape(), w.device())));
+        if w.device() != self.device() || e.checked_mul(w.expert_stride_rows()).is_none_or(|r| u32::try_from(r).is_err()) {
+            return Err(invalid(format!("gather_gguf_matmul: x on {:?}, experts {:?} on {:?} (E * rows per expert must be below 2^32)", self.device(), w.shape(), w.device())));
         }
         let (t, s) = self.gather_checks(idx, e, k, "gather_gguf_matmul")?;
-        let (qs, meta) = w.planes();
-        let r3 = |a: &Array| a.try_contiguous()?.try_reshape(&[e, n, a.shape()[1]]);
-        Ok((vec![self.clone(), idx.try_contiguous()?, r3(qs)?, r3(meta)?], vec![t, s, n]))
+        let (qs, meta) = w.expert_planes()?;
+        Ok((vec![self.clone(), idx.try_contiguous()?, qs, meta], vec![t, s, n]))
     }
+}
+
+/// Whether one fused dispatch can read `gate` and `up`: the kernels take a single expert stride (rows between
+/// experts in the stored planes), so a split view of a fused stack and a contiguous weight do not pair.
+fn fusable_experts(gate: &GgufWeight, up: &GgufWeight) -> bool {
+    gate.format() == up.format() && gate.shape() == up.shape() && gate.expert_stride_rows() == up.expert_stride_rows()
 }
 
 /// (E, N, K) of MLX-format packed experts, validated.

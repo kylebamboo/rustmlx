@@ -2,7 +2,6 @@ use super::*;
 use rustmlx::kvcache::{KvCacheConfig, KvDims, KvUse};
 use rustmlx::nn::LlamaModel;
 use rustmlx::safetensors;
-use std::path::PathBuf;
 
 // ---- models -------------------------------------------------------------------------------
 
@@ -15,10 +14,9 @@ const V: usize = 96;
 const L: usize = 2;
 
 /// A Qwen3-style dense checkpoint (q/k norms, tied embeddings), bf16, `quant`: 4-bit matrices.
-fn dense_model(seed: u64, quant: bool, name: &str) -> PathBuf {
+fn dense_model(seed: u64, quant: bool, name: &str) -> TmpPath {
     let mut r = Rng::new(seed);
-    let d = std::env::temp_dir().join(format!("rustmlx-kv-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = TmpPath::dir("rustmlx-kv", name);
     let q = if quant { r#","quantization":{"group_size":32,"bits":4}"# } else { "" };
     std::fs::write(
         d.join("config.json"),
@@ -241,14 +239,17 @@ fn configs_estimates_and_bad_inputs() {
     assert_eq!(e(36, 8, &q8, 1).bytes_per_token, 78_336);
     assert_eq!(e(48, 4, &full, 1).bytes_per_token, 98_304);
     assert_eq!(e(36, 8, &full, 32_768).bytes, 147_456 * 32_768);
-    assert_eq!(e(36, 8, &full, 32_769).rows, 65_536, "doubling growth");
+    assert_eq!(e(36, 8, &full, 32_769).rows, 36_864, "growth in 4096-row steps past 4096");
+    assert_eq!(full.rows_at(4096), 4096);
+    assert_eq!(full.rows_at(4097), 8192);
+    assert_eq!(full.rows_at(8193), 12_288);
     let win = KvCacheConfig { window: Some(32_768), sinks: 4, ..Default::default() };
     assert_eq!(e(36, 8, &win, 1 << 20).rows, 32_768 + 4 + 512);
     // a context that cannot fit is refused
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &full, 1 << 30)).is_err());
     assert!(rustmlx::kvcache::check_memory(1 << 30, &e(36, 8, &win, 1 << 30)).is_ok());
     // flash attention (docs/FP_CONTRACT_FLASH_KV.md): refused with a 4-bit or a quantised window
-    // cache, allowed (chunked) on the full, the window and the 8-bit full cache (tests/flash_kv.rs)
+    // cache, allowed (chunked) on the full, the window and the 8-bit full cache (tests/flash_kv/)
     let mut mf = LlamaModel::load(&dir, Device::Gpu).unwrap();
     mf.attn_impl = rustmlx::AttnImpl::Flash;
     for cfg in [KvCacheConfig { quant: Some(KvQuant::Q4), ..Default::default() }, KvCacheConfig { window: Some(8), quant: Some(KvQuant::Q8), ..Default::default() }] {
@@ -475,18 +476,18 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
         assert_eq!(est.peak_bytes, tok * (rows + from) + scratch, "context {n}");
     }
     // window 32k + 4 sinks, chunk 512: capped at 33284 rows, grown from 32768 (new stores of
-    // 65 MiB: four old stores of 64 MiB alive until a flush)
+    // 65 MiB: eight old stores of 64 MiB alive until a flush, counted as 512 MiB)
     let win = KvCacheConfig { window: Some(32_768), sinks: 4, ..Default::default() };
     let est = e(&win, 1 << 20);
-    assert_eq!((est.rows, est.growth_bytes), (33_284, 4 * 8 * 32_768 * 256));
+    assert_eq!((est.rows, est.growth_bytes), (33_284, 8 * 8 * 32_768 * 256));
     // the gathered key range of a layer (dense K + V) plus a scores and a probabilities block,
-    // 404 MB: two layers' overlap before eval's flush
-    assert_eq!(est.transient_bytes, 2 * (2 * 8 * 33_283 * 128 * 2 + 2 * 63 * 32 * 33_283 * 2));
+    // 404 MB: three layers' overlap before eval's flush (counted as 512 MiB)
+    assert_eq!(est.transient_bytes, 3 * (2 * 8 * 33_283 * 128 * 2 + 2 * 63 * 32 * 33_283 * 2));
     assert_eq!(est.attention_scratch_bytes, 0, "window mode: its blocks are transient_bytes");
     assert_eq!(est.peak_bytes, est.bytes + est.growth_bytes + est.checkpoint_bytes + est.transient_bytes);
     // q8 full: one layer's rows dequantised for a multi-row call
     let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
-    assert_eq!(e(&q8, 100_000).transient_bytes, 2 * (2 * 8 * 100_000 * 128 * 2)); // 410 MB a layer: two alive
+    assert_eq!(e(&q8, 100_000).transient_bytes, 3 * (2 * 8 * 100_000 * 128 * 2)); // 410 MB a layer: three alive at the 512 MiB count
 
     // measured: the live KV bytes across a decode step that grows a full cache from 1024 to
     // 2048 rows are the estimate's peak (old + new buffers), not its stored bytes

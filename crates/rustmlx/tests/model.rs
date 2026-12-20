@@ -5,6 +5,10 @@
 //! same model with the dequantised weights stored dense; and the model == an independent
 //! hand-written forward built from primitive ops (unfused attention).
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 #[path = "support/decode_plan.rs"]
 mod decode_plan;
 
@@ -85,15 +89,13 @@ fn config(style: Style, quant: bool) -> String {
     )
 }
 
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-model-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(name: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-model", name)
 }
 
 /// Write the checkpoint: dense bf16, or 4-bit (matrices) with `dense_dequant` storing the
 /// dequantised matrices densely instead.
-fn write(s: &Synth, style: Style, quant: bool, dense_dequant: bool, name: &str) -> PathBuf {
+fn write(s: &Synth, style: Style, quant: bool, dense_dequant: bool, name: &str) -> TmpPath {
     write_with(s, &Opts { quant, dense_dequant, cfg: config(style, quant && !dense_dequant), ..Opts::default() }, name)
 }
 
@@ -113,7 +115,7 @@ struct Opts {
     f32: bool,
 }
 
-fn write_with(s: &Synth, o: &Opts, name: &str) -> PathBuf {
+fn write_with(s: &Synth, o: &Opts, name: &str) -> TmpPath {
     let d = dir(name);
     std::fs::write(d.join("config.json"), &o.cfg).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];

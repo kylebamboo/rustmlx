@@ -15,160 +15,25 @@ use rustmlx::grammar::{
 };
 use rustmlx::json::{self, Json};
 use rustmlx::kvcache::KvCacheConfig;
-use rustmlx::nn::{Config, LlamaModel, Weights};
-use rustmlx::serve::tools::{ToolDef, ToolFamily, ToolStreamParser};
 use rustmlx::serve::{ServeConfig, ShutdownHandle, serve_with_listener};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Array, Device, Dtype};
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::mpsc;
 
-const V: usize = 266;
-const D: usize = 32;
-const F: usize = 64;
+#[path = "support/agentic.rs"]
+mod agentic;
+use agentic::{V, build_agentic_tokenizer, build_tiny_model, gpt2_byte_char, http_raw};
 
-fn gpt2_byte_char(b: u8) -> char {
-    let direct = (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;
-    if direct {
-        b as char
-    } else {
-        let mut idx = 0u32;
-        for prev in 0..b {
-            let p_dir = (33..=126).contains(&prev) || (161..=172).contains(&prev) || prev >= 174;
-            if !p_dir {
-                idx += 1;
-            }
-        }
-        char::from_u32(256 + idx).unwrap()
-    }
+/// The `get_status` request with `tool_choice: any` and `max_tokens`.
+fn body_template_any(max_tokens: u64) -> String {
+    format!(
+        r#"{{"model":"claude-local","max_tokens":{max_tokens},"tools":[{{"name":"get_status","description":"Get status","strict":true,
+            "input_schema":{{"type":"object","properties":{{"env":{{"const":"prod"}}}},"required":["env"],"additionalProperties":false}}}}],
+            "tool_choice":{{"type":"any"}},"messages":[{{"role":"user","content":"Check prod"}}]}}"#
+    )
 }
 
-fn build_agentic_tokenizer() -> Tokenizer {
-    let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
-    let mut types = vec![1i32; 256];
-    for sp in [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<think>",
-        "</think>",
-        "<|endoftext|>",
-        "<|python_tag|>",
-        "<tool_call>",
-        "</tool_call>",
-        "<extra0>",
-        "<extra1>",
-    ] {
-        tokens.push(sp.into());
-        types.push(3);
-    }
-    assert_eq!(tokens.len(), V);
-    let h = Header {
-        version: 3,
-        alignment: 32,
-        metadata: vec![
-            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
-            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
-            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-            ("tokenizer.ggml.eos_token_id".into(), Value::U32(257)),
-        ],
-        tensors: vec![],
-        data_start: 32,
-    };
-    Tokenizer::from_gguf_header(&h).unwrap()
-}
-
-fn build_tiny_model(dev: Device) -> LlamaModel {
-    let cfg_json = format!(
-        r#"{{
-            "architectures": ["Qwen3ForCausalLM"],
-            "model_type": "qwen3",
-            "hidden_size": {D},
-            "num_hidden_layers": 2,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 16,
-            "intermediate_size": {F},
-            "vocab_size": {V},
-            "rms_norm_eps": 1e-6,
-            "tie_word_embeddings": false,
-            "rope_theta": 10000.0
-        }}"#
-    );
-    let cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
-    let mut state = 0x9988_7766_5544_3322u64;
-    let mut next_f32 = |scale: f32, center: f32| -> f32 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let u = ((state >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
-        center + (2.0 * u - 1.0) * scale
-    };
-    let mut arrays = HashMap::new();
-    let mut put = |name: String, shape: &[usize], scale: f32, center: f32| {
-        let n: usize = shape.iter().product();
-        let vals: Vec<f32> = (0..n).map(|_| next_f32(scale, center)).collect();
-        let a = Array::from_slice(&vals, shape, dev)
-            .unwrap()
-            .try_astype(Dtype::BF16)
-            .unwrap();
-        arrays.insert(name, a);
-    };
-    put("model.embed_tokens.weight".into(), &[V, D], 0.4, 0.0);
-    for i in 0..2 {
-        let p = format!("model.layers.{i}");
-        put(format!("{p}.input_layernorm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.self_attn.q_proj.weight"), &[D, D], 0.25, 0.0);
-        put(format!("{p}.self_attn.k_proj.weight"), &[D, D], 0.25, 0.0);
-        put(format!("{p}.self_attn.v_proj.weight"), &[D, D], 0.25, 0.0);
-        put(format!("{p}.self_attn.o_proj.weight"), &[D, D], 0.25, 0.0);
-        put(format!("{p}.self_attn.q_norm.weight"), &[16], 0.1, 1.0);
-        put(format!("{p}.self_attn.k_norm.weight"), &[16], 0.1, 1.0);
-        put(format!("{p}.post_attention_layernorm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.mlp.gate_proj.weight"), &[F, D], 0.25, 0.0);
-        put(format!("{p}.mlp.up_proj.weight"), &[F, D], 0.25, 0.0);
-        put(format!("{p}.mlp.down_proj.weight"), &[D, F], 0.25, 0.0);
-    }
-    put("model.norm.weight".into(), &[D], 0.1, 1.0);
-    let mut head_vals = vec![0.0f32; V * D];
-    for r in 0..V {
-        let boost = if (48..=122).contains(&r) { 0.8 } else { 0.05 };
-        for c in 0..D {
-            head_vals[r * D + c] = next_f32(boost, if (48..=122).contains(&r) { 0.2 } else { -0.3 });
-        }
-    }
-    let hw = Array::from_slice(&head_vals, &[V, D], dev)
-        .unwrap()
-        .try_astype(Dtype::BF16)
-        .unwrap();
-    arrays.insert("lm_head.weight".into(), hw);
-    LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap()
-}
-
-fn http_raw(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-api-key: test-key\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    s.write_all(req.as_bytes()).unwrap();
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).unwrap();
-    let (hdr, resp_body) = resp.split_once("\r\n\r\n").unwrap();
-    let status: u16 = hdr
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    (status, resp_body.to_string())
-}
 
 #[test]
 fn grammar_pda_sign_preserving_mask_fail_closed_and_forced_fast_forward() {
@@ -277,60 +142,6 @@ fn grammar_pda_sign_preserving_mask_fail_closed_and_forced_fast_forward() {
     )
     .unwrap();
     assert!(compile_json_schema(&missing_req).is_err());
-}
-
-#[test]
-fn three_family_tool_stream_parsers_and_type_coercion() {
-    let weather_schema = json::parse(
-        r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"}}}"#,
-    )
-    .unwrap();
-    let defs = vec![ToolDef {
-        name: "get_weather".into(),
-        description: "Weather lookup".into(),
-        parameters: weather_schema,
-        strict: false,
-    }];
-
-    // 1. Qwen2.5 / Qwen3 / Qwen3.5 JSON `<tool_call>`
-    let mut p_q3 = ToolStreamParser::new(true, ToolFamily::QwenJson, defs.clone(), 1);
-    let (c1, d1) = p_q3.push("Checking weather: <tool_");
-    assert_eq!(c1, "Checking weather: ");
-    assert!(d1.is_empty()); // held back!
-    let (c2, d2) = p_q3.push("call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\",\"days\":3}}\n</tool_call>");
-    assert_eq!(c2, "");
-    assert_eq!(d2.len(), 2);
-    assert_eq!(p_q3.completed_calls()[0].name, "get_weather");
-    assert_eq!(
-        p_q3.completed_calls()[0].arguments_json,
-        r#"{"city":"NYC","days":3}"#
-    );
-
-    // 2. Qwen4 XML `<tool_call><function=...><parameter=...>...</tool_call>` with type coercion!
-    let mut p_q4 = ToolStreamParser::new(true, ToolFamily::Qwen4Xml, defs.clone(), 2);
-    let (cq4, dq4) = p_q4.push(
-        "<tool_call>\n<function=get_weather>\n<parameter=city>\nSan Francisco\n</parameter>\n<parameter=days>\n5\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n</function>\n</tool_call>",
-    );
-    assert_eq!(cq4, "");
-    assert_eq!(dq4.len(), 2);
-    assert_eq!(p_q4.completed_calls()[0].name, "get_weather");
-    assert_eq!(
-        p_q4.completed_calls()[0].arguments_json,
-        r#"{"city":"San Francisco","days":5,"metric":true}"#
-    );
-
-    // 3. Llama 3 / Llama 4 `<|python_tag|>`
-    let mut p_l4 = ToolStreamParser::new(true, ToolFamily::LlamaPythonTag, defs, 3);
-    let (cl4, dl4) = p_l4.push(
-        "<|python_tag|>{\"name\":\"get_weather\",\"parameters\":{\"city\":\"Tokyo\",\"days\":2}}",
-    );
-    assert_eq!(cl4, "");
-    assert_eq!(dl4.len(), 2);
-    assert_eq!(p_l4.completed_calls()[0].name, "get_weather");
-    assert_eq!(
-        p_l4.completed_calls()[0].arguments_json,
-        r#"{"city":"Tokyo","days":2}"#
-    );
 }
 
 #[test]
@@ -487,6 +298,24 @@ fn serve_schema_constrained_json_tool_calls_and_anthropic_messages_api() {
         tu.get("input").unwrap().get("env").unwrap().as_str(),
         Some("prod")
     );
+
+    // A turn the token budget cuts right after a complete call is `max_tokens`, not `tool_use`:
+    // the smallest budget that yields the call spends every token on it.
+    let mut checked = false;
+    for budget in 1..=96u64 {
+        let (st_cut, body_cut) = http_raw(addr, "/v1/messages", &body_template_any(budget));
+        assert_eq!(st_cut, 200, "cut={body_cut}");
+        let j_cut = json::parse(&body_cut).unwrap();
+        let has_call = j_cut.get("content").unwrap().as_array().unwrap().iter().any(|b| b.get("type").and_then(Json::as_str) == Some("tool_use"));
+        if has_call {
+            let used = j_cut.get("usage").unwrap().get("output_tokens").unwrap().as_u64().unwrap();
+            assert_eq!(used, budget, "{body_cut}");
+            assert_eq!(j_cut.get("stop_reason").unwrap().as_str(), Some("max_tokens"), "{body_cut}");
+            checked = true;
+            break;
+        }
+    }
+    assert!(checked, "no budget up to 96 produced the call");
 
     // Anthropic streaming SSE check
     let (st_sse, sse_raw) = http_raw(

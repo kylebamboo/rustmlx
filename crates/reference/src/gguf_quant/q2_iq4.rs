@@ -1,13 +1,13 @@
 //! GGUF encoders for `Q2_K`, `IQ4_NL`, and `IQ4_XS` (both plain and `--imatrix`-weighted).
 //!
-//! Pinned in `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`; mirrors Homebrew `llama.cpp` 1.1.1 / `ggml`
+//! Pinned in `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`; mirrors the Homebrew GGUF reference build 1.1.1 / `ggml`
 //! 1.2.0 (`1579b02`, AppleClang arm64) `quantize_q2_K`, `quantize_iq4_nl`, and `quantize_iq4_xs`.
 
 use super::weighted::{make_qkx3, make_qp};
 use super::{GROUP_MAX_EPS, make_qkx2, nearest_int, prepare, prepare_weights, scale16};
 use crate::fp::f16_to_f32;
 use crate::gguf::{GgufFormat, KVALUES_IQ4NL};
-use crate::ops::{add, div, fma, mul, sqrt, sub};
+use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
 
 // ---- Q2_K -----------------------------------------------------------------------------------
 
@@ -120,7 +120,7 @@ fn q2_k_final_and_pack(x: &[f32; 256], d16: u16, dmin16: u16, sc_bytes: &[u8; 16
 
 // ---- IQ4_NL & IQ4_XS ------------------------------------------------------------------------
 
-/// llama.cpp `best_index_int8(16, kvalues_iq4nl, x)`.
+/// GGUF reference `best_index_int8(16, kvalues_iq4nl, x)`.
 #[inline]
 fn best_index_iq4nl(x: f32) -> u8 {
     if x <= KVALUES_IQ4NL[0] as f32 {

@@ -5,6 +5,10 @@
 //!    grouped top-k `n_group=4, topk_group=2` + `routed_scaling_factor=2.5` + shared expert).
 //! 2. DeepSeek-V2-Lite / Kimi-K2 alias (`kimi_k2`): direct `attn_q`, legacy unified `attn_kv_b`.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::gguf::{GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -127,8 +131,8 @@ fn build_synthetic_mla_gguf(arch_name: &str, v3_low_rank: bool, presplit_kvb: bo
     Ok(buf)
 }
 
-fn write_temp_gguf(tag: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
-    let p = std::env::temp_dir().join(format!("rustmlx_test_{tag}_{}.gguf", std::process::id()));
+fn write_temp_gguf(tag: &str, bytes: &[u8]) -> Result<TmpPath> {
+    let p = TmpPath::new("rustmlx_test", &format!("{tag}.gguf"));
     std::fs::write(&p, bytes).map_err(|e| rustmlx::Error::Io(format!("write temp gguf: {e}")))?;
     Ok(p)
 }
@@ -232,5 +236,148 @@ fn t1_fast_mla_matches_t2_exact_across_dims_and_dtypes() -> Result<()> {
     let le = m_exact.forward(&prompt, &mut ce, true)?.to_vec()?;
     let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_d < 1e-2, "DeepSeek-V3 Fast vs Exact logits max_d={max_d}");
+    Ok(())
+}
+
+/// DeepSeek2 does not apply LoRA adapters: an adapter override is refused rather than ignored.
+#[test]
+fn deepseek2_refuses_an_adapter_override() -> Result<()> {
+    let bytes = build_synthetic_mla_gguf("deepseek2", true, true)?;
+    let path = write_temp_gguf("deepseek_v3_lora", &bytes)?;
+    let mut m = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(m.adapter_unsupported_arch(), Some("DeepSeek2/GLM-4.7"));
+    let ad = rustmlx::lora::LoraAdapter::new(&m, rustmlx::lora::LoraConfig::default())?;
+    {
+        let _g = rustmlx::lora::override_adapter(Some(std::sync::Arc::new(rustmlx::lora::LoraAdapter::new(&m, rustmlx::lora::LoraConfig::default())?)));
+        let mut cache = m.new_cache_with(KvCacheConfig::default())?;
+        let err = m.forward(&[3, 11, 27], &mut cache, false).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("not yet supported on DeepSeek2"), "{err:?}");
+    }
+    // training is refused when the trainer is built, naming the architecture
+    m.adapter = Some(ad);
+    let lora = rustmlx::lora::LoraTrainer::new(&m, 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
+    let dpo = rustmlx::dpo::DpoTrainer::new(&m, rustmlx::dpo::DpoConfig::orpo(0.1), 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
+    for e in [lora, dpo] {
+        assert!(e.contains("training is not supported on DeepSeek2"), "{e:?}");
+    }
+    Ok(())
+}
+
+/// Residual steering runs in the DeepSeek2 forward after every block: `alpha = 0` is a no-op,
+/// otherwise GPU == CPU bit for bit and cached == cacheless. Taps, the contrastive probe,
+/// excision and the rank-k LoRA export are refused with an explicit `Unsupported` (the blocks
+/// are not in `model.layers`).
+#[test]
+fn deepseek2_steering_runs_and_taps_are_refused() -> Result<()> {
+    use rustmlx::abliterate::{DirectionBundle, DirectionConfig, ExciseConfig, Rank1LoraConfig, excise_model, probe_contrastive, to_rank1_lora};
+    use rustmlx::steer::{PositionTarget, ResidualSteer};
+    let bytes = build_synthetic_mla_gguf("deepseek2", true, true)?;
+    let path = write_temp_gguf("deepseek_v3_steer", &bytes)?;
+    let mut mg = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let mut mc = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    let prompt = [3u32, 11, 27, 5, 42, 19, 8, 51];
+    let (d, n) = (mg.config.hidden_size, mg.deepseek2.as_ref().map_or(0, |ds| ds.layers.len()));
+    let base = mg.hidden_states(&prompt)?;
+    let dvec = rand_f32(&mut Rng::new(77), d, 1.0, 0.0);
+    let steer = |dev: Device, alpha: f32| -> Result<ResidualSteer> {
+        let dir = rustmlx::Array::from_slice(&dvec, &[d], dev)?;
+        ResidualSteer::add_direction(n - 1, PositionTarget::All, dir, alpha)
+    };
+    mg.steer = Some(steer(Device::Gpu, 0.0)?);
+    assert_eq!(mg.hidden_states(&prompt)?.to_bits()?, base.to_bits()?, "alpha = 0 steering changed the DeepSeek2 forward");
+    mg.steer = Some(steer(Device::Gpu, 0.5)?);
+    mc.steer = Some(steer(Device::Cpu, 0.5)?);
+    let sg = mg.hidden_states(&prompt)?;
+    assert_eq!(sg.to_bits()?, mc.hidden_states(&prompt)?.to_bits()?, "steered DeepSeek2 GPU != CPU");
+    assert_ne!(sg.to_bits()?, base.to_bits()?, "steering had no effect on DeepSeek2");
+    // the last block's hook is the final residual edit: steered == add_direction(unsteered)
+    let dir = rustmlx::Array::from_slice(&dvec, &[d], Device::Gpu)?;
+    assert_eq!(sg.to_bits()?, rustmlx::steer::add_direction(&base, &dir, 0.5)?.to_bits()?, "DeepSeek2 steering hook misplaced");
+    let mut cache = mg.new_cache_with(KvCacheConfig { store_dtype: Some(rustmlx::Dtype::F32), ..Default::default() })?;
+    let y = mg.forward(&prompt, &mut cache, false)?;
+    let mut cache_c = mc.new_cache_with(KvCacheConfig { store_dtype: Some(rustmlx::Dtype::F32), ..Default::default() })?;
+    assert_eq!(y.to_bits()?, mc.forward(&prompt, &mut cache_c, false)?.to_bits()?, "steered cached DeepSeek2 GPU != CPU");
+    mg.steer = None;
+
+    let unsupported = |r: Result<()>, what: &str| {
+        let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("not supported on DeepSeek2"), "{what}: {e:?}");
+    };
+    unsupported(mg.hidden_states_at(&prompt, &[0]).map(drop), "hidden_states_at");
+    unsupported(mg.forward_tapped(&prompt, &mut mg.new_cache(), false, 0).map(drop), "forward_tapped");
+    let sets = vec![prompt[..4].to_vec()];
+    unsupported(probe_contrastive(&mg, &sets, &sets, &[0], &DirectionConfig::default(), 1).map(drop), "probe_contrastive");
+    let bundle = DirectionBundle { hidden_size: d, layers: vec![] };
+    unsupported(excise_model(&mut mg, &bundle, &ExciseConfig::dense_default(n)).map(drop), "excise_model");
+    unsupported(to_rank1_lora(&mg, &bundle, &Rank1LoraConfig::default_for(n)).map(drop), "to_rank1_lora");
+    // the CLI's up-front checks (before probing / auto-select sweeps): no bundle, no forward
+    unsupported(rustmlx::abliterate::check_rank1_lora_supported(&mg), "check_rank1_lora_supported");
+    unsupported(rustmlx::abliterate::check_excise_supported(&mg, &ExciseConfig::dense_default(n)), "check_excise_supported");
+    Ok(())
+}
+
+/// `auto_select` runs on DeepSeek2 with a bundle it was handed (`DirectionBundle::load`; the
+/// contrastive probe needs residual taps, which DeepSeek2 refuses): the sweep addresses the MLA
+/// blocks (`steerable_layers`, not `model.layers`), GPU == CPU, `model.steer` is cleared, and
+/// each candidate's harmless KL == steering the model by hand with that target and alpha;
+/// `SteerLayers::broadcast_all` (`abliterate --target broadcast`) spans the MLA blocks.
+#[test]
+fn deepseek2_auto_select_with_a_given_bundle() -> Result<()> {
+    use rustmlx::abliterate::{AutoSelectConfig, DirectionBundle, DirectionConfig, LayerDirection, auto_select, extract_direction, kl_divergence_logits};
+    use rustmlx::steer::PositionTarget;
+    let bytes = build_synthetic_mla_gguf("deepseek2", true, true)?;
+    let path = write_temp_gguf("deepseek_v3_autosel", &bytes)?;
+    let mut mg = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let mut mc = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let (d, n) = (mg.config.hidden_size, mg.steerable_layers()?);
+    assert_eq!(n, 2);
+    let mut r = Rng::new(404);
+    let mut layers = vec![];
+    for layer in 0..n {
+        let h: Vec<f64> = rand_f32(&mut r, 3 * d, 1.0, 0.4).into_iter().map(f64::from).collect();
+        let l: Vec<f64> = rand_f32(&mut r, 3 * d, 1.0, -0.4).into_iter().map(f64::from).collect();
+        let fit = extract_direction(&h, &l, 3, 3, d, &DirectionConfig::default()).map_err(rustmlx::Error::InvalidArgument)?;
+        layers.push(LayerDirection { layer, fit });
+    }
+    let bundle = DirectionBundle { hidden_size: d, layers };
+    let sel_h = vec![vec![3u32, 11, 27, 5], vec![42, 19, 8, 51]];
+    let sel_l = vec![vec![9u32, 14, 33, 2], vec![60, 7, 21, 40]];
+    let cfg = AutoSelectConfig { min_depth_frac: 0.0, max_depth_frac: 1.0, top_m: 2, alphas: vec![0.5, 1.0], max_harmless_kl: 10.0, ..Default::default() };
+    let rg = auto_select(&mut mg, &bundle, &sel_h, &sel_l, &cfg)?;
+    let rc = auto_select(&mut mc, &bundle, &sel_h, &sel_l, &cfg)?;
+    assert!(mg.steer.is_none() && mc.steer.is_none(), "auto_select must restore model.steer = None");
+    assert_eq!(rg, rc, "DeepSeek2 auto_select GPU != CPU");
+    // 2 Single + BroadcastBest (no Window under 4 blocks) = 3 targets * 2 alphas
+    assert_eq!(rg.candidates.len(), 6);
+    assert!(rg.candidates.iter().any(|c| c.label == format!("broadcast(0..{n})")), "{:?}", rg.candidates);
+    let last = |m: &rustmlx::nn::LlamaModel, t: &[u32]| -> Result<Vec<f32>> { m.forward(t, &mut m.new_cache(), true)?.to_vec() };
+    let base: Vec<Vec<f32>> = sel_l.iter().map(|t| last(&mg, t)).collect::<Result<_>>()?;
+    for c in &rg.candidates {
+        mg.steer = Some(rg.bundle.to_steer(c.target, PositionTarget::All, cfg.steer_mode, c.alpha, Device::Gpu)?);
+        let mut kl = 0.0;
+        for (b, t) in base.iter().zip(&sel_l) {
+            kl += kl_divergence_logits(b, &last(&mg, t)?)?;
+        }
+        assert_eq!((kl / sel_l.len() as f64).to_bits(), c.harmless_kl.to_bits(), "{}: harmless KL != hand-steered", c.label);
+        assert!(c.harmless_kl > 0.0, "{}: steering had no effect", c.label);
+    }
+    mg.steer = None;
+
+    // `abliterate --target broadcast` (SteerLayers::broadcast_all) spans the MLA blocks; a count
+    // taken from `model.layers` (empty on DeepSeek2) is refused
+    use rustmlx::abliterate::{DirectionSteerMode, SteerLayers};
+    let all = SteerLayers::broadcast_all(&mg)?;
+    assert_eq!(all, SteerLayers::BroadcastBest { num_layers: n });
+    let e = bundle.to_steer(SteerLayers::BroadcastBest { num_layers: mg.layers.len() }, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Gpu).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("num_layers >= 1"), "{e:?}");
+    let t = [3u32, 11, 27, 5, 42];
+    let base = last(&mg, &t)?;
+    mg.steer = Some(bundle.to_steer(all, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Gpu)?);
+    mc.steer = Some(bundle.to_steer(all, PositionTarget::All, DirectionSteerMode::ProjectOut, 1.0, Device::Cpu)?);
+    let (yg, yc) = (last(&mg, &t)?, last(&mc, &t)?);
+    assert_eq!(yg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), yc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "broadcast-steered DeepSeek2 GPU != CPU");
+    assert_ne!(yg, base, "broadcast steering had no effect");
     Ok(())
 }

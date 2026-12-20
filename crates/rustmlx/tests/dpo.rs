@@ -329,3 +329,25 @@ fn dpo_config_validation_trainer_guards_and_exact_scalar_loss_oracles() {
     let want_orpo = sub(aw, mul(log_sig(log_odds), 0.35));
     assert_eq!(got_orpo_35.to_bits(), want_orpo.to_bits(), "ORPO loss {got_orpo_35} != {want_orpo}");
 }
+
+/// LoRA (`LoraTrainer`) and preference (`DpoTrainer`) training refuse a model with residual
+/// steering attached, at construction and at every step, like full fine-tuning and imatrix.
+#[test]
+fn lora_and_dpo_trainers_refuse_attached_steering() {
+    use rustmlx::Error;
+    use rustmlx::lora::{LoraTrainer, completion_mask};
+    use rustmlx::steer::{PositionTarget, ResidualSteer};
+    let mut m = build_pref_model(false, Device::Cpu);
+    LoraAdapter::new(&m, LoraConfig { r: 4, alpha: 8.0, seed: 5, ..LoraConfig::all_linear() }).unwrap().install_into(&mut m).unwrap();
+    let mut lt = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
+    let mut dt = DpoTrainer::new(&m, DpoConfig::dpo(0.25), 1e-3, 0.0).unwrap();
+    let dir = Array::from_slice(&[0.25f32; D], &[D], Device::Cpu).unwrap();
+    m.steer = Some(ResidualSteer::add_direction(0, PositionTarget::All, dir, 0.5).unwrap());
+    let steered = |e: Option<Error>| matches!(e, Some(Error::InvalidArgument(ref s)) if s.contains("residual steering"));
+    assert!(steered(LoraTrainer::new(&m, 1e-3, 0.0).err()), "LoraTrainer::new accepted a steered model");
+    assert!(steered(DpoTrainer::new(&m, DpoConfig::dpo(0.25), 1e-3, 0.0).err()), "DpoTrainer::new accepted a steered model");
+    let toks = [1u32, 5, 9, 13, 17];
+    assert!(steered(lt.step(&mut m, &toks, &completion_mask(2, toks.len())).err()), "LoraTrainer::step trained under steering");
+    let pair = PreferencePair::new(2, vec![1, 5, 9, 13, 17], vec![1, 5, 21, 25, 29]).unwrap();
+    assert!(steered(dt.step_pair(&mut m, pair).err()), "DpoTrainer::step_pair trained under steering");
+}

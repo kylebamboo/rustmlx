@@ -4,10 +4,15 @@
 //! Supports both modern pre-split 3D `attn_k_b` / `attn_v_b` GGUFs and legacy `attn_kv_b` GGUFs,
 //! direct `attn_q` (V2-Lite) or low-rank `attn_q_a`/`attn_q_b` (V3/R1/Kimi K2), dense leading
 //! layers, and V3-routed MoE (`sigmoid` + `exp_probs_b` + grouped top-k + `routed_scaling_factor`).
+//! Also Mistral Small 4 (`mistral4`): the same graph with softmax routing, a shared expert, a
+//! fused `ffn_gate_up_exps` tensor (gate rows, then up rows, per expert) and the Llama-4 query
+//! temperature (`attention.temperature_scale`, [`crate::nn::Config::attn_temp_scale`]).
 
-use super::model::{GgufLoadOptions, ModelConfig, md_err};
+use super::config::{GgufLoadOptions, ModelConfig, md_err};
 use super::{Gguf, SUPPORTED_QUANT};
-use crate::deepseek2::{DeepSeek2Config, DeepSeek2Extra, MlaBlock, MlaQueryProj};
+use crate::deepseek2::{
+    DeepSeek2Config, DeepSeek2Extra, DeepSeek2MtpBlock, DeepSeek2MtpHead, MlaBlock, MlaQueryProj,
+};
 use crate::moe::{Experts, SharedExpert, SparseMoe};
 use crate::nn::{Embedding, FeedForward, Linear, LlamaModel, Mlp, Projections, RmsNorm};
 use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
@@ -46,6 +51,7 @@ fn is_known_deepseek2_tensor(gguf: &str, layers: usize, mtp_layers: usize) -> bo
             | "ffn_gate_inp.weight"
             | "exp_probs_b.bias"
             | "ffn_gate_exps.weight"
+            | "ffn_gate_up_exps.weight"
             | "ffn_up_exps.weight"
             | "ffn_down_exps.weight"
             | "ffn_gate_shexp.weight"
@@ -60,7 +66,7 @@ impl Gguf {
         name: &str,
         num_heads: usize,
         head_dim: usize,
-        rs: &super::model::RopeScaling,
+        rs: &super::config::RopeScaling,
     ) -> Result<DeepSeek2Config> {
         let k = |s: &str| format!("{name}.{s}");
         let kv_lora_rank = self
@@ -93,14 +99,17 @@ impl Gguf {
                 reference::mla::MLA_MAX_DK
             )));
         }
-        // YaRN mscale attention adjustment: llama.cpp / HF DeepSeek-V2/V3 multiplies 1/sqrt(d_k)
-        // by mscale^2 when YaRN scaling is active (mscale = 0.1 * mscale_all_dim * ln(factor) + 1).
+        // YaRN mscale attention adjustment, as the GGUF reference computes it: 1/sqrt(d_k) is multiplied by
+        // mscale^2 with mscale = attn_factor * (1 + yarn_log_multiplier * ln(factor)) when YaRN scaling is
+        // active. The converter writes `yarn_log_multiplier` as 0.1 * mscale_all_dim (0.1 for V3 / Kimi /
+        // Mistral Small 4, whose mscale_all_dim is 1; 0.0707 for V2-Lite's 0.707); absent means 0.1.
         let base_scale = 1.0f32 / (key_len as f32).sqrt();
         let attn_scale = if rs.kind.as_deref() == Some("yarn")
             && let Some(factor) = rs.factor.filter(|&f| f > 1.0)
         {
             let af = rs.attn_factor.unwrap_or(1.0);
-            let m = 0.1 * af * factor.ln() + 1.0;
+            let log_mul = rs.yarn_log_mul.filter(|m| m.is_finite()).unwrap_or(0.1);
+            let m = af * (log_mul * factor.ln() + 1.0);
             (base_scale as f64 * m * m) as f32
         } else {
             base_scale
@@ -114,6 +123,8 @@ impl Gguf {
             num_heads,
             attn_scale,
             rope_traditional: true,
+            mistral4: name == "mistral4",
+            exact_moe_down: name == "mistral4",
         })
     }
 
@@ -146,8 +157,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", info.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
+                let w = self.gguf_weight(name, fmt, &info.shape())?;
                 return Ok(Linear::Gguf { w, bias: None });
             }
             let w = self.array(name)?;
@@ -171,13 +181,58 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", info.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
+                let w = self.gguf_weight(name, fmt, &info.shape())?;
                 return w.try_dequantize(act);
             }
             let a = self.array(name)?;
             let a = if a.dtype() != act { a.try_astype(act)? } else { a };
             detach(a)
+        };
+
+        // `ffn_gate_up_exps` `[E, 2I, D]`: gate rows then up rows of each expert. Quantised rows are
+        // whole blocks, so the split is a byte copy and exact for every supported type (Q4_K: row ranges
+        // of the stack, used in place).
+        let load_gate_up = |name: &str, e: usize, im: usize, d: usize| -> Result<(Experts, Experts)> {
+            let t = self.need(name)?;
+            if t.shape() != [e, 2 * im, d] {
+                return Err(Error::Format(format!("{name}: expected [{e}, {}, {d}], got {:?}", 2 * im, t.shape())));
+            }
+            if t.ty.dtype().is_none() {
+                let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
+                    Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
+                })?;
+                // the file's own words, mapped: gate and up are row ranges of every expert of the one stack, used in place
+                // (any other case, a copy or a repacked format, keeps the byte split into two independent weights below)
+                if fmt.verbatim()
+                    && let Some(stack) = self.mapped_weight(name, t.offset, t.offset + t.nbytes, fmt, &[e, 2 * im, d])?
+                {
+                    let mut halves = stack.try_split_expert_rows(&[im, im])?.into_iter();
+                    let (Some(gw), Some(uw)) = (halves.next(), halves.next()) else {
+                        return Err(Error::Internal(format!("{name}: split into fewer than two halves")));
+                    };
+                    return Ok((Experts::Gguf { w: gw }, Experts::Gguf { w: uw }));
+                }
+                let rows = e * 2 * im;
+                if rows == 0 || !t.nbytes.is_multiple_of(rows) {
+                    return Err(Error::Format(format!("{name}: {} bytes not divisible by {rows} rows", t.nbytes)));
+                }
+                let half = im * (t.nbytes / rows);
+                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
+                let (mut g, mut u) = (Vec::with_capacity(e * half), Vec::with_capacity(e * half));
+                for ex in raw.chunks_exact(2 * half) {
+                    g.extend_from_slice(&ex[..half]);
+                    u.extend_from_slice(&ex[half..]);
+                }
+                let gw = GgufWeight::from_blocks(&g, fmt, &[e, im, d], dev)?;
+                let uw = GgufWeight::from_blocks(&u, fmt, &[e, im, d], dev)?;
+                self.release_tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
+                return Ok((Experts::Gguf { w: gw }, Experts::Gguf { w: uw }));
+            }
+            let a = self.array(name)?;
+            let a = if a.dtype() != act { a.try_astype(act)? } else { a };
+            let g = detach(a.try_slice(1, 0, im)?.try_contiguous()?)?;
+            let u = detach(a.try_slice(1, im, 2 * im)?.try_contiguous()?)?;
+            Ok((Experts::Dense { w: g }, Experts::Dense { w: u }))
         };
 
         let load_experts = |name: &str| -> Result<Experts> {
@@ -186,8 +241,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", info.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
+                let w = self.gguf_weight(name, fmt, &info.shape())?;
                 return Ok(Experts::Gguf { w });
             }
             let w = self.array(name)?;
@@ -209,7 +263,7 @@ impl Gguf {
         let d_v = ds_cfg.v_head_dim;
         let mut layers = Vec::with_capacity(c.num_layers);
 
-        for i in 0..c.num_layers {
+        let load_mla_block = |i: usize, use_moe: bool| -> Result<MlaBlock> {
             let p = format!("blk.{i}");
             let input_norm = load_norm(&format!("{p}.attn_norm.weight"))?;
             let q_proj = if ds_cfg.q_lora_rank.is_some() {
@@ -265,10 +319,15 @@ impl Gguf {
             let o_proj = load_linear(&format!("{p}.attn_output.weight"))?;
             let post_attn_norm = load_norm(&format!("{p}.ffn_norm.weight"))?;
 
-            let mlp = if let Some(mc_moe) = c.moe.as_ref().filter(|m| m.is_sparse(i)) {
+            let mlp = if use_moe
+                && let Some(mc_moe) = c.moe.as_ref()
+            {
                 let router = load_linear(&format!("{p}.ffn_gate_inp.weight"))?;
-                let gate = load_experts(&format!("{p}.ffn_gate_exps.weight"))?;
-                let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
+                let (gate, up) = if self.info(&format!("{p}.ffn_gate_up_exps.weight")).is_some() {
+                    load_gate_up(&format!("{p}.ffn_gate_up_exps.weight"), mc_moe.num_experts, mc_moe.moe_intermediate_size, c.hidden_size)?
+                } else {
+                    (load_experts(&format!("{p}.ffn_gate_exps.weight"))?, load_experts(&format!("{p}.ffn_up_exps.weight"))?)
+                };
                 let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
                 let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
                     Some(detach(self.array(&format!("{p}.exp_probs_b.bias"))?)?)
@@ -305,7 +364,7 @@ impl Gguf {
                 FeedForward::Dense(Mlp { gate_up: Projections::new(vec![g, u])?, down: d })
             };
 
-            layers.push(MlaBlock {
+            Ok(MlaBlock {
                 input_norm,
                 q_proj,
                 kv_a,
@@ -315,8 +374,51 @@ impl Gguf {
                 o_proj,
                 post_attn_norm,
                 mlp,
+            })
+        };
+
+        for i in 0..c.num_layers {
+            let is_sparse = c.moe.as_ref().is_some_and(|m| m.is_sparse(i));
+            layers.push(load_mla_block(i, is_sparse)?);
+        }
+
+        // Load optional DeepSeek-V3 / R1 / GLM MLA MTP blocks (`blk.{L + m}.nextn.*`).
+        // Gracefully skip if a community quant stripped the `nextn` tensors while keeping metadata.
+        let mut mtp_blocks = Vec::new();
+        let mtp_layers = if opts.skip_mtp { 0 } else { mc.mtp_layers };
+        for m in 0..mtp_layers {
+            let im = c.num_layers + m;
+            let eh_name = format!("blk.{im}.nextn.eh_proj.weight");
+            if self.info(&eh_name).is_none() {
+                break;
+            }
+            let enorm = load_norm(&format!("blk.{im}.nextn.enorm.weight"))?;
+            let hnorm = load_norm(&format!("blk.{im}.nextn.hnorm.weight"))?;
+            let eh_proj = load_linear(&eh_name)?;
+            let use_moe = self.info(&format!("blk.{im}.ffn_gate_inp.weight")).is_some();
+            let block = load_mla_block(im, use_moe)?;
+            let head_norm = if self.info(&format!("blk.{im}.nextn.shared_head_norm.weight")).is_some() {
+                Some(load_norm(&format!("blk.{im}.nextn.shared_head_norm.weight"))?)
+            } else if self.info(&format!("blk.{im}.nextn.shared_head.norm.weight")).is_some() {
+                Some(load_norm(&format!("blk.{im}.nextn.shared_head.norm.weight"))?)
+            } else {
+                None
+            };
+            let head_proj = if self.info(&format!("blk.{im}.nextn.shared_head.weight")).is_some() {
+                Some(load_linear(&format!("blk.{im}.nextn.shared_head.weight"))?)
+            } else {
+                None
+            };
+            mtp_blocks.push(DeepSeek2MtpBlock {
+                enorm,
+                hnorm,
+                eh_proj,
+                block,
+                head_norm,
+                head_proj,
             });
         }
+        let mtp = (!mtp_blocks.is_empty()).then(|| Box::new(DeepSeek2MtpHead { blocks: mtp_blocks }));
 
         let cfg = c.clone();
 
@@ -331,6 +433,7 @@ impl Gguf {
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,
+            install_in_progress: false,
             steer: None,
             decoder_prefix: "model".into(),
             lm_head_prefix: "lm_head".into(),
@@ -339,8 +442,12 @@ impl Gguf {
             inkling2: None,
             muse: None,
             gemma4: None,
-            deepseek2: Some(Box::new(DeepSeek2Extra { config: ds_cfg, layers })),
+            deepseek2: Some(Box::new(DeepSeek2Extra { config: ds_cfg, layers, mtp })),
             glm5: None,
+            gpt_oss: None,
+            nanbeige: None,
+            nemotron_h: None,
+            media: None,
             f32_residual: opts.f32_residual,
         })
     }

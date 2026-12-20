@@ -162,6 +162,9 @@ pub enum Scaling {
     Dynamic { factor: f64, max_position_embeddings: f64 },
     /// Llama 3.1: smooth per-frequency interpolation.
     Llama3 { factor: f64, low_freq_factor: f64, high_freq_factor: f64, original_max_position_embeddings: f64 },
+    /// Per-frequency divisors, llama.cpp's `freq_factors` (a GGUF `rope_freqs.weight`, e.g. the
+    /// converter's Llama 3.1 factors): `inv_j = e_j / f64(divisors[j])`, `divisors.len() == d / 2`.
+    FreqDivisors { divisors: Vec<f32> },
     /// YaRN: a ramp between interpolated and extrapolated frequencies, and an attention
     /// factor applied to the tables.
     Yarn { factor: f64, original_max_position_embeddings: f64, beta_fast: f64, beta_slow: f64, truncate: bool, attention_factor: f64 },
@@ -193,8 +196,11 @@ pub fn default_inv_freq(dims: usize, base: f64) -> Vec<f64> {
 pub fn inv_freq(dims: usize, base: f64, scaling: &Scaling, seq_len: u64) -> Vec<f64> {
     let e = default_inv_freq(dims, base);
     let d = dims as f64;
+    if let Scaling::FreqDivisors { divisors } = scaling {
+        return e.iter().zip(divisors).map(|(&x, &f)| x / f64::from(f)).collect();
+    }
     match *scaling {
-        Scaling::None => e,
+        Scaling::None | Scaling::FreqDivisors { .. } => e,
         Scaling::Linear { factor } => e.iter().map(|&x| x / factor).collect(),
         Scaling::Dynamic { factor, max_position_embeddings: m } => {
             let l = seq_len as f64;
@@ -262,6 +268,24 @@ pub fn tables_from_inv_freq(offset: u32, t: usize, inv: &[f64], scale: f64, amp:
         for &f in inv {
             let (s, c) = sin_cos_f64(pos * f);
             cos.push(crate::fp::flush((amp * c) as f32)); // RNE; flushed to match GPU operand DAZ
+            sin.push(crate::fp::flush((amp * s) as f32));
+        }
+    }
+    (cos, sin)
+}
+
+/// cos/sin tables in which every (row, pair) has its own integer position (multi-axis RoPE:
+/// M-RoPE / vision RoPE): `angle = (pos[r * n + j] * scale) * inv_j` with `n = inv.len()`, then
+/// as [`tables_from_inv_freq`]. With `pos[r * n + j] = offset + r` this is exactly
+/// `tables_from_inv_freq(offset, rows, ..)`, bit for bit. `pos.len()` must be a multiple of `n`.
+pub fn tables_from_positions(pos: &[u32], inv: &[f64], scale: f64, amp: f64) -> (Vec<f32>, Vec<f32>) {
+    let n = inv.len().max(1);
+    let mut cos = Vec::with_capacity(pos.len());
+    let mut sin = Vec::with_capacity(pos.len());
+    for row in pos.chunks(n) {
+        for (&p, &f) in row.iter().zip(inv) {
+            let (s, c) = sin_cos_f64((p as f64 * scale) * f);
+            cos.push(crate::fp::flush((amp * c) as f32));
             sin.push(crate::fp::flush((amp * s) as f32));
         }
     }

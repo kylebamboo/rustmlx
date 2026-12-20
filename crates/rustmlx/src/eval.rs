@@ -38,6 +38,8 @@ mod cpu;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod fast_attn;
+pub(crate) mod fast_rel_sink;
+pub(crate) mod fast_norm;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 mod gpu;
@@ -431,15 +433,23 @@ fn commit(node: &Array, resolved: &mut Resolved) -> Result<()> {
     Ok(())
 }
 
-/// Pipelined backpressure flush: waits ONLY on the oldest committed command buffer so its
-/// intermediate buffers return to the pool while newer inflight CBs stay running on the GPU.
+/// Pipelined backpressure flush: waits ONLY on the oldest committed command buffer, and only while a
+/// newer one is queued behind it, so its intermediate buffers return to the pool while the GPU keeps running.
 fn flush_oldest(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
     while batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
-        if batch.inflight.is_empty() {
+        // Wait for the oldest command buffer only while a newer one stays queued behind it: waiting
+        // for the only one drains the GPU, and its successor then pays the driver's scheduling
+        // latency (15 to 50 ms per command buffer at 4096 prefill tokens, 0.5 s of a 3.1 s
+        // forward). The open command buffer joins the queue once it holds a quarter of the byte
+        // limit (or at SUBMIT_DISPATCHES). Worst case with node-sized outputs: the waited-for buffer
+        // (up to the limit plus the node that crossed it), the queued one and the open one are alive
+        // together, about twice the limit (measured 384 MiB for 96 MiB nodes,
+        // tests/flush_pipeline.rs); `kvcache::estimate` counts that (`EVAL_FLUSH_BYTES`).
+        if batch.open_bytes >= BATCH_MAX_BYTES / 4 || batch.open_dispatches >= BATCH_MAX_DISPATCHES {
             batch.submit();
-            if batch.inflight.is_empty() {
-                break;
-            }
+        }
+        if batch.inflight.len() < 2 {
+            break;
         }
         let mut f = batch.inflight.remove(0);
         batch.bytes = batch.bytes.saturating_sub(f.bytes);
@@ -449,13 +459,21 @@ fn flush_oldest(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
             commit(&n, resolved)?;
         }
     }
-    if batch.inflight.is_empty() && batch.open.is_none() {
-        for n in std::mem::take(&mut batch.nodes) {
-            commit(&n, resolved)?;
+    if batch.open.is_none() {
+        match batch.inflight.last_mut() {
+            // views recorded since the last submit (no dispatch of their own) read buffers that the
+            // newest queued command buffer may still be writing: they become Ready when it is waited
+            // for, instead of holding their large input storages unaccounted until the next flush
+            Some(last) => last.nodes.extend(std::mem::take(&mut batch.nodes)),
+            None => {
+                for n in std::mem::take(&mut batch.nodes) {
+                    commit(&n, resolved)?;
+                }
+                batch.bytes = 0;
+                batch.dispatches = 0;
+                batch.keep_alive.clear();
+            }
         }
-        batch.bytes = 0;
-        batch.dispatches = 0;
-        batch.keep_alive.clear();
     }
     Ok(())
 }

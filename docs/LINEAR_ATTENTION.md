@@ -130,7 +130,12 @@ qwen3_5.py:347).
 
 Dense SwiGLU MLP (`Qwen3_5MLP`, modeling:900-916) for every published dense size. The A3B/A17B
 MoE variants (`Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe_text`, 256 experts,
-8 per token, a gated shared expert) are a separate architecture; we refuse them (notes below).
+8 per token, a gated shared expert) share the hybrid decoder and swap the MLP for a sparse MoE. They
+load from `qwen35moe` GGUF files and from safetensors (`qwen3_5_moe_text`, experts as per-expert 2-D
+tensors, `switch_mlp`, or the `transformers` v5 fused `experts.gate_up_proj`; [moe.md](moe.md)). The
+safetensors path is tested on synthetic checkpoints only
+(`tests/quantize_ext/main.rs`, `hf_to_gguf_qwen35_qwen2moe_qwen3moe_qwen35moe_roundtrip_bit_identical`);
+no real A3B/A17B checkpoint was tried.
 
 ## Where our definitions differ from HF (all within bf16 rounding)
 
@@ -184,7 +189,7 @@ What is exact and how it is checked (`tests/linear_attention/`):
   a clean run's bits (`linear::tests::retry_after_a_failed_decode_eval_equals_a_clean_run`, a failure at
   every allocation of a decode step; an in-place update fails it). Same decode speed as in place (0.8B:
   38.6 ms/token both).
-- In the KV cache (`kvcache.rs`: `linear_state(i)`, committed with the KV rows): a chunked call that fails
+- In the KV cache (`kvcache.rs`: `linear_state(i)`, committed with the KV rows in `kvcache/commit.rs`): a chunked call that fails
   restores the conv and S states with the length and rows, and a retry equals a fresh run bit for bit
   (`failed_chunked_forward_restores_linear_states`, full and window modes, both streams), also under an
   injected allocation failure at every point of the call, swept, with and without a prefix: states and
@@ -291,7 +296,7 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
   pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`); tg64 41.4-42.1 in the matvec session. rustmlx:
   0.46x prefill, 0.64x decode (0.14x before the matvec schedule). The rest of the decode gap: layers
   with K = 4096 / 12288 are bound by the single chain per output (llama.cpp splits K across a
-  simdgroup), plus about 5 ms of elementwise and norm steps (docs/ROADMAP.md, "Dense matrix-vector
+  simdgroup), plus about 5 ms of elementwise and norm steps (docs/PERFORMANCE.md, "Dense matrix-vector
   round").
 
 Prefill recurrence cost (0.8B, 512 tokens, 18 layers): 24.4 ms before, 17.9 ms after software
@@ -325,7 +330,9 @@ Keys: `qwen35.ssm.conv_kernel` (K), `ssm.state_size` (Dk; llama.cpp also uses it
 table's 0.25 for `qwen35`);
 `rope.dimension_sections` (mRoPE, which reduces to plain RoPE for text) is ignored;
 `nextn_predict_layers`: that many multi-token-prediction blocks follow the decoder in `block_count`
-(1579b02 exports the MTP head) and are skipped. The attention output gate is always on.
+(1579b02 exports the MTP head) and are skipped on `qwen35` / `qwen35moe` (the decoder is
+`block_count - nextn_predict_layers` layers; `Gguf::load_model`). `qwen4exp` instead loads its one
+NextN block (`blk.40`) as an MTP head for speculative decoding ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)). The attention output gate is always on.
 
 Every tensor is converted to f32 before these transforms, so `w + 1` is exactly our `f32(w) + 1`. The
 tiled value-head order (Hk < Hv: stored head `r·Hk + g` = Hugging Face head `g·(Hv/Hk) + r`) is undone
@@ -358,12 +365,21 @@ stacked layout and the MTP block):
 ### Open issues (v1)
 - **Dense bf16 decode.** Done (`matvec.metal`, one chain per output, a fusion head): 9B 5.3 -> 26.6
   tok/s. Further gains need a faster chain step (T2-safe) or a dense split-K (a contract change;
-  options in docs/ROADMAP.md, "Dense matrix-vector round").
-- **Recurrence speed.** One simdgroup per value column re-reads q and k per column; sharing them through
-  threadgroup memory, or packing several columns per simdgroup with the same lane order (mlx-lm packs
-  8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time. The fused conv + gate graph is
-  about 40 small nodes per layer (fused into a few dispatches).
-- **Not supported:** `qwen3_5_moe` / `qwen4` HF v5 safetensors (fused `gate_up_proj` expert tensors; `qwen35moe` and `qwen4exp` GGUF files are supported) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). Second-order gradients through the recurrence: refused (`Error::Unsupported`). LoRA and
+  options in docs/PERFORMANCE.md, "Dense matrix-vector round").
+- **Recurrence speed.** Decode is fused: for B = 1 and T <= 8 (cached decode and MTP verify) a GDN
+  layer runs 3 dispatches besides its projections, `gdn_pre_t1` (conv + SiLU, q/k L2 norm, beta,
+  alpha), the T = 1 recurrence `rx_gdr_t1_f32` and `gdn_post_norm_t1` (norm, gate, head reorder), all
+  0-ULP T2 (`gdn_decode.metal`, `crates/rustmlx/src/linear/fused_t1.rs`); batched serve decode (B >= 2)
+  has its own pointer-array kernels in the same file. A LoRA adapter on the layer keeps the fused
+  path: the input projections are adapted before `gdn_pre_t1`, and with an adapter on `out_proj`
+  the post kernel emits the Hugging Face head order so the adapted projection runs as on the
+  unfused path (bit-identical, `lora_adapted_hybrid_decode_takes_the_fused_path_bit_exactly`; a
+  synthetic 8-layer, 6-GDN, D = 1024 bf16 model with an all-linear r = 8 adapter decodes in 244
+  instead of 270 dispatches, 2.7 instead of 3.1 ms per token on an M-series GPU). Prefill
+  chunks (T > 8) keep the bulk path, where one simdgroup per value column re-reads q and k per column;
+  sharing them through threadgroup memory, or packing several columns per simdgroup with the same lane
+  order (mlx-lm packs 8 rows into a simdgroup, `gated_delta.py:247`), would cut prefill time.
+- **Not supported:** `qwen4` HF safetensors (`qwen4exp` GGUF files are supported) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). Second-order gradients through the recurrence: refused (`Error::Unsupported`). LoRA and
   first-order autodiff are supported ([lora.md](lora.md#hybrid-models-qwen35),
   [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md)). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
@@ -390,7 +406,7 @@ stacked layout and the MTP block):
 
 ## Not supported (notes)
 
-- **Qwen3.5-MoE HF safetensors** (A3B/A17B, `Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe_text`): `qwen35moe` GGUF files are supported (llama.cpp splits the experts into `ffn_{gate,up,down}_exps`), whereas HF v5 safetensors checkpoints fuse `gate_up_proj` expert tensors and remain refused with a clear error.
+- **Qwen3.5-MoE HF safetensors** (A3B/A17B, `Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe_text`): no longer refused. Float checkpoints load, including the v5 fused `experts.gate_up_proj` layout (synthetic tests only; see "MLP and MoE"); MLX-quantised fused experts are refused. `qwen35moe` GGUF files load too.
 - **Qwen3-Next** (`qwen3_next`): same gated delta rule, but `in_proj_qkvz`/`in_proj_ba` are
   grouped per key head and every MLP is MoE: refused.
 - **Qwen4 (`qwen4exp` GGUF vs HF safetensors):** `qwen4exp` GGUF files (`Qwen4-35B-A3B`, single-file or multi-shard split) are supported for inference and LoRA / packed-expert QLoRA ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)); HF safetensors `qwen4_text` / `qwen4_exp` checkpoints remain unsupported until split/un-fused expert loading is added.

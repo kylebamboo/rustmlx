@@ -63,8 +63,8 @@ training & optimiser options:
 
 adapter rank, DoRA, IA3, targets & export options:
   --dora                           Enable DoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
-  --ia3                            Enable IA3 scaling vectors (PEFT peft_type = IA3, ia3_l)
-  --feedforward-modules LIST       IA3 input-scaled feedforward modules (default: down_proj, or o_proj on MoE)
+  --ia3                            Enable IA3 scaling vectors (PEFT IA3, ia3_l; refuses rank/alpha/rslora/dropout/seed/pattern/LoRA+ flags)
+  --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)
   --alpha A                        LoRA alpha > 0 (default: 16.0)
   --rslora                         Rank-stabilised scaling alpha / sqrt(r)
@@ -144,9 +144,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
     let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
     let (mut rank_set, mut alpha_set, mut dropout_set, mut seed_set) = (false, false, false, false);
+    let mut seen_flags = Vec::<String>::new();
 
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
+        if a.starts_with("--") {
+            seen_flags.push(a.clone());
+        }
         let mut val = |what: &str| -> String {
             args.next().unwrap_or_else(|| {
                 eprintln!("{a} needs {what}");
@@ -242,6 +246,29 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
+    // before the --ia3 flag checks: the --init-adapter refusal is the more specific one
+    if init_adapter.is_some()
+        && (cfg.use_dora
+            || use_ia3
+            || ia3_ffn_spec.is_some()
+            || cfg.use_rslora
+            || rank_set
+            || alpha_set
+            || dropout_set
+            || seed_set
+            || targets_spec.is_some()
+            || !cfg.rank_pattern.is_empty()
+            || !cfg.alpha_pattern.is_empty()
+            || layers_spec.is_some()
+            || train_norms
+            || train_lm_head
+            || !extra_saved.is_empty())
+    {
+        return Err(Error::InvalidArgument(
+            "--init-adapter loads an existing adapter and cannot be combined with adapter-creation flags (--rank, --alpha, --dora, --ia3, --rslora, --dropout, --seed, --targets, --layers, --train-norms, --train-lm-head, --modules-to-save, --feedforward-modules, --rank-pattern, --alpha-pattern)".into(),
+        ));
+    }
+    rustmlx::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
     if merged_dtype.is_some() && save_merged.is_none() {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
     }
@@ -297,26 +324,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     if let Some(init_dir) = &init_adapter {
-        if cfg.use_dora
-            || use_ia3
-            || ia3_ffn_spec.is_some()
-            || cfg.use_rslora
-            || rank_set
-            || alpha_set
-            || dropout_set
-            || seed_set
-            || targets_spec.is_some()
-            || !cfg.rank_pattern.is_empty()
-            || !cfg.alpha_pattern.is_empty()
-            || layers_spec.is_some()
-            || train_norms
-            || train_lm_head
-            || !extra_saved.is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "--init-adapter loads an existing adapter and cannot be combined with adapter-creation flags (--rank, --alpha, --dora, --ia3, --rslora, --dropout, --seed, --targets, --layers, --train-norms, --train-lm-head, --modules-to-save, --feedforward-modules, --rank-pattern, --alpha-pattern)".into(),
-            ));
-        }
         LoraAdapter::load_into(init_dir, &mut model)?;
     } else {
         if let Some(spec) = &layers_spec {

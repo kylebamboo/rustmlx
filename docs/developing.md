@@ -11,6 +11,19 @@
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
   binary.
 - `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`).
+  It also keeps the macOS GPU shader archive cache bounded (`gpu_cache`): every process that opens a
+  Metal device makes macOS leave a ~7 MB `gpuarchiver-<hex>` folder under
+  `$(getconf DARWIN_USER_CACHE_DIR)com.apple.gpuarchiver` and nothing removes them (test runs filled it to
+  171 GB). `make lint` runs it as an explicit step (`cargo run -p policy --bin gpu_cache`; plain
+  `cargo test -p policy` never deletes anything). Above a soft limit (20 GB; `RUSTMLX_GPU_CACHE_LIMIT_GB`
+  overrides) it deletes `gpuarchiver-*` folders with no write anywhere in their tree in the last 60
+  minutes, oldest first, down to half the limit, and fails only if a fresh measurement is still above twice
+  the limit (entries it never deletes count toward the size; if they alone exceed half the soft limit it only aims
+  for the hard limit). Folders it must leave alone (recent, unreadable or oversized trees) are counted in the failure message. Only real directories that are direct children of the cache folder are removed. Sizes are
+  estimated (about 1.5 s scan, evenly sampled, scaled by folder count) and re-measured at checkpoints.
+  `RUSTMLX_GPU_CACHE_DIR` points it at another folder, which must be named `com.apple.gpuarchiver` or be
+  allowed with `RUSTMLX_GPU_CACHE_PRUNE=1` (never `/`, `$HOME` or anything shallower than 3 components).
+  It passes silently off macOS.
 - `crates/rustmlx`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
   GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `bert`/`BertModel`,
   `moe`, `lora`, GGUF and safetensors I/O, and the BPE / SPM-BPE / WordPiece tokenizers.
@@ -62,16 +75,18 @@ and reference math only through `ops`.
 ## Checks
 
 ```
-make check          # clippy (all rules denied) + policy + full test suite in release and in debug
-                    # (`make test-debug`); the pre-commit hook (`make hooks`)
+make check          # clippy (all rules denied) + policy + full release test suite + targeted debug
+                    # tests (`make test-debug`); the pre-commit hook (`make hooks`)
 make mutants        # print the quantised matmul merge-step kill matrix (docs/MUTATION.md)
-make all            # + fpcheck --full, 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
+make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
+                    # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
-`make test-debug` (`cargo test --workspace`, about 3 minutes) exists because the reference must give
-the same bits in every build profile. Release alone hid an LLVM fold that dropped the NaN
+`make test-debug` (the `metal`, `kernels` and `reference` crates plus five core `rustmlx` test
+files, with debug assertions and overflow checks) and `make test-debug-full` (`cargo test
+--workspace`) exist because the reference must give the same bits in every build profile. Release alone hid an LLVM fold that dropped the NaN
 canonicalisation after `sqrt` (see `reference::ops::sqrt`) and a shift overflow in GGUF dequantisation.
 
 Real-model tests are `#[ignore]` and read model paths from environment variables
@@ -81,6 +96,6 @@ run in throwaway virtual environments and are never dependencies.
 ## Benchmarks
 
 `examples/bench_decode.rs` (`--trace` lists one token's dispatches in order), `bench_prefill.rs`
-(`--profile` for GPU time per kernel class),
-`bench_gguf.rs`, `bench_matmul.rs`, `bench_matvec.rs` (decode-shaped dense matmuls), `device_info.rs` (GPU limits and the buffer-pool cap), and
+(`--profile` for GPU time per kernel class, `--trace` for the costliest dispatches by shape),
+`bench_gguf.rs`, `bench_gguf_mm.rs` (prefill-shaped fused GGUF and dense GEMMs: GPU time and TFLOP/s per weight shape), `bench_moe_mm.rs` (bucketed MoE prefill GEMM), `bench_gdr.rs` (the Gated DeltaNet scan), `bench_matmul.rs`, `bench_matvec.rs` (decode-shaped dense matmuls), `device_info.rs` (GPU limits and the buffer-pool cap), and
 `qmm_quality.rs` (accuracy of the quantised matmul definition against f64 on real MLX layers).

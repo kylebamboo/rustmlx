@@ -1,11 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Llama 4 (`general.architecture = "llama4"`, Scout / Maverick) integration tests
 //! (docs/FP_CONTRACT_LLAMA4.md):
-//! 1. `"llama4"` (`LLAMA_VOCAB_PRE_TYPE_GPT4O`) GGUF pre-tokenizer & `<|eot|>` control promotion,
+//! 1. `"llama4"` (`PRE_TYPE_GPT4O`) GGUF pre-tokenizer & `<|eot|>` control promotion,
 //! 2. 2-shard split `llama4` GGUF (`IQ4_XS` / `Q5_K` / `Q6_K` / `Q4_K` / `F32`) with `rope_freqs.weight`,
 //!    iRoPE (`3` interleaved-RoPE + post-RoPE Q/K RMSNorm + `1` NoPE with temperature scaling),
 //!    disjoint chunked local attention, sigmoid pre-input MoE routing, and ungated shared expert,
 //! 3. `GPU == CPU` bit-exact inference, cached decode == prefill, and `attn+experts` `IQ4_XS` QLoRA.
+
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
 
 use rustmlx::gguf::{Arch, ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -192,8 +196,7 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
         ("split.tensors.count".into(), u(total)),
     ];
 
-    let dir = std::env::temp_dir().join(format!("rustmlx-llama4-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-llama4", "e2e");
     let p1: PathBuf = dir.join("l4-00001-of-00002.gguf");
     let p2: PathBuf = dir.join("l4-00002-of-00002.gguf");
     write_gguf_at(&p1, &md1, &s1_ts);
@@ -356,6 +359,45 @@ fn llama4_scout_split_gguf_irope_sigmoid_moe_and_iq4xs_qlora_gpu_eq_cpu() {
     let bad_gate_path = dir.join("l4_bad_gate.gguf");
     write_gguf_at(&bad_gate_path, &bad_gate_md, &per_layer_ts[..per_layer_ts.len() - 1]);
     assert!(matches!(Gguf::open(&bad_gate_path, Device::Cpu).unwrap().load_model(), Err(rustmlx::Error::Unsupported(_))));
+
+    // 5. MoE routing probes (pre-MLP taps) run on Llama 4: on one-token prompts block 0's attention
+    //    output is its value row, so the pre-MLP state post_attn_norm(x + o(v)) is computed here
+    //    independently and routed with SparseMoe::route_tokens; the probe's mass delta must match
+    //    bit for bit, and GPU == CPU.
+    let route_one = |m: &rustmlx::nn::LlamaModel, tok: u32| -> (Vec<u32>, Vec<f32>) {
+        let mm = m.effective_matmul();
+        let layer = &m.layers[0];
+        let rustmlx::nn::Mixer::Attention(a) = &layer.mixer else { panic!("attention mixer") };
+        let x = m.embed.forward(&[tok], m.device).unwrap().try_reshape(&[1, 1, d]).unwrap();
+        let qkv = a.qkv.forward_with(&layer.input_norm.forward(&x).unwrap(), mm).unwrap();
+        let heads: Vec<Array> = (0..h).map(|j| qkv[2].try_slice(-1, (j / (h / hkv)) * hd, (j / (h / hkv) + 1) * hd).unwrap()).collect();
+        let o = Array::try_concatenate(&heads.iter().collect::<Vec<_>>(), 2).unwrap();
+        let x_mid = x.try_binary(&a.o.forward_with(&o, mm).unwrap(), rustmlx::BinaryOp::Add).unwrap();
+        let hm = layer.post_attn_norm.forward(&x_mid).unwrap();
+        let rustmlx::nn::FeedForward::Moe(moe) = &layer.mlp else { panic!("MoE layer") };
+        let (idx, w) = moe.route_tokens(&hm).unwrap();
+        (idx.to_bits().unwrap(), w.try_astype(Dtype::F32).unwrap().to_vec().unwrap())
+    };
+    let mass = |r: (Vec<u32>, Vec<f32>)| -> Vec<f64> {
+        let mut acc = vec![0f64; ne];
+        r.0.iter().zip(&r.1).for_each(|(&e, &w)| acc[e as usize] += f64::from(w));
+        acc
+    };
+    m_cpu.adapter = None;
+    let (ma, mb) = (mass(route_one(&m_gpu, 9)), mass(route_one(&m_gpu, 41)));
+    let want: Vec<f64> = ma.iter().zip(&mb).map(|(a, b)| a - b).collect();
+    let probe = |m: &rustmlx::nn::LlamaModel| rustmlx::abliterate::probe_moe_routing(m, &[vec![9]], &[vec![41]], &[0, 2], 1).unwrap();
+    let (pg, pc) = (probe(&m_gpu), probe(&m_cpu));
+    assert_eq!(pg, pc, "Llama 4 probe_moe_routing GPU != CPU");
+    assert_eq!(pg[&0], want, "Llama 4 pre-MLP probe != independent post_attn_norm(x + o(v)) routing");
+    assert!(want.iter().any(|&v| v != 0.0), "the two prompts route identically: the check is vacuous");
+
+    // the `abliterate --mode excise` up-front check refuses Llama 4 (no bundle, no forward)
+    m_gpu.adapter = None;
+    let out = dir.join("excise-out");
+    let cfg = rustmlx::abliterate::ExciseConfig::dense_default(m_gpu.layers.len());
+    let e = rustmlx::abliterate::check_excise_export_supported(&m_gpu, &cfg, None, &out).unwrap_err().to_string();
+    assert!(e.contains("Llama 4"), "{e}");
 
     std::fs::remove_dir_all(&dir).ok();
 }

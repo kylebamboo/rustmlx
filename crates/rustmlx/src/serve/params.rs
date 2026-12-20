@@ -1,4 +1,4 @@
-//! OpenAI + `llama-server` generation & sampler parameter parsing (`POST /v1/chat/completions`
+//! OpenAI + reference-server generation & sampler parameter parsing (`POST /v1/chat/completions`
 //! and `POST /v1/completions`).
 
 use super::engine::SharedScheduler;
@@ -17,6 +17,8 @@ pub(crate) struct ParsedGenOpts {
     pub cache_prompt: bool,
     pub cache_prefix_tokens: Option<usize>,
     pub grammar: Option<crate::grammar::Grammar>,
+    /// The request's LoRA adapter set (`lora: [{id, scale}]`, else the global scales).
+    pub lora: super::lora_set::AdapterSetKey,
 }
 
 fn parse_f32_opt(
@@ -270,6 +272,7 @@ pub(crate) fn parse_gen_opts(
         cache_prompt,
         cache_prefix_tokens,
         grammar,
+        lora: sched.lora.request_key(root)?,
     })
 }
 

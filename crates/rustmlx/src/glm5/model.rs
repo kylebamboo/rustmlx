@@ -54,6 +54,9 @@ pub struct Glm5Config {
     pub kda_head_k_dim: usize,
     pub kda_head_v_dim: usize,
     pub kda_conv_kernel: usize,
+    /// MLA layers apply no rotary embedding (Kimi-Linear: `mla_use_nope`); the rope slice of the
+    /// query and the shared key passes through unrotated.
+    pub mla_nope: bool,
 }
 
 impl Glm5Config {
@@ -113,13 +116,43 @@ impl Glm5MhcWeights {
     }
 }
 
+/// The q / k / v projections of a KDA block: one fused weight, or three (Kimi-Linear files mix
+/// quantisation types between them, so they stay separate).
+pub enum KdaQkv {
+    Fused(Linear),
+    Split { q: Linear, k: Linear, v: Linear },
+}
+
+impl KdaQkv {
+    fn forward_with(&self, h: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        match self {
+            KdaQkv::Fused(l) => l.forward_with(h, mm),
+            KdaQkv::Split { q, k, v } => {
+                let (q, k, v) = (q.forward_with(h, mm)?, k.forward_with(h, mm)?, v.forward_with(h, mm)?);
+                Array::try_concatenate(&[&q, &k, &v], 2)
+            }
+        }
+    }
+
+    /// The projection weights, in q, k, v order.
+    pub fn linears(&self) -> Vec<&Linear> {
+        match self {
+            KdaQkv::Fused(l) => vec![l],
+            KdaQkv::Split { q, k, v } => vec![q, k, v],
+        }
+    }
+}
+
 /// One Kimi Delta Attention (KDA) linear-attention sublayer.
 pub struct Glm5KdaBlock {
-    pub qkv: Linear,
+    pub qkv: KdaQkv,
     pub conv_weight: Array,
     pub f_a: Linear,
     pub f_b: Linear,
+    /// `A_log` (`exp` is the decay rate), or with [`Self::a_negated`] the stored `-exp(A_log)`.
     pub a_log: Array,
+    /// `a_log` holds the already exponentiated, negated rate (Kimi-Linear GGUF `ssm_a`).
+    pub a_negated: bool,
     pub dt_bias: Option<Array>,
     pub beta_proj: Linear,
     pub g_a: Linear,
@@ -178,6 +211,8 @@ pub struct Glm5Layer {
 pub struct Glm5Extra {
     pub config: Glm5Config,
     pub layers: Vec<Glm5Layer>,
+    /// Optional `Glm5Next` Multi-Token Prediction head (`blk.{L..L+N}.nextn`).
+    pub mtp: Option<Box<super::mtp::Glm5MtpHead>>,
 }
 
 fn sigmoid_f32(x: &Array, dev: crate::Device) -> Result<Array> {
@@ -206,12 +241,12 @@ fn zeros_f32(shape: &[usize], dev: crate::Device) -> Result<Array> {
     Array::from_slice(&vec![0.0f32; n], shape, dev)
 }
 
-fn causal_depthwise_conv1d(
+fn causal_depthwise_conv1d_with_padded(
     x: &Array,
     w: &Array,
     prev_conv: Option<&Array>,
     kk: usize,
-) -> Result<(Array, Array)> {
+) -> Result<(Array, Array, Array)> {
     let &[b, t, c_tot] = x.shape() else {
         return Err(Error::Internal("KDA conv1d: input not 3-D".into()));
     };
@@ -247,24 +282,25 @@ fn causal_depthwise_conv1d(
     let y = acc.ok_or_else(|| Error::InvalidArgument("KDA conv_kernel must be >= 1".into()))?;
     // SiLU activation: y * sigmoid(y)
     let y_silu = y.try_binary(&sigmoid_f32(&y, dev)?, BinaryOp::Mul)?;
-    Ok((y_silu, new_conv))
+    Ok((y_silu, new_conv, padded))
 }
 
 impl Glm5KdaBlock {
-    fn forward(
+    fn forward_with_spec(
         &self,
         h_in: &Array,
         prev_state: Option<&LinearState>,
         mm: crate::MatmulImpl,
         fast: bool,
-    ) -> Result<(Array, LinearState)> {
+        capture_spec: bool,
+    ) -> Result<(Array, LinearState, Option<Vec<LinearState>>)> {
         let &[b, t, _c] = h_in.shape() else {
             return Err(Error::Internal("Glm5KdaBlock: h_in not 3-D".into()));
         };
         let dt = h_in.dtype();
         let dev = h_in.device();
         let qkv_raw = self.qkv.forward_with(h_in, mm)?;
-        let (qkv, new_conv) = causal_depthwise_conv1d(
+        let (qkv, new_conv, padded) = causal_depthwise_conv1d_with_padded(
             &qkv_raw,
             &self.conv_weight,
             prev_state.map(|s| &s.conv),
@@ -288,20 +324,50 @@ impl Glm5KdaBlock {
             f_raw = f_raw.try_binary(&db, BinaryOp::Add)?;
         }
         let f_sp = softplus_f32(&f_raw, dev)?.try_reshape(&[b, t, self.hv, self.dk])?;
-        let a_exp = self.a_log.try_astype(Dtype::F32)?.try_exp()?;
-        let a_bcast = if a_exp.size() == self.hv {
-            a_exp.try_reshape(&[1, 1, self.hv, 1])?
+        let a_f32 = self.a_log.try_astype(Dtype::F32)?;
+        let a_rate = if self.a_negated { a_f32 } else { a_f32.try_exp()? };
+        let a_bcast = if a_rate.size() == self.hv {
+            a_rate.try_reshape(&[1, 1, self.hv, 1])?
         } else {
-            a_exp.try_reshape(&[1, 1, self.hv, self.dk])?
+            a_rate.try_reshape(&[1, 1, self.hv, self.dk])?
         };
-        let alpha = f_sp.try_binary(&a_bcast, BinaryOp::Mul)?.try_neg()?.try_exp()?;
+        let decay = f_sp.try_binary(&a_bcast, BinaryOp::Mul)?;
+        let alpha = if self.a_negated { decay } else { decay.try_neg()? }.try_exp()?;
         let beta = sigmoid_f32(&self.beta_proj.forward_with(h_in, mm)?.try_astype(Dtype::F32)?, dev)?;
 
         let s_prev = match prev_state {
             Some(st) => st.s.clone(),
             None => zeros_f32(&[b, self.hv, self.dv, self.dk], dev)?,
         };
-        let (s_new, y) = kda_recurrence_mode(&q, &k, &v, &alpha, &beta, &s_prev, fast)?;
+        let (s_new, y, spec_states) = if capture_spec && t > 1 {
+            let hist_len = self.conv_kernel.saturating_sub(1);
+            let c_tot = qkv_raw.shape()[2];
+            let mut s_cur = s_prev;
+            let mut y_steps = Vec::with_capacity(t);
+            let mut states = Vec::with_capacity(t);
+            for step in 0..t {
+                let q_s = q.try_slice(1, step, step + 1)?;
+                let k_s = k.try_slice(1, step, step + 1)?;
+                let v_s = v.try_slice(1, step, step + 1)?;
+                let a_s = alpha.try_slice(1, step, step + 1)?;
+                let b_s = beta.try_slice(1, step, step + 1)?;
+                let (s_next, y_s) = kda_recurrence_mode(&q_s, &k_s, &v_s, &a_s, &b_s, &s_cur, fast)?;
+                let conv_s = if hist_len > 0 {
+                    padded.try_slice(1, step + 1, step + 1 + hist_len)?.try_contiguous()?
+                } else {
+                    zeros_f32(&[b, 0, c_tot], dev)?
+                };
+                states.push(LinearState { conv: conv_s, s: s_next.clone() });
+                s_cur = s_next;
+                y_steps.push(y_s);
+            }
+            let y_refs: Vec<&Array> = y_steps.iter().collect();
+            let y_all = Array::try_concatenate(&y_refs, 1)?;
+            (s_cur, y_all, Some(states))
+        } else {
+            let (s_new, y) = kda_recurrence_mode(&q, &k, &v, &alpha, &beta, &s_prev, fast)?;
+            (s_new, y, None)
+        };
 
         let y_norm = self.out_norm.forward(&y.try_astype(dt)?)?;
         let g_mid = self.g_a.forward_with(h_in, mm)?;
@@ -314,11 +380,25 @@ impl Glm5KdaBlock {
             .try_astype(dt)?;
         let gated = y_norm.try_binary(&g, BinaryOp::Mul)?.try_reshape(&[b, t, v_dim])?;
         let out = self.o_proj.forward_with(&gated, mm)?;
-        Ok((out, LinearState { conv: new_conv, s: s_new }))
+        Ok((out, LinearState { conv: new_conv, s: s_new }, spec_states))
     }
 }
 
 impl Glm5DsaIndexer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_for_mtp(
+        &self,
+        h_in: &Array,
+        prev_k: Option<&Array>,
+        offset: usize,
+        rope_theta: f64,
+        rope_scaling: &crate::rope::Scaling,
+        rope_end: u64,
+        mm: crate::MatmulImpl,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        self.select(h_in, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
@@ -389,6 +469,14 @@ impl Glm5DsaIndexer {
     }
 }
 
+impl LlamaModel {
+    /// Name of the architecture running on the shared hybrid decoder, for refusal messages:
+    /// `Kimi-Linear` (NoPE MLA) or `GLM-5`.
+    pub(crate) fn hybrid_arch_label(&self) -> &'static str {
+        if self.glm5.as_deref().is_some_and(|g| g.config.mla_nope) { "Kimi-Linear" } else { "GLM-5" }
+    }
+}
+
 /// Commit updated hybrid `Glm5Next` cache stores (`linear` for KDA + `mla_kv`/`idx_*` for DSA).
 impl KvCache {
     pub(crate) fn commit_glm5(
@@ -442,6 +530,12 @@ pub(crate) fn forward_hidden(
     let mm = model.effective_matmul();
     let fast = model.exec_mode == crate::ExecMode::Fast;
     let n_layers = g5.layers.len();
+    let capture_spec = cache.as_deref().is_some_and(|ca| ca.capture_spec_steps && t > 1);
+    let mut spec_linear: Vec<NewLinear> = if capture_spec {
+        vec![vec![None; n_layers]; t]
+    } else {
+        Vec::new()
+    };
     let mut new_lin: NewLinear = vec![None; n_layers];
     let mut new_mla: Vec<Option<Array>> = vec![None; n_layers];
     let mut new_idx_k: Vec<Option<Array>> = vec![None; n_layers];
@@ -463,8 +557,13 @@ pub(crate) fn forward_hidden(
         let attn_out = match &layer.mixer {
             Glm5Mixer::Kda(kda) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i));
-                let (out, st) = kda.forward(&h_in, prev, mm, fast)?;
+                let (out, st, step_sts) = kda.forward_with_spec(&h_in, prev, mm, fast, capture_spec)?;
                 new_lin[i] = Some(st);
+                if let Some(sts) = step_sts {
+                    for (step, s) in sts.into_iter().enumerate() {
+                        spec_linear[step][i] = Some(s);
+                    }
+                }
                 out
             }
             Glm5Mixer::Dsa(dsa) => {
@@ -476,13 +575,15 @@ pub(crate) fn forward_hidden(
                     .try_reshape(&[b, t, h, d_nope + d_r])?
                     .try_transpose(&[0, 2, 1, 3])?;
                 let q_nope = q_raw.try_slice(3, 0, d_nope)?;
-                let q_pe = q_raw.try_slice(3, d_nope, d_nope + d_r)?.try_rope(&cos, &sin, dc.rope_traditional)?;
+                let q_pe = q_raw.try_slice(3, d_nope, d_nope + d_r)?;
+                let q_pe = if cfg.mla_nope { q_pe } else { q_pe.try_rope(&cos, &sin, dc.rope_traditional)? };
                 let q_abs = mm.matmul(&q_nope, &dsa.w_uk.try_reshape(&[1, h, d_nope, d_c])?)?;
                 let q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
 
                 let kv_raw = dsa.kv_a.forward_with(&h_in, mm)?;
                 let c_kv = dsa.kv_a_norm.forward(&kv_raw.try_slice(2, 0, d_c)?)?.try_reshape(&[b, 1, t, d_c])?;
-                let k_pe = kv_raw.try_slice(2, d_c, d_c + d_r)?.try_reshape(&[b, 1, t, d_r])?.try_rope(&cos, &sin, dc.rope_traditional)?;
+                let k_pe = kv_raw.try_slice(2, d_c, d_c + d_r)?.try_reshape(&[b, 1, t, d_r])?;
+                let k_pe = if cfg.mla_nope { k_pe } else { k_pe.try_rope(&cos, &sin, dc.rope_traditional)? };
                 let z_new = Array::try_concatenate(&[&c_kv, &k_pe], 3)?;
 
                 let kv_active = match cache.as_deref() {
@@ -546,14 +647,33 @@ pub(crate) fn forward_hidden(
         };
     }
 
-    if let Some(ca) = cache {
-        ca.commit_glm5(new_lin, new_mla, new_idx_k, new_idx_pool, t);
-    }
-
     let collapsed = if hc > 1 {
         x_streams.try_mean_axes(&[2], false)?
     } else {
         x_streams.try_reshape(&[b, t, c.hidden_size])?
     };
+
+    if let Some(ca) = cache {
+        ca.commit_glm5(new_lin, new_mla, new_idx_k, new_idx_pool, t);
+        if capture_spec {
+            ca.spec_steps = Some(crate::kvcache::KvSpecSteps {
+                base_len: offset,
+                linear: spec_linear,
+                lazy_keep: Vec::new(),
+                qwen4_ple_conv: Vec::new(),
+                qwen4_prev_tokens: Vec::new(),
+            });
+        }
+        if ca.mtp_capture_enabled() {
+            if g5.mtp.as_deref().is_some_and(super::mtp::Glm5MtpHead::uses_multi_stream_hnorm) {
+                // A per-stream `[H_c, D]` hnorm normalises the raw residual streams itself.
+                ca.set_mtp_hidden(x_streams);
+            } else {
+                // MTP reads the stream mean after the final `output_norm` (`h_nextn`).
+                ca.set_mtp_hidden(model.norm.forward(&collapsed)?);
+            }
+        }
+    }
+
     collapsed.try_reshape(&[b * t, c.hidden_size])
 }

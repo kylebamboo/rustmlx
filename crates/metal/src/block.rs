@@ -2,7 +2,7 @@
 //! deallocator of zero-copy buffers. Layout per clang's Block ABI specification.
 
 use crate::objc::NSUInteger;
-use crate::{HOSTMEM_LIVE, PAGE_SIZE};
+use crate::HOSTMEM_LIVE;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 
@@ -35,12 +35,12 @@ const BLOCK_IS_GLOBAL: i32 = 1 << 28;
 
 static DESCRIPTOR: BlockDescriptor = BlockDescriptor { reserved: 0, size: size_of::<GlobalBlock>() };
 
-/// `void (^)(void *pointer, NSUInteger length)` that frees a [`crate::HostMem`] allocation.
-pub(crate) static HOSTMEM_DEALLOC: GlobalBlock = GlobalBlock {
+/// `void (^)(void *pointer, NSUInteger length)` that unmaps an anonymous [`crate::HostMem`].
+pub(crate) static HOSTMEM_UNMAP_ANON: GlobalBlock = GlobalBlock {
     isa: (&raw const _NSConcreteGlobalBlock) as *const c_void,
     flags: BLOCK_IS_GLOBAL,
     reserved: 0,
-    invoke: hostmem_dealloc,
+    invoke: hostmem_unmap_anon,
     descriptor: &DESCRIPTOR,
 };
 
@@ -58,16 +58,12 @@ unsafe extern "C" fn hostmem_unmap(_blk: *const GlobalBlock, ptr: *mut c_void, l
     // ownership was transferred to this block when the buffer was created.
     crate::sys::unmap(ptr.cast(), len);
     HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+    crate::HOSTMEM_MAPPED_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
 
-unsafe extern "C" fn hostmem_dealloc(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
-    // Metal passes back exactly the (pointer, length) given to newBufferWithBytesNoCopy,
-    // which came from HostMem::zeroed with this same layout. Never panic across FFI: if the
-    // layout were somehow invalid we leak rather than abort.
-    if let Ok(layout) = std::alloc::Layout::from_size_align(len, PAGE_SIZE) {
-        // SAFETY: `ptr` was allocated by the global allocator with `layout` (HostMem::zeroed)
-        // and ownership was transferred to this block when the buffer was created.
-        unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
-        HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
-    }
+unsafe extern "C" fn hostmem_unmap_anon(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
+    // Metal passes back exactly the (pointer, length) of a HostMem::zeroed mapping, whose
+    // ownership was transferred to this block when the buffer was created.
+    crate::sys::unmap(ptr.cast(), len);
+    HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
 }

@@ -7,13 +7,13 @@
 #[path = "../support/gguf_writer.rs"]
 mod gguf_writer;
 
-use gguf_writer::{Md, T, build, put_str, strs, tmp};
+use gguf_writer::{Md, T, TmpPath, build, put_str, strs, tmp};
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::gguf::{self, ArrayValue, Gguf, GgmlType, Value};
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, Device, Error, safetensors};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod header;
 mod models;

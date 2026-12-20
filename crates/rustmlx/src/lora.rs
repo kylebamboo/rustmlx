@@ -36,20 +36,23 @@ pub const CONFIG_FILE: &str = "adapter_config.json";
 /// Hugging Face model), as PEFT's `get_peft_model_state_dict` writes it.
 pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 
+mod active;
 mod adapter;
 mod config;
 mod dora;
 mod ffn;
+mod gguf;
 mod ia3;
 mod io;
 mod merge;
 mod saved;
 mod train;
+pub use active::{ActiveAdapter, AdapterOverrideGuard, clear_adapter_override, override_adapter};
 pub use adapter::*;
 pub use config::*;
 pub use dora::{DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE};
 pub(crate) use ffn::{feed_forward, linear_adapted};
-pub use ia3::Ia3Config;
+pub use ia3::{Ia3Config, check_ia3_cli_flags};
 pub(crate) use ia3::{scale_input, scale_input_gathered};
 pub use merge::*;
 pub use saved::{SavedKind, base_arrays};

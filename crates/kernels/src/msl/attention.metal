@@ -19,6 +19,16 @@ struct RxAttnParams {
 template <typename T>
 static inline float rx_round(float x) { return T::load(T::store(x)); }
 
+static inline bool rx_attn_visible(uint i, uint j, constant RxAttnParams& P) {
+    if (P.masked == 1u) {
+        uint pos = P.offset + i;
+        return j <= pos && (P.window == 0u || pos - j < P.window);
+    }
+    // P.masked == 2u: symmetric bidirectional sliding window |i - j| <= P.window
+    uint dist = (i >= j) ? (i - j) : (j - i);
+    return dist <= P.window;
+}
+
 template <typename T, typename KV>
 static inline float rx_attn_score(device const typename T::bits* q, device const typename KV::bits* k,
                                   uint j, uint i, constant RxAttnParams& P) {
@@ -26,9 +36,8 @@ static inline float rx_attn_score(device const typename T::bits* q, device const
     for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(q[dd]), KV::load(k[ulong(j) * P.d + dd]), acc);
     float s = rx_round<T>(acc);
     s = rx_round<T>(s * P.scale);
-    if (P.masked != 0) {
-        uint pos = P.offset + i;
-        bool vis = j <= pos && (P.window == 0 || pos - j < P.window);
+    if (P.masked != 0u) {
+        bool vis = rx_attn_visible(i, j, P);
         s = rx_round<T>(s + (vis ? 0.0f : -INFINITY));
     }
     return s;
@@ -123,9 +132,8 @@ template <typename T, typename KV>
     for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(qs[dd]), KV::load(k[dd]), acc);
     float s = rx_round<T>(acc);
     s = rx_round<T>(s * P.scale);
-    if (P.masked != 0) {
-        uint pos = P.offset + i;
-        bool vis = j <= pos && (P.window == 0 || pos - j < P.window);
+    if (P.masked != 0u) {
+        bool vis = rx_attn_visible(i, j, P);
         s = rx_round<T>(s + (vis ? 0.0f : -INFINITY));
     }
     S[ulong(gid.y) * P.tk + j] = T::store(s);
@@ -351,9 +359,9 @@ struct RxAttnScoreEpi {
     void operator()(uint r, uint j, float acc) const thread {
         float x = rx_round<T>(acc);    // R(dot chain)
         x = rx_round<T>(x * P.scale);
-        if (P.masked != 0) {
-            const uint pos = P.offset + i0 + r % tc;
-            const bool vis = j <= pos && (P.window == 0 || pos - j < P.window);
+        if (P.masked != 0u) {
+            const uint i = i0 + r % tc;
+            const bool vis = rx_attn_visible(i, j, P);
             x = rx_round<T>(x + (vis ? 0.0f : -INFINITY));
         }
         s[ulong(r) * P.tk + j] = T::store(x);
@@ -376,7 +384,7 @@ template <typename T, typename KV>
     const uint G = P.h / P.hkv, bz = tg.z, b = bz / P.hkv, hk = bz % P.hkv;
     const uint rows = G * tc, row0 = tg.y * C::BM, col0 = tg.x * C::BN;
     // every key of the tile after every row's position: not needed (see Causal skip)
-    if (P.masked != 0 && flag[0] != 0 && col0 > P.offset + i0 + rx_attn_il_max(row0, C::BM, rows, tc)) return;
+    if (P.masked == 1u && flag[0] != 0 && col0 > P.offset + i0 + rx_attn_il_max(row0, C::BM, rows, tc)) return;
     // `aligned` bits: Q, K, V bound at 4-element-aligned offsets (vector reads allowed)
     RxAttnQTile<T, C> la{Q + ((ulong(b) * P.h + hk * G) * P.tq + i0) * P.d, tc, rows, P.d, ulong(P.tq) * P.d,
                          (aligned & 1u) != 0 && (P.d & 3u) == 0};
@@ -400,7 +408,7 @@ template <typename T, typename KV>
                                 uint sg   [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[RX_TG / RX_SIMD];
     device typename T::bits* s_row = S + ulong(row) * P.tk;
-    const bool skip = P.masked != 0 && flag[0] != 0;
+    const bool skip = P.masked == 1u && flag[0] != 0;
     const uint lim = skip ? min(P.tk, P.offset + i0 + row % tc + 1u) : P.tk;
     // p is written up to the last key stage 3 reads for this row: its tile's kend
     const uint G = P.h / P.hkv, r = ((row / tc) % G) * tc + row % tc;
@@ -457,7 +465,7 @@ template <typename T, typename C, typename KV>
     const uint G = P.h / P.hkv, bz = tg.z, b = bz / P.hkv, hk = bz % P.hkv;
     const uint rows = G * tc, row0 = tg.y * C::BM, col0 = tg.x * C::BN;
     // chains stop after the tile's last visible key (see Causal skip)
-    const bool skip = P.masked != 0 && flag[0] != 0;
+    const bool skip = P.masked == 1u && flag[0] != 0;
     const uint kend = skip ? min(P.tk, P.offset + i0 + rx_attn_il_max(row0, C::BM, rows, tc) + 1u) : P.tk;
     device const typename KV::bits* v = V + ulong(bz) * P.kv_hs;
     RxStridedTile<T, C, C::BM> la = rx_strided_tile<T, C, C::BM>(S, long(bz) * rows * P.tk, long(P.tk), 1, rows, P.tk, true);

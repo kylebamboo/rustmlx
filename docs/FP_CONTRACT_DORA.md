@@ -22,7 +22,8 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    - Every non-`B` trainable tensor keeps multiplier **`1.0_f32`**:
      - `lora_A` (`[r, in]` or `[E, r, in]`),
      - DoRA `lora_magnitude_vector` (`m`: `[out]` or `[E, out]`),
-     - IA³ `ia3_l` (`[out, 1]`, `[1, in]`, `[E, out, 1]`, `[E, 1, in]`),
+     - IA³ `ia3_l` (`[out, 1]`, `[1, in]`, `[E, out, 1]`, `[E, 1, in]`); an IA³ adapter has no
+       `lora_B`, so `param_lr_mults` refuses any `ratio != 1.0` on it (`Error::InvalidArgument`),
      - `modules_to_save` full-rank `f32` masters (`RMSNorm` weights and untied dense `lm_head`).
    - `loraplus_lr_ratio` is an optimizer hyperparameter and is **never** serialized into
      `adapter_config.json`.

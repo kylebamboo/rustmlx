@@ -16,11 +16,8 @@ use rustmlx::nn::Mixer;
 use rustmlx::optim::{AdamW, LrSchedule, LrScheduleKind};
 use std::sync::atomic::Ordering;
 
-fn dora_tmp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rustmlx-dora-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn dora_tmp(tag: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-dora", tag)
 }
 
 fn build_moe_dense(dev: Device) -> LlamaModel {

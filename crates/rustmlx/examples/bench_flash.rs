@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! GPU time of one attention call, default (exact) vs opt-in flash, at decode and prefill
 //! shapes. Variants interleaved in every repetition (the GPU may be shared): min / median.
-//! `cargo run --release -p rustmlx --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--flash-only] [--f32]`
+//! `cargo run --release -p rustmlx --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--flash-only] [--f32]`
 //! `--depth`: instead of the default shapes, a 2048-token prefill chunk (Tq 2048) at each cache
 //! depth (Tk = depth + 2048, causal offset = depth), as a chunked long-context prefill runs it.
 //! `BENCH_HASH=1`: also print a hash of each shape's flash output bits (a reschedule must keep it).
@@ -36,7 +36,7 @@ fn main() {
         }
         None => vec![(1, 64), (1, 512), (1, 2048), (1, 8192), (1, 32768), (512, 512), (2048, 2048)],
     };
-    let d = 128;
+    let d: usize = all.iter().find_map(|a| a.strip_prefix("--d=")).map_or(128, |x| x.parse().unwrap_or_else(|_| panic!("--d= takes the head dim, got {x:?}")));
     for kv_dt in kv_dtypes {
         let mut r = Rng::new(1);
         println!("H {h}, Hkv {hkv}, D {d}, Q {dt:?}, KV {kv_dt:?}; GPU microseconds (min / median over {reps})");

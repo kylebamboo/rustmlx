@@ -7,58 +7,15 @@
 //!    and verifying `0`-ULP `GPU == CPU` parity on `Array`, `Tokenizer` (WordPiece), `LlamaModel`
 //!    (Phi-4 GGUF + KV cache + greedy decode), and `BertModel` (`nomic-bert` GGUF embeddings).
 
-use rustmlx::gguf::{ArrayValue, GgmlType, Value};
-use rustmlx::gguf_write::{GgufWriter, TensorSpec};
-use std::path::{Path, PathBuf};
+mod common;
+#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+mod tmp_path;
+
+use common::{find_or_build_cdylib, gt_f32, write_gguf};
+use rustmlx::gguf::{ArrayValue, Value};
+use std::path::PathBuf;
 use std::process::Command;
-
-fn gt_f32(name: &str, v: &[f32], shape: &[usize]) -> (TensorSpec, Vec<u8>) {
-    assert_eq!(v.len(), shape.iter().product::<usize>(), "{name}");
-    (
-        TensorSpec { name: name.into(), ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() },
-        v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-    )
-}
-
-fn write_gguf(path: &Path, md: &[(String, Value)], ts: &[(TensorSpec, Vec<u8>)]) {
-    let specs: Vec<TensorSpec> = ts.iter().map(|(s, _)| s.clone()).collect();
-    let f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    let mut w = GgufWriter::new(f, md, specs).unwrap();
-    for (_, data) in ts {
-        w.write_tensor(data).unwrap();
-    }
-    w.finish().unwrap();
-}
-
-fn find_or_build_cdylib(manifest_dir: &Path) -> PathBuf {
-    let repo_root = manifest_dir.join("../..").canonicalize().unwrap();
-    let dylib_name = if cfg!(target_os = "macos") {
-        "librustmlx_capi.dylib"
-    } else if cfg!(target_os = "windows") {
-        "rustmlx_capi.dll"
-    } else {
-        "librustmlx_capi.so"
-    };
-    let is_release = !cfg!(debug_assertions);
-    let mut build_cmd = Command::new(env!("CARGO"));
-    build_cmd
-        .args(["build", "--manifest-path"])
-        .arg(repo_root.join("Cargo.toml"))
-        .args(["-p", "rustmlx-capi", "--lib"]);
-    if is_release {
-        build_cmd.arg("--release");
-    }
-    let status = build_cmd.status().unwrap();
-    assert!(status.success(), "cargo build -p rustmlx-capi --lib failed");
-    let profiles = if is_release { ["release", "debug"] } else { ["debug", "release"] };
-    for profile in profiles {
-        let p = repo_root.join("target").join(profile).join(dylib_name);
-        if p.is_file() {
-            return p;
-        }
-    }
-    panic!("could not locate built {dylib_name}");
-}
+use tmp_path::TmpPath;
 
 #[test]
 fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
@@ -66,9 +23,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
     let dylib = find_or_build_cdylib(&manifest_dir);
     let dylib_dir = dylib.parent().unwrap();
 
-    let work = std::env::temp_dir().join(format!("rustmlx-capi-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).unwrap();
+    let work = TmpPath::dir("rustmlx-capi-e2e", "work");
 
     // 1. Write synthetic Phi-4 (`phi3`) GGUF and `nomic-bert` + WordPiece GGUF fixtures
     let mut state = 0x4341_5049_5445_5354u64;
@@ -167,7 +122,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
 #include <string.h>
 
 int main(void) {
-    assert(strcmp(rx_version(), "0.3.1") == 0);
+    assert(strcmp(rx_version(), "@VERSION@") == 0);
     assert(rx_array_eval(0) == RX_ERR_INVALID_HANDLE);
 
     const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
@@ -188,9 +143,23 @@ int main(void) {
     assert(rx_array_free(c1) == RX_OK);
     assert(rx_array_free(c2) == RX_OK);
     assert(rx_array_free(g2) == RX_ERR_INVALID_HANDLE);
+
+    /* rx_last_error_copy survives later failing calls (rx_last_error's pointer does not). */
+    char first[256];
+    size_t elen = 0;
+    assert(rx_last_error_copy(NULL, 0, &elen) == RX_OK && elen > 0);
+    assert(rx_last_error_copy(first, sizeof first, &elen) == RX_OK && strlen(first) == elen);
+    assert(rx_array_free(999999) == RX_ERR_INVALID_HANDLE);
+    char second[256];
+    assert(rx_last_error_copy(second, sizeof second, &elen) == RX_OK);
+    assert(first[0] != '\0' && second[0] != '\0');
+    char tiny[4];
+    assert(rx_last_error_copy(tiny, sizeof tiny, &elen) == RX_OK && strlen(tiny) == 3 && elen > 3);
+    assert(rx_last_error_copy(NULL, 0, NULL) == RX_ERR_INVALID_ARGUMENT);
     return 0;
 }
-"#,
+"#
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION")),
     )
     .unwrap();
     let cc_out = Command::new("cc")
@@ -214,7 +183,7 @@ int main(void) {
 import os, sys
 import rustmlx as rx
 
-assert rx.version() == "0.3.1"
+assert rx.version() == "@VERSION@"
 
 # Array GPU == CPU 0-ULP parity
 ag = rx.Array.from_f32([1.5, -0.5, 2.0, 0.25, -1.0, 3.0], [2, 3], rx.Device.GPU)
@@ -262,7 +231,8 @@ try:
     raise AssertionError("expected RustMlxError")
 except rx.RustMlxError as exc:
     assert "Matryoshka" in exc.message
-"#;
+"#
+    .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
     let py_out = Command::new("python3")
         .args(["-B", "-c"])
         .arg(py_script)
@@ -273,7 +243,7 @@ except rx.RustMlxError as exc:
         .env("RUSTMLX_CAPI_LIB", &dylib)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&work);
+    drop(work);
     assert!(
         py_out.status.success(),
         "Python ctypes test failed:\nstdout:\n{}\nstderr:\n{}",

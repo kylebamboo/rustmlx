@@ -63,7 +63,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
-        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
+        rustmlx::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual, ..Default::default() })?
     } else {
         if f32_residual {
             return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));

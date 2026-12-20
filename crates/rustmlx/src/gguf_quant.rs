@@ -12,16 +12,43 @@ use crate::layout::{collapse_batch, validate_shape};
 use kernels::metal::{Error, HostMem, Result};
 pub use reference::gguf::GgufFormat;
 use reference::dtype::Dtype;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`). Immutable; cheap to clone (the planes are `Array` handles).
+/// `reference::gguf::repack`; Q4_K as the file's own bytes (which a mapped file serves in place), Q5_K and Q6_K
+/// repacked, each into one interleaved array per row, docs/QUANT_LAYOUT.md).
+/// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
 pub struct GgufWeight {
     format: GgufFormat,
-    shape: Vec<usize>,
+    shape: Box<[usize]>,
     qs: Array,
     meta: Array,
+    /// `Some` for a weight that views a mapped file in place and / or a row range of every expert of a larger stack.
+    ext: Option<Box<Ext>>,
+}
+
+/// What a weight that is not plain owned planes carries (one box, so the enums holding weights stay small).
+#[derive(Clone)]
+struct Ext {
+    /// The weight views a row range of every expert of a larger stack ([`GgufWeight::try_split_expert_rows`]).
+    rows: Option<ExpertRows>,
+    /// Counts the weight's bytes in [`crate::alloc::mapped_view_bytes`] while it, a clone or a split view is alive.
+    _mapped: Option<Arc<crate::alloc::MappedViewGuard>>,
+}
+
+/// The gate (or up) half of a fused `[E, 2I, K]` expert stack, in place: `qs` / `meta` of the weight are the whole
+/// stack's storage (`[E * 2I, qs_per_row]`), this is the part of every expert it uses. The gathered kernels read it
+/// through `qs3`, a strided `[E, I, qs_per_row]` view (an expert stride in rows, no copy); every other consumer
+/// asks [`GgufWeight::planes`], which copies the rows into contiguous planes once (and keeps them).
+#[derive(Clone)]
+struct ExpertRows {
+    /// Rows from one expert to the next in the stack (the stack's `2I`).
+    stride: usize,
+    /// The strided `[E, I, qs_per_row]` view the gathered kernels bind.
+    qs3: Array,
+    /// The rows as contiguous `[E * I, qs_per_row]` planes, made the first time something needs them.
+    flat: Arc<OnceLock<Array>>,
 }
 
 impl GgufWeight {
@@ -36,7 +63,7 @@ impl GgufWeight {
     /// - `Q8_0` (QK = 32, 34 bytes per block): `d: f16`, then `qs: [i8; 32]`; element i of
     ///   the block is `qs[i]`, and `w = d * qs[i]`.
     /// - `Q4K` (QK = 256, 144 bytes per super-block): `d: f16`, `dmin: f16`,
-    ///   `scales: [u8; 12]` (6-bit scale/min of 8 sub-blocks of 32, llama.cpp
+    ///   `scales: [u8; 12]` (6-bit scale/min of 8 sub-blocks of 32, GGUF reference
     ///   `get_scale_min_k4` packing), `qs: [u8; 128]`; byte `qs[32c + l]` holds element
     ///   `64c + l` (low nibble) and `64c + 32 + l` (high nibble); `w = d*sc*q - dmin*m`.
     /// - `Q6K` (QK = 256, 210 bytes per super-block): `ql: [u8; 128]`, `qh: [u8; 64]`,
@@ -55,6 +82,7 @@ impl GgufWeight {
     ///   `qh`; `w = (q - 8) d`, `q d + m`, `(q - 16) d`, `q d + m`, `d * kvalues_iq4nl[q]`.
     /// - `IQ4XS` (136 bytes): `d`, `scales_h: u16`, `scales_l: [u8; 4]`, `qs: [u8; 128]`;
     ///   `w = d * (ls - 32) * kvalues_iq4nl[q]` with a 6-bit `ls` per 32 weights.
+    /// - `MXFP4` (17 bytes / 32): E8M0 `e`, `qs[16]` (Q4_0 order); `w = 2^(e-128) * kvalues_mxfp4[q]`.
     ///
     /// The exact bit layouts and op orders are pinned in docs/FP_CONTRACT.md.
     ///
@@ -76,30 +104,39 @@ impl GgufWeight {
         if raw.len() != len {
             return Err(invalid(format!("{}: {} bytes for [{n}, {k}], expected {len}", format.name(), raw.len())));
         }
-        let q_row = k / format.per_word();
+        let q_row = format.qs_per_row(k);
         let m_row = format.meta_per_row(k);
         let q_shape = [n, q_row];
         let m_shape = [n, m_row];
         let q_elems = validate_shape(&q_shape)?;
-        let m_elems = validate_shape(&m_shape)?;
+        let m_elems = if m_row == 0 { 0 } else { validate_shape(&m_shape)? };
         let m_dt = format.meta_dtype();
         crate::alloc::check_buffer_bytes(crate::alloc::bucket(q_elems.saturating_mul(4)))?;
         crate::alloc::check_buffer_bytes(crate::alloc::bucket(m_elems.saturating_mul(m_dt.size())))?;
         let mut qs_mem = HostMem::zeroed(q_elems * 4)?;
-        let mut meta_mem = HostMem::zeroed(m_elems * m_dt.size())?;
-        repack_rows_into(
-            format,
-            raw,
-            n,
-            k,
-            &mut qs_mem.as_mut_slice::<u32>()[..q_elems],
-            &mut meta_mem,
-            m_elems,
-            parallel,
-        )?;
+        let mut meta_mem = if m_row == 0 { None } else { Some(HostMem::zeroed(m_elems * m_dt.size())?) };
+        repack_rows_into(format, raw, n, k, &mut qs_mem.as_mut_slice::<u32>()[..q_elems], meta_mem.as_mut(), m_elems, parallel)?;
         let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;
-        let meta = Array::from_storage(Arc::new(Storage::from_host_mem(meta_mem)?), m_dt, &m_shape, 0, device)?;
-        Ok(GgufWeight { format, shape: shape.to_vec(), qs, meta })
+        // an interleaved weight has no meta plane: its header words are in `qs`, and kernels bind the same array twice
+        let meta = match meta_mem {
+            Some(mm) => Array::from_storage(Arc::new(Storage::from_host_mem(mm)?), m_dt, &m_shape, 0, device)?,
+            None => qs.clone(),
+        };
+        Ok(GgufWeight::new(format, shape.to_vec(), qs, meta))
+    }
+
+    /// A weight whose `qs` array views the tensor's file bytes in place ([`GgufFormat::verbatim`]: the stored
+    /// words are the file's, so a mapped file serves as the weight without a copy). `qs` is `[N, qs_per_row(K)]`.
+    pub(crate) fn from_file_words(format: GgufFormat, shape: Vec<usize>, qs: Array) -> GgufWeight {
+        debug_assert!(format.verbatim());
+        let bytes = qs.size() * 4;
+        let mut w = GgufWeight::new(format, shape, qs.clone(), qs);
+        w.ext = Some(Box::new(Ext { rows: None, _mapped: Some(Arc::new(crate::alloc::MappedViewGuard::new(bytes))) }));
+        w
+    }
+
+    fn rows_view(&self) -> Option<&ExpertRows> {
+        self.ext.as_ref().and_then(|e| e.rows.as_ref())
     }
 
     pub fn format(&self) -> GgufFormat {
@@ -113,7 +150,7 @@ impl GgufWeight {
 
     /// Flattened rows N.
     pub fn rows(&self) -> usize {
-        self.qs.shape()[0]
+        self.shape[..self.shape.len().saturating_sub(1)].iter().product()
     }
 
     /// Row length K.
@@ -125,22 +162,119 @@ impl GgufWeight {
         self.qs.device()
     }
 
-    /// The aligned planes `(qs U32 [N, K/per_word], meta [N, meta_per_row(K)])`: meta is F16
-    /// `d` for Q8_0, Q4_0 and IQ4_NL, U32 words otherwise (layouts: `reference::gguf::repack`;
-    /// e.g. Q4_K: each super-block's first 16 bytes verbatim; Q6_K: `d`, 4 scale words, 16
-    /// words of high 2-bit pairs).
+    /// The aligned planes `(qs U32 [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. For a planar format
+    /// `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0, Q4_0 and IQ4_NL, U32 words otherwise (layouts:
+    /// `reference::gguf::repack`).
+    ///
+    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K and Q6_K) has one array per row: `qs` is
+    /// `[N, qs_per_row(K)]` (per super-block the 4 / 12 / 21 header words, then the 32 quant words; e.g. Q5_K:
+    /// the file's 16 header bytes, 8 words of fifth bits; Q6_K: `d`, 4 scale words, 16 words of high 2-bit
+    /// pairs) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
+    /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.
+    ///
+    /// A [`GgufWeight::try_split_expert_rows`] view has no planes of its own: the first call copies its rows into
+    /// contiguous `[E * N, qs_per_row]` planes (kept for later calls). Only the gathered MoE kernels, which read the
+    /// stack with an expert stride, avoid that copy.
+    ///
+    /// # Panics
+    /// On a split expert view: copying a multi-GB stack behind a plain accessor is never what a caller wants (the
+    /// `Linear` and fusion code only meets 2-D weights); use [`GgufWeight::try_planes`] where the copy is intended.
     pub fn planes(&self) -> (&Array, &Array) {
+        assert!(self.rows_view().is_none(), "GgufWeight::planes of a split expert view: use try_planes (it copies the rows)");
         (&self.qs, &self.meta)
     }
 
-    /// Construct a weight from pre-validated row-stacked `(qs, meta)` planes (`Linear::fuse`).
+    /// [`GgufWeight::planes`], with the copy of a split expert view reported as an error instead of a panic.
+    pub fn try_planes(&self) -> Result<(&Array, &Array)> {
+        match self.rows_view() {
+            None => Ok((&self.qs, &self.meta)),
+            Some(v) => {
+                if v.flat.get().is_none() {
+                    let flat = v.qs3.try_contiguous().and_then(|a| a.try_reshape(&[self.rows(), v.qs3.shape()[2]]))?;
+                    let _ = v.flat.set(flat); // a concurrent caller's copy is equal
+                }
+                match v.flat.get() {
+                    Some(f) => Ok((f, f)),
+                    None => Err(Error::Internal("GGUF expert view: flat planes missing".into())),
+                }
+            }
+        }
+    }
+
+    /// Construct a weight from pre-validated row-stacked `(qs, meta)` planes (`Linear::fuse`). For an
+    /// interleaved format `meta` is ignored: it is `qs` again.
     pub(crate) fn from_planes(format: GgufFormat, shape: Vec<usize>, qs: Array, meta: Array) -> GgufWeight {
-        GgufWeight { format, shape, qs, meta }
+        GgufWeight::new(format, shape, qs, meta)
+    }
+
+    /// The only constructor: an interleaved format's `meta` is always `qs` itself (same node, offset
+    /// and storage), so the two bindings of a kernel can never diverge.
+    fn new(format: GgufFormat, shape: Vec<usize>, qs: Array, meta: Array) -> GgufWeight {
+        let meta = if format.interleaved() { qs.clone() } else { meta };
+        GgufWeight { format, shape: shape.into_boxed_slice(), qs, meta, ext: None }
+    }
+
+    /// The `parts` consecutive row ranges (`sizes[i]` rows of every expert, in order) of a `[E, sum(sizes), K]`
+    /// expert stack of an [`GgufFormat::interleaved`] format as weights `[E, sizes[i], K]` that view the stack's
+    /// storage in place: a fused `gate_up` tensor (`sizes = [I, I]`) becomes the gate and the up weight without a
+    /// copy. The gathered matmuls read them with an expert stride; any other use of their planes copies the rows once.
+    pub fn try_split_expert_rows(&self, sizes: &[usize]) -> Result<Vec<GgufWeight>> {
+        let &[e, n, _] = &*self.shape else {
+            return Err(invalid(format!("GGUF split_expert_rows: weight {:?} is not [E, N, K]", self.shape)));
+        };
+        if !self.format.interleaved() || self.rows_view().is_some() || sizes.iter().sum::<usize>() != n || sizes.contains(&0) {
+            return Err(invalid(format!("GGUF split_expert_rows {sizes:?} of {:?} ({:?}, view: {})", self.shape, self.format, self.rows_view().is_some())));
+        }
+        let q3 = self.qs.try_reshape(&[e, n, self.qs.shape()[1]])?;
+        let mut first = 0;
+        let mut parts = Vec::with_capacity(sizes.len());
+        for &rows in sizes {
+            let qs3 = q3.try_slice(1, first, first + rows)?;
+            first += rows;
+            let view = ExpertRows { stride: n, qs3, flat: Arc::new(OnceLock::new()) };
+            parts.push(GgufWeight { format: self.format, shape: vec![e, rows, self.cols()].into_boxed_slice(), qs: self.qs.clone(), meta: self.meta.clone(), ext: Some(Box::new(Ext { rows: Some(view), _mapped: self.ext.as_ref().and_then(|e| e._mapped.clone()) })) });
+        }
+        Ok(parts)
+    }
+
+    /// Rows between consecutive experts in the stored planes of a 3-D expert weight: its own `N`, or the fused
+    /// stack's for a [`GgufWeight::try_split_expert_rows`] view.
+    pub(crate) fn expert_stride_rows(&self) -> usize {
+        self.rows_view().map_or_else(|| self.shape.get(1).copied().unwrap_or(0), |v| v.stride)
+    }
+
+    /// The `(qs, meta)` of a 3-D expert weight as `[E, N, qs_per_row]` arrays for the gathered kernels (strided for a
+    /// [`GgufWeight::try_split_expert_rows`] view: no copy).
+    pub(crate) fn expert_planes(&self) -> Result<(Array, Array)> {
+        let &[e, n, _] = &*self.shape else {
+            return Err(invalid(format!("GGUF expert planes of a weight of shape {:?}", self.shape)));
+        };
+        if let Some(v) = self.rows_view() {
+            return Ok((v.qs3.clone(), v.qs3.clone()));
+        }
+        let r3 = |a: &Array| a.try_contiguous()?.try_reshape(&[e, n, a.shape()[1]]);
+        Ok((r3(&self.qs)?, r3(&self.meta)?))
+    }
+
+    /// The distinct arrays of the weight: `qs` and `meta`, or just `qs` when interleaved (for
+    /// evaluation lists and byte accounting, which must not count the shared array twice).
+    ///
+    /// A split expert view lists its stack's storage, and the contiguous copy of its rows once something has made it
+    /// (so byte accounting sees what the copy holds).
+    pub fn distinct_planes(&self) -> Vec<&Array> {
+        let mut v = if self.format.interleaved() { vec![&self.qs] } else { vec![&self.qs, &self.meta] };
+        v.extend(self.rows_view().and_then(|x| x.flat.get()));
+        v
     }
 
     /// The same weight with subsequent ops on `device` (no copy).
     pub fn on(&self, device: Device) -> GgufWeight {
-        GgufWeight { format: self.format, shape: self.shape.clone(), qs: self.qs.on(device), meta: self.meta.on(device) }
+        let mut w = GgufWeight::new(self.format, self.shape.to_vec(), self.qs.on(device), self.meta.on(device));
+        w.ext = self.ext.as_ref().map(|e| {
+            let rows = e.rows.as_ref().map(|v| ExpertRows { stride: v.stride, qs3: v.qs3.on(device), flat: Arc::new(OnceLock::new()) });
+            Box::new(Ext { rows, _mapped: e._mapped.clone() })
+        });
+        w
     }
 
     /// Dequantise to `dtype` (f32, f16 or bf16) with the pinned formula; shape [`Self::shape`].
@@ -149,7 +283,8 @@ impl GgufWeight {
             return Err(invalid(format!("GGUF dequantize to {dtype:?}")));
         }
         let (n, k) = (self.rows(), self.cols());
-        let ins = vec![self.qs.try_contiguous()?, self.meta.try_contiguous()?];
+        let (qs, meta) = self.try_planes()?;
+        let ins = vec![qs.try_contiguous()?, meta.try_contiguous()?];
         let w = Array::op(Prim::GgufDequantize(self.format), dtype, vec![n, k], self.device(), ins)?;
         if self.shape.len() == 2 { Ok(w) } else { w.try_reshape(&self.shape) }
     }
@@ -166,13 +301,13 @@ impl GgufWeight {
             return Err(invalid(format!("GGUF slice_rows {start}..{end} out of range for {:?}", self.shape)));
         }
         let qs = self.qs.try_slice(0, start, end)?;
-        let meta_s = self.meta.try_slice(0, start, end)?;
+        let meta_s = if self.format.interleaved() { qs.clone() } else { self.meta.try_slice(0, start, end)? };
         let meta = if (meta_s.offset() * meta_s.dtype().size()).is_multiple_of(4) {
             meta_s
         } else {
             Array::op(Prim::Copy, meta_s.dtype(), meta_s.shape().to_vec(), meta_s.device(), vec![meta_s])?
         };
-        Ok(GgufWeight { format: self.format, shape: vec![end - start, self.cols()], qs, meta })
+        Ok(GgufWeight::new(self.format, vec![end - start, self.cols()], qs, meta))
     }
 
     /// Rows `indices` (U32, 1-D) of a 2-D weight, still quantised: the planes are row-wise,
@@ -181,13 +316,26 @@ impl GgufWeight {
         if self.shape.len() != 2 || indices.ndim() != 1 {
             return Err(invalid(format!("GGUF take_rows: weight {:?}, indices {:?}", self.shape, indices.shape())));
         }
-        let (qs, meta) = (self.qs.try_take_rows(indices)?, self.meta.try_take_rows(indices)?);
-        Ok(GgufWeight { format: self.format, shape: vec![indices.size(), self.cols()], qs, meta })
+        let qs = self.qs.try_take_rows(indices)?;
+        let meta = if self.format.interleaved() { qs.clone() } else { self.meta.try_take_rows(indices)? };
+        Ok(GgufWeight::new(self.format, vec![indices.size(), self.cols()], qs, meta))
+    }
+}
+
+/// `(first, rest)` of an optional slice split at `at`.
+fn split_opt<T>(s: Option<&mut [T]>, at: usize) -> (Option<&mut [T]>, Option<&mut [T]>) {
+    match s {
+        Some(s) => {
+            let (a, b) = s.split_at_mut(at);
+            (Some(a), Some(b))
+        }
+        None => (None, None),
     }
 }
 
 /// Parallel zero-copy repack of `n` GGUF rows directly into pre-allocated `HostMem` plane slices
-/// (`qs_out` and `meta_mem`), avoiding per-block and per-chunk heap allocations and copies.
+/// (`qs_out` and, unless the format is interleaved, `meta_mem`), avoiding per-block and per-chunk
+/// heap allocations and copies.
 #[allow(clippy::too_many_arguments)]
 fn repack_rows_into(
     format: GgufFormat,
@@ -195,79 +343,50 @@ fn repack_rows_into(
     n: usize,
     k: usize,
     qs_out: &mut [u32],
-    meta_mem: &mut HostMem,
+    meta_mem: Option<&mut HostMem>,
     m_elems: usize,
     parallel: bool,
 ) -> Result<()> {
     const MIN_PARALLEL_BYTES: usize = 512 << 10;
-    let is_u32 = format.meta_dtype() == Dtype::U32;
     if n == 0 {
         return Ok(());
     }
-    if !parallel || n <= 1 || raw.len() <= MIN_PARALLEL_BYTES {
-        let res = if is_u32 {
-            reference::gguf::repack_into_slices(format, raw, n, k, qs_out, Some(&mut meta_mem.as_mut_slice::<u32>()[..m_elems]), None)
+    let (mut m32, mut m16): (Option<&mut [u32]>, Option<&mut [u16]>) = (None, None);
+    if let Some(mm) = meta_mem {
+        if format.meta_dtype() == Dtype::U32 {
+            m32 = Some(&mut mm.as_mut_slice::<u32>()[..m_elems]);
         } else {
-            reference::gguf::repack_into_slices(format, raw, n, k, qs_out, None, Some(&mut meta_mem.as_mut_slice::<u16>()[..m_elems]))
-        };
-        return res.map_err(invalid);
+            m16 = Some(&mut mm.as_mut_slice::<u16>()[..m_elems]);
+        }
+    }
+    if !parallel || n <= 1 || raw.len() <= MIN_PARALLEL_BYTES {
+        return reference::gguf::repack_into_slices(format, raw, n, k, qs_out, m32, m16).map_err(invalid);
     }
     let row_bytes = raw.len() / n;
-    let q_row = k / format.per_word();
+    let q_row = format.qs_per_row(k);
     let m_row = format.meta_per_row(k);
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16);
     let rows_per_chunk = n.div_ceil(threads).max(1);
-    if is_u32 {
-        let meta_s = &mut meta_mem.as_mut_slice::<u32>()[..m_elems];
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut rem_raw = raw;
-            let mut rem_q = qs_out;
-            let mut rem_m = meta_s;
-            let mut left = n;
-            while left > 0 {
-                let c = rows_per_chunk.min(left);
-                let (c_raw, rest_raw) = rem_raw.split_at(c * row_bytes);
-                let (c_q, rest_q) = rem_q.split_at_mut(c * q_row);
-                let (c_m, rest_m) = rem_m.split_at_mut(c * m_row);
-                rem_raw = rest_raw;
-                rem_q = rest_q;
-                rem_m = rest_m;
-                left -= c;
-                handles.push(s.spawn(move || reference::gguf::repack_into_slices(format, c_raw, c, k, c_q, Some(c_m), None)));
-            }
-            let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
-            for j in joined {
-                j.map_err(|_| Error::Internal("GGUF repack worker thread panicked".into()))?.map_err(invalid)?;
-            }
-            Ok(())
-        })
-    } else {
-        let meta_s = &mut meta_mem.as_mut_slice::<u16>()[..m_elems];
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut rem_raw = raw;
-            let mut rem_q = qs_out;
-            let mut rem_m = meta_s;
-            let mut left = n;
-            while left > 0 {
-                let c = rows_per_chunk.min(left);
-                let (c_raw, rest_raw) = rem_raw.split_at(c * row_bytes);
-                let (c_q, rest_q) = rem_q.split_at_mut(c * q_row);
-                let (c_m, rest_m) = rem_m.split_at_mut(c * m_row);
-                rem_raw = rest_raw;
-                rem_q = rest_q;
-                rem_m = rest_m;
-                left -= c;
-                handles.push(s.spawn(move || reference::gguf::repack_into_slices(format, c_raw, c, k, c_q, None, Some(c_m))));
-            }
-            let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
-            for j in joined {
-                j.map_err(|_| Error::Internal("GGUF repack worker thread panicked".into()))?.map_err(invalid)?;
-            }
-            Ok(())
-        })
-    }
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let (mut rem_raw, mut rem_q) = (raw, qs_out);
+        let mut left = n;
+        while left > 0 {
+            let c = rows_per_chunk.min(left);
+            let (c_raw, rest_raw) = rem_raw.split_at(c * row_bytes);
+            let (c_q, rest_q) = rem_q.split_at_mut(c * q_row);
+            let (c_m32, rest_m32) = split_opt(m32, c * m_row);
+            let (c_m16, rest_m16) = split_opt(m16, c * m_row);
+            (rem_raw, rem_q, m32, m16) = (rest_raw, rest_q, rest_m32, rest_m16);
+            left -= c;
+            handles.push(s.spawn(move || reference::gguf::repack_into_slices(format, c_raw, c, k, c_q, c_m32, c_m16)));
+        }
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        for j in joined {
+            j.map_err(|_| Error::Internal("GGUF repack worker thread panicked".into()))?.map_err(invalid)?;
+        }
+        Ok(())
+    })
 }
 
 impl Array {

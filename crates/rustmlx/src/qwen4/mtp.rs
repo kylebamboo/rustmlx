@@ -84,21 +84,29 @@ impl Qwen4MtpState {
         out
     }
 
-    /// Add every distinct evaluated `Storage` buffer held by `self` and `last_hc` into `seen`.
-    pub(crate) fn add_unique_bytes(
-        &self,
-        last_hc: &Array,
-        seen: &mut std::collections::HashSet<usize>,
-    ) -> usize {
-        let mut total = 0usize;
-        for a in self.arrays().into_iter().chain(std::iter::once(last_hc)) {
-            if let Some(s) = a.storage()
-                && seen.insert(std::sync::Arc::as_ptr(&s) as usize)
-            {
-                total = total.saturating_add(s.buffer().len());
-            }
-        }
-        total
+    /// Serialise for `rustmlx serve` slot save and the disk prompt cache (`kvcache::persist`).
+    pub(crate) fn write_state<W: std::io::Write>(&self, w: &mut crate::kvcache::persist::StateWriter<W>) -> Result<()> {
+        w.usize(self.len)?;
+        w.array(self.kv.as_ref().map(|(k, _)| k), None)?;
+        w.array(self.kv.as_ref().map(|(_, v)| v), None)?;
+        w.array(self.idx_k.as_ref(), None)?;
+        w.array(self.idx_pool.as_ref(), None)
+    }
+
+    /// Inverse of [`Qwen4MtpState::write_state`].
+    pub(crate) fn read_state<R: std::io::Read>(
+        config: KvCacheConfig,
+        r: &mut crate::kvcache::persist::StateReader<R>,
+        device: crate::Device,
+    ) -> Result<Self> {
+        let len = r.usize()?;
+        let (k, v) = (r.array(device)?, r.array(device)?);
+        let kv = match (k, v) {
+            (Some(k), Some(v)) => Some((k, v)),
+            (None, None) => None,
+            _ => return Err(Error::Format("MTP state: K without V".into())),
+        };
+        Ok(Self { config, kv, idx_k: r.array(device)?, idx_pool: r.array(device)?, len })
     }
 
     pub(super) fn store_rows(&self, x: &Array) -> Result<Array> {
@@ -173,7 +181,7 @@ impl Qwen4MtpHead {
         let h_norm = grouped_rms_norm_with(res_hc_prev, &self.hnorm_w, self.eps, unit_d)?;
         let emb = model
             .embed
-            .forward(next_tokens, dev)?
+            .forward(&super::mm::model_tokens(model, next_tokens)?, dev)?
             .try_reshape(&[b, t, d])?;
         let e_norm = self
             .enorm
@@ -345,7 +353,7 @@ impl Qwen4MtpHead {
 
         let unit_d = model.qwen4.as_deref().map(|q4| &q4.unit_d);
         let h_norm = grouped_rms_norm_with(res_hc_prev, &self.hnorm_w, self.eps, unit_d)?;
-        let emb = model.embed.forward(next_tokens, dev)?.try_reshape(&[b, t, d])?;
+        let emb = model.embed.forward(&super::mm::model_tokens(model, next_tokens)?, dev)?.try_reshape(&[b, t, d])?;
         let e_norm = self
             .enorm
             .forward(&emb)?
@@ -481,6 +489,8 @@ impl Qwen4MtpHead {
             let mut pos = 0usize;
             while pos < prompt.len() {
                 let end = (pos + chunk_sz).min(prompt.len());
+                // never split an image across calls (its start id names it)
+                let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(prompt, pos, end) } else { end };
                 let ch = &prompt[pos..end];
                 let logits = model.forward(ch, cache, true)?;
                 let ch_hc = cache

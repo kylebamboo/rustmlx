@@ -7,7 +7,7 @@
 //     db = (d * (0.5 + float(sc4))) * 0.25
 //     w  = R((db * float(grid10)) * (neg ? -1.0 : 1.0))
 
-// llama.cpp iq2s_grid[1024]: 8 x uint8 magnitudes {8, 25, 43} per ulong
+// GGUF reference iq2s_grid[1024]: 8 x uint8 magnitudes {8, 25, 43} per ulong
 constant ulong RX_IQ2S_GRID[1024] = {
     0x0808080808080808ul, 0x080808080808082bul, 0x0808080808081919ul, 0x0808080808082b08ul,
     0x0808080808082b2bul, 0x0808080808190819ul, 0x0808080808191908ul, 0x080808080819192bul,

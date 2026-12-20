@@ -36,6 +36,17 @@ For `y = gather_matmul(x, idx, W)` with `x` `[T, slots, K]`, `idx` `U32 [T, slot
     against unchunked `C = M` across `F32`, `BF16`, and `F16`), while capping each `outer_c`
     intermediate at 64 MiB or the accumulator's size, whichever is larger, and avoiding any `M * N * K <= 2^32 - 1` limit on batch/sequence length
     (only a single weight matrix `N * K <= 2^32 - 1` is required).
+- **Schedule actually run (`moe::vjp::gather_matmul_dw`).** The chunked graph above is the
+  *definition*. When the tiling fits (`ceil(M / BM) + E + 1 <= 65535` work items, with
+  `BM = MatmulParams::SMALL_TILE_M` if `M <= E * GATHER_SMALL_ROWS_PER_EXPERT`, else `TILE_M`, and
+  `E`, `N`, `K` within `u32`), the VJP instead emits one `Prim::GatherMatmulDw { e }` node: on the
+  GPU a `moe_bucket` pass groups the rows by expert in ascending row order, then one
+  `gather_matmul_dw_{dt}` dispatch over `(ceil(K / 64), ceil(N / 64), E)` threadgroups accumulates
+  each expert's rows in f32 and rounds once to `dt`; the CPU evaluates the same definition. It is
+  bit-identical to the chunked graph (test `chunked_dw_is_bit_identical_to_unchunked_across_dtypes_and_streams`
+  in `moe/vjp.rs`, `F32`/`BF16`/`F16`, GPU and CPU, including an out-of-range index), and its
+  second-order VJP differentiates the chunked graph. Shapes that do not fit fall back to the chunked
+  graph.
 
 ## Packed expert LoRA adapters
 
@@ -71,7 +82,10 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   `f32`, `LoraLayer::apply`, `adapt_all` sharing `f32(h)` across `SharedGate` and `SharedUp`) before
   any optional scalar `sigmoid(shared_expert_gate(h))` gating. Select via `--targets shared-expert`,
   `--targets attn+shared-expert`, `--targets all-linear`, or explicit module paths; refuses with
-  `Error::Unsupported` on models without a shared expert.
+  `Error::Unsupported` on models without a shared expert. GGUF LoRA files (`LoraAdapter::load_gguf`,
+  `serve --lora`) name them `blk.{i}.ffn_{gate,up,down}_shexp.weight.lora_{a,b}` and load onto the
+  same modules, bit-identical to the PEFT adapter and reloading bit for bit after `save_peft`
+  (`tests/moe_lora_gguf.rs`); GGUF LoRA on packed routed experts (`ffn_*_exps`) is refused.
 - **Unadapted components:** the router (`mlp.gate`) and the 1-row scalar `mlp.shared_expert_gate`
   stay frozen (explicitly targeting them in `target_modules` is refused with `Error::Unsupported`).
 - **Default targets:** `LoraConfig::for_model(&Config)` defaults to attention-only (`q/k/v/o`, plus
@@ -80,17 +94,22 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   and/or packed routed-expert LoRA with `LoraConfig::parse_targets("attn+shared-expert")`,
   `"shared-expert"`, `"attn+experts"`, `"experts"`, or `LoraConfig::all_linear()`.
 
-## Saved tensor layout (rustmlx-only for packed experts)
+## Saved tensor layout (packed by default, PEFT 2-D on request)
 
-Packed expert adapters are saved in `adapter_model.safetensors` as f32 3-D tensors under the
+By default (`LoraAdapter::save`), packed expert adapters are saved in `adapter_model.safetensors` as f32 3-D tensors under the
 model's decoder prefix (`model.` or `model.language_model.`):
 
 - `base_model.model.{prefix}layers.{i}.mlp.switch_mlp.{gate,up,down}_proj.lora_A.weight` (`[E, r, in]`)
 - `base_model.model.{prefix}layers.{i}.mlp.switch_mlp.{gate,up,down}_proj.lora_B.weight` (`[E, out, r]`)
 
 **Interoperability note:** Hugging Face PEFT expects per-expert 2-D `mlp.experts.{e}.*_proj` keys
-and will silently ignore 3-D `switch_mlp.*` tensors. Packed expert adapters are therefore
-**rustmlx-only** (for PEFT/Unsloth interop on MoE models, use attention-only `--targets attn`).
+and will silently ignore 3-D `switch_mlp.*` tensors, so the default packed layout is
+**rustmlx-only**. For PEFT/Unsloth, save with `LoraAdapter::save_peft` (`rustmlx lora-train
+--peft-experts`), which unstacks each `[E, r, in]` / `[E, out, r]` pair into 2-D
+`mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight` tensors; `LoraAdapter::load` / `load_into`
+read both layouts back (2-D requires every expert `0..E-1` with one rank;
+[LORA_INTEROP.md](LORA_INTEROP.md) §8, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4).
+Attention-only adapters (`--targets attn`, the MoE default) need neither.
 Loading in rustmlx accepts f32/f16/bf16 tensors (widened exactly to f32) and fails closed
 (`Error::Format`) on shape mismatches or if a dense `mlp.{name}` tensor is supplied for a sparse
 MoE layer (or vice versa).

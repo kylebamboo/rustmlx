@@ -139,8 +139,10 @@ impl Linear {
                         _ => return Ok(None),
                     }
                 }
+                let qcat = cat(q)?;
+                let mcat = if w.format().interleaved() { qcat.clone() } else { cat(m)? };
                 Linear::Gguf {
-                    w: GgufWeight::from_planes(w.format(), vec![total_n, w.cols()], cat(q)?, cat(m)?),
+                    w: GgufWeight::from_planes(w.format(), vec![total_n, w.cols()], qcat, mcat),
                     bias: if bias.is_some() { Some(cat(bs)?) } else { None },
                 }
             }
@@ -194,8 +196,7 @@ impl Linear {
             Linear::Dense { w, bias } => crate::eval(&[w].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
             Linear::Quantized { wq, scales, biases, bias, .. } => crate::eval(&[wq, scales, biases].into_iter().chain(bias.iter()).collect::<Vec<_>>())?,
             Linear::Gguf { w, bias } => {
-                let (qs, meta) = w.planes();
-                crate::eval(&[qs, meta].into_iter().chain(bias.iter()).collect::<Vec<_>>())?;
+                crate::eval(&w.distinct_planes().into_iter().chain(bias.iter()).collect::<Vec<_>>())?;
             }
         }
         Ok(Some(fused))
@@ -284,7 +285,7 @@ impl Embedding {
                 if self.1 && rows.dtype() != crate::Dtype::F32 { rows.try_astype(crate::Dtype::F32) } else { Ok(rows) }
             }
             // GGUF tables: gather the quantised rows, dequantise to f32 (the activation dtype
-            // of GGUF models with a quantised embedding, as in llama.cpp)
+            // of GGUF models with a quantised embedding, as in the GGUF reference)
             Linear::Gguf { w, .. } => w.try_take_rows(&idx)?.try_dequantize(crate::Dtype::F32),
         }
     }
@@ -533,12 +534,17 @@ impl Mlp {
     }
 
     pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        self.forward_down_with(x, mm, mm)
+    }
+
+    /// [`Mlp::forward_with`] with the down projection under `mm_down` (gate and up under `mm`).
+    pub fn forward_down_with(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
         if let Some(act) = self.gate_up.try_fast_gguf_act(x, false, mm)? {
-            return self.down.forward_with(&act, mm);
+            return self.down.forward_with(&act, mm_down);
         }
         let gu = self.gate_up.forward_with(x, mm)?;
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
-        self.down.forward_with(&Array::try_swiglu(g, u)?, mm)
+        self.down.forward_with(&Array::try_swiglu(g, u)?, mm_down)
     }
 }
 
@@ -557,6 +563,15 @@ impl FeedForward {
         match self {
             FeedForward::Dense(m) => m.forward_with(x, mm),
             FeedForward::Moe(m) => m.forward_with(x, mm),
+        }
+    }
+
+    /// [`FeedForward::forward_with`] with every down projection (the dense MLP's, the routed experts'
+    /// and the shared expert's) under `mm_down`.
+    pub fn forward_down_with(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
+        match self {
+            FeedForward::Dense(m) => m.forward_down_with(x, mm, mm_down),
+            FeedForward::Moe(m) => m.forward_down_with(x, mm, mm_down),
         }
     }
 }

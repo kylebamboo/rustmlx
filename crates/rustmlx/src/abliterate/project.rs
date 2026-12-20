@@ -298,6 +298,49 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
     excise_model_with_routing(model, bundle, cfg, None)
 }
 
+/// The model / architecture checks of [`excise_model`] for `cfg`'s edit kinds (attention / MLP /
+/// embedding / MoE experts), with no forward and no bundle: `Unsupported`, naming the
+/// architecture, where the edit is refused, so a caller (the `abliterate --mode excise` CLI) can
+/// refuse before probing or [`super::auto_select`] sweeps.
+pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<()> {
+    let has_moe_sel = !matches!(cfg.moe_experts, ExpertSelection::None);
+    if model.adapter.is_some() {
+        return Err(Error::Unsupported("detach or merge model.adapter before running excise_model".into()));
+    }
+    if model.nemotron_h.is_some() {
+        return Err(Error::Unsupported("excise_model is not supported on Nemotron-H models (their decoder blocks are not in `model.layers`)".into()));
+    }
+    if model.is_f32_residual() {
+        return Err(Error::Unsupported("excise_model is not supported on --f32-residual models".into()));
+    }
+    if model.deepseek2.is_some() || model.glm5.is_some() {
+        return Err(Error::Unsupported(format!(
+            "excise_model is not supported on DeepSeek2 / Kimi K2 / GLM-4.7 or {} models (their decoder blocks are not in `model.layers`)",
+            model.hybrid_arch_label()
+        )));
+    }
+    if model.gpt_oss.is_some() && has_moe_sel {
+        return Err(Error::Unsupported(
+            "excise_model moe_experts is not supported on gpt-oss models (the per-expert down_proj biases would keep writing along the direction)".into(),
+        ));
+    }
+    if model.nanbeige.is_some() {
+        return Err(Error::Unsupported("excise_model is not supported on looped Nanbeige models (one weight set serves several logical layers)".into()));
+    }
+    if model.qwen4.is_some() || model.inkling2.is_some() {
+        return Err(Error::Unsupported(
+            "excise_model is not supported on Qwen4 or Inkling 2 models (hyper-connection / looped residual)".into(),
+        ));
+    }
+    // the embedding write does not pass through a post-sublayer norm, so embed-only edits stay valid
+    if (model.gemma4.is_some() || model.muse.is_some()) && (cfg.include_attn_out || cfg.include_mlp_down || has_moe_sel) {
+        return Err(Error::Unsupported(
+            "excise_model attention / MLP / MoE edits are not supported on Gemma 4 or Muse models (the post-sublayer norm gain breaks direct residual-write projection)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Like [`excise_model`], additionally supplying optional per-layer contrastive MoE routing-mass
 /// deltas (from [`super::probe_moe_routing`]) to weight expert selection.
 pub fn excise_model_with_routing(
@@ -315,17 +358,7 @@ pub fn excise_model_with_routing(
             "excise_model requires at least one of include_attn_out, include_mlp_down, include_embed, or moe_experts",
         ));
     }
-    if model.adapter.is_some() {
-        return Err(Error::Unsupported("detach or merge model.adapter before running excise_model".into()));
-    }
-    if model.is_f32_residual() {
-        return Err(Error::Unsupported("excise_model is not supported on --f32-residual models".into()));
-    }
-    if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
-        return Err(Error::Unsupported(
-            "excise_model is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
-        ));
-    }
+    check_excise_supported(model, cfg)?;
     if bundle.hidden_size != model.config.hidden_size {
         return Err(inv(format!(
             "DirectionBundle hidden_size {} != model hidden_size {}",
@@ -506,6 +539,16 @@ pub fn excise_and_export(
     out_dir: impl AsRef<Path>,
 ) -> Result<(ExciseReport, Vec<PathBuf>)> {
     excise_and_export_with_routing(model, bundle, cfg, None, src_dir, out_dir)
+}
+
+/// Every model-side refusal of [`excise_and_export`] for `cfg`, `src_dir` and `out_dir`, with no
+/// bundle and no forward: [`check_excise_supported`] (architecture and edit kinds) plus the
+/// merged-checkpoint export precheck (dense float weights only, so quantised / GGUF bases and
+/// Llama 4 are refused; `src_dir` readable; `out_dir` writable). The `abliterate --mode excise`
+/// CLI calls it before probing, auto-select sweeps or evals.
+pub fn check_excise_export_supported(model: &LlamaModel, cfg: &ExciseConfig, src_dir: Option<&Path>, out_dir: impl AsRef<Path>) -> Result<()> {
+    check_excise_supported(model, cfg)?;
+    precheck_merged_export(model, src_dir, out_dir.as_ref())
 }
 
 /// Like [`excise_and_export`], passing optional per-layer contrastive MoE routing deltas.

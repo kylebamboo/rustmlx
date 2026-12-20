@@ -397,6 +397,8 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
         }
         let cj = json::parse(data).unwrap();
         if cj.get("usage").is_some() {
+            // The usage arrives alone, after the finish chunk, with empty `choices`.
+            assert!(cj.get("choices").and_then(json::Json::as_array).is_some_and(<[json::Json]>::is_empty), "{data}");
             saw_usage = true;
         }
         if let Some(txt) = cj

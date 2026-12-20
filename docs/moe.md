@@ -2,16 +2,23 @@
 
 ## Loading
 
-Qwen3-MoE, Qwen2-MoE (including the Qwen3-VL-MoE text decoder), and Mixtral (`MixtralForCausalLM`)
-models load from a model directory like any other model, with `LlamaModel::load(dir, Device::Gpu)`
+Qwen3-MoE, Qwen2-MoE (including the Qwen3-VL-MoE text decoder), Qwen3.5-MoE (`qwen3_5_moe`, a hybrid:
+[LINEAR_ATTENTION.md](LINEAR_ATTENTION.md)), and Mixtral (`MixtralForCausalLM`) models load from a model directory like any other model, with `LlamaModel::load(dir, Device::Gpu)`
 or `rustmlx generate`. Experts may be stored:
 - **packed** (`mlx-lm` / `mlx-vlm` `mlp.switch_mlp.{gate,up,down}_proj` or `block_sparse_moe.switch_mlp.*`, dense or MLX 4/8-bit),
 - in standard **Hugging Face per-expert 2-D layout** (`mlp.experts.{0..E}.{gate,up,down}_proj` or Mixtral `block_sparse_moe.experts.{0..E}.w{1,3,2}`, dense `bf16`/`f16`/`f32` or MLX 4/8-bit, stacked once in ascending expert order; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4.1, [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), or
-- in **`transformers` v5 fused 3-D layout** (`experts.gate_up_proj` `[E, 2 * I, D]` + `experts.down_proj` `[E, D, I]` on `mixtral`, `qwen2_moe`, and `qwen3_moe`).
+- in **`transformers` v5 fused 3-D layout** (`experts.gate_up_proj` `[E, 2 * I, D]` + `experts.down_proj` `[E, D, I]`), on any of these model types (`SparseMoe::load`; Mixtral under `block_sparse_moe.experts.*`). Float tensors only: MLX-quantised fused experts are refused.
+
+Mixtral configs with an active sliding window (`sliding_window` set and smaller than
+`max_position_embeddings`, Mixtral-8x7B v0.1) load and window every layer
+([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md) §1.1); the published Mixtral 8x7B Instruct /
+8x22B configs set `sliding_window` to null and run full attention.
 
 GGUF MoE files (llama.cpp `llama` Mixtral, `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, `gemma4`,
-`inkling2` / `inkling2_loop`, and `llama4`, single-file or multi-shard) load with
-`Gguf::open(path, dev)?.load_model()` (below).
+`inkling2` / `inkling2_loop`, `llama4`, `deepseek2` / `kimi_k2` / `mistral4` / `glm4_moe_lite` / `glm_moe_dsa`, and
+`gpt-oss`, single-file or multi-shard) load with `Gguf::open(path, dev)?.load_model()` (below). The
+routing described here is the softmax routing of the Qwen MoE and Mixtral families; the others route
+differently (see "GGUF files").
 
 Routing follows Hugging Face's definition. The router softmax is computed in f32, top-k ties go to
 the lower expert index, the selected weights are renormalised when the config says so, and the
@@ -50,8 +57,41 @@ Code: `crates/rustmlx/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` 
 | `{arch}.expert_weights_norm` | renormalise the top-k weights (absent: true for `llama` Mixtral and `qwen3moe`, false for `qwen2moe`) | |
 | `{arch}.expert_shared_feed_forward_length` | SI (informational; the tensors decide) | |
 
-Refused: `expert_gating_func` other than softmax (1), `expert_weights_scale` other than 0 or 1,
-`expert_group_count` > 1, and MoE keys on a dense architecture. A layer without `ffn_gate_inp` is
+The routing keys are checked per architecture (`Gguf::moe_config`, `crates/rustmlx/src/gguf/moe.rs`):
+
+| architecture | `expert_gating_func` | `expert_weights_scale` | `expert_group_count` > 1 |
+|---|---|---|---|
+| `llama` (Mixtral), `qwen2moe`, `qwen3moe`, `qwen35moe`, `qwen4exp` | softmax (1) or absent | 0, 1 or absent | refused |
+| `llama4` | sigmoid (2) or absent: sigmoid pre-input routing ([FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md) §2) | 0, 1 or absent | refused |
+| `inkling2` / `inkling2_loop` | sigmoid (2): biased sigmoid top-k ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §5) | any: the `route_scale` | refused |
+| `deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`, `glm5next` | sigmoid (2): DeepSeek-V3 sigmoid grouped top-k with `exp_probs_b` | > 0: `routed_scaling_factor` | grouped selection (`expert_group_used_count`) |
+| `kimi-linear` (Kimi-Linear 48B-A3B) | sigmoid (2) only; softmax is refused and an absent key is refused (the reference requires it): the `deepseek2` sigmoid top-k with `exp_probs_b`, one group; the selected weights are always renormalised (the converter writes no `expert_weights_norm`; an explicit `false` is refused) | > 0: `routed_scaling_factor` (2.446) | `expert_group_count` 1 or absent |
+| `mistral4` (Mistral Small 4) | softmax (1) or absent; `expert_weights_norm`, shared expert, no `exp_probs_b`; experts in one fused `ffn_gate_up_exps` `[E, 2I, D]` (gate rows, then up rows) or split gate/up | 0, 1 or absent | grouped selection, as `deepseek2` (the checkpoint uses 1) |
+| `gpt-oss` | softmax over the selected logits (3) | 0, 1 or absent | refused |
+
+Mistral Small 4 (`mistral4`, 119B total / 6B active) is the `deepseek2` MLA graph with this softmax
+routing: 36 layers, 128 routed experts (4 used, `expert_weights_norm`) plus one shared expert, no
+dense layers and no router bias. Its experts are one fused `ffn_gate_up_exps` tensor per layer (split
+at load into gate and up by whole rows, so any supported quantised type splits exactly) or the split
+pair. The Llama-4 query temperature `1 + beta * ln(floor(pos / L) + 1)` scales the whole MLA query:
+`attention.temperature_scale` / `attention.temperature_length` when the file has them (any `deepseek2`-family
+file that carries them gets the query scale, as the reference's graph does for mistral-large), else, on
+`mistral4` with YaRN, beta 0.1 and `L = rope.scaling.original_context_length` (8192; a `mistral4` file without `rope.scaling.original_context_length` means 8192 for YaRN too). The YaRN
+attention scale of every `deepseek2`-family file is `(attn_factor * (1 + yarn_log_multiplier * ln(factor)))^2 /
+sqrt(d_k)` with the file's `yarn_log_multiplier` (default 0.1; the converter writes 0.1 x `mscale_all_dim`). The reference
+converter does not write those keys although the Hugging Face model applies the scale, so such a
+file differs from the reference's own output only at positions >= 8192. Its SwiGLU outputs exceed the half range
+(65504) on some real tokens, which the T1 tile kernels stage the down projection's input in, so under
+`ExecMode::Fast` that projection runs on the f32 `Exact` schedule (`DeepSeek2Config::exact_moe_down`; the
+reference stages it in bf16 for the same reason). Checked on bartowski's Q4_K_M (119B, 72.6 GB) against the
+reference's own logits, 4 chunks x 512 tokens of this repository's docs: PPL 9.88 vs 9.92, mean KLD 0.0114,
+same top token 96.3%; the vocabulary's
+`tokenizer.ggml.pre` is `pixtral`, read as Tekken (marks join letters, no contractions, BOS added).
+
+Any other value is refused, and so are MoE keys on a dense architecture (`gemma4` reads its own
+routing keys: [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §3.2). The `deepseek2` family and
+`gpt-oss` have no companion contract yet; their routing is in `crates/rustmlx/src/moe.rs`
+(`V3RoutingConfig`) and `crates/rustmlx/src/gpt_oss.rs`. A layer without `ffn_gate_inp` is
 dense. Packed expert tensors of any supported type (Q4_K, Q6_K, Q8_0, ..., or F32/F16/BF16) load
 as one [E, N, K] weight per projection; block-quantised ones run `gather_gguf_matmul`
 (`Array::try_gather_gguf_matmul`): `gguf_matmul` row by row on the selected expert (the quantised
@@ -93,7 +133,7 @@ measured below.
 | Greedy ("... Answer in one sentence. /no_think") | "The capital of France is Paris." | |
 | Decode | 72-74 tok/s (13.6-13.9 ms/token, `bench_decode`, median after a 20-token prompt; 68.8 before the fused nodes) | 127.8 tok/s (tg64): rustmlx 0.57x |
 | Prefill 512 / 2048 | 674-680 / 805-816 tok/s (`bench_prefill`; 620 / 678-728 before) | 1968 / 1805 tok/s: 0.34x / 0.45x |
-| Memory | peak footprint 20.1 GB, maximum resident set 38.1 GB (`/usr/bin/time -l`, decode): see "Memory" below; load 11.5 s | |
+| Memory | peak footprint 20.1 GB, maximum resident set 38.1 GB (`/usr/bin/time -l`, decode; measured before the file pages were released after the repack, 2026-12-18): see "Memory" below; load 11.5 s (historical: measured before 6399402, see below) | |
 
 Measured 2026-12 with nothing else large running, alternating the two builds twice (same logits
 hashes). Decode: 919 dispatches per token (1159 before), GPU 12.5-12.9 ms of 13.6-13.9. Per MoE layer,
@@ -122,13 +162,35 @@ doubles the resident set until the page cache is trimmed.
 
 | option | footprint | resident set | cost and risk |
 |---|---|---|---|
-| now: repack into new storage | ~21 GB | ~38 GB until the file pages are dropped | load 11.5 s |
+| now: repack into new storage | ~21 GB | ~38 GB until the file pages are dropped | load 11.5 s (historical) |
 | repack in place in the private mapping | unchanged (the written pages become anonymous copy-on-write pages) | ~21 GB | Q6_K's planes are 1 % larger than its blocks, so it needs another layout or a copy; no other view of the file may overlap a rewritten tensor; load time unchanged |
-| repack, then `madvise` the read range away | unchanged | ~21 GB soon after load | one FFI call per tensor in `crates/metal`; only hastens what memory pressure does anyway |
+| repack, then release the read range (**implemented**, below) | unchanged | the repacked copy only | one remap per tensor in `crates/metal`; only hastens what memory pressure does anyway |
 | kernels read the native blocks (no repack) | ~3 GB (KV cache and activations; the weights are clean file pages) | the file's pages, all reclaimable | new word sources for every format, for decode and prefill and gathered; Q6_K (210 bytes) and Q8_0 (34) blocks are only 2-byte aligned. The dequantised values and chains are unchanged, so the bits are the same and testable against the planes. Load time near zero. Speed to be measured |
 
 Only the last option lowers the footprint, and it is a kernel project for every format, not a
-local change, so none is implemented yet.
+local change. **Implemented for Q4_K since 2026-12-19** ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)): Q4_K is stored
+as the file's own bytes, so its tensors are used in place from the mapping (GLM-4.7-Flash UD-Q4_K_XL: footprint
+18.99 -> 4.09 GB, load 14 to 24 -> 4 to 7 s); the other formats are repacked as described here.
+
+**Released file pages since 2026-12-18.** After each quantised tensor is repacked, the loaders
+release its range of the read-only file view (`ReadOnlyMap::release` in `crates/metal`, called
+from `Gguf::gguf_weight` and the generic loader, per shard). On Darwin, `madvise(MADV_DONTNEED)`,
+`MADV_FREE`, `posix_madvise` and `msync(MS_INVALIDATE)` all leave a file mapping's pages in the
+resident set (measured); mapping the same file range again over it (`MAP_FIXED`) drops them, and
+the bytes stay readable. Float tensors view a separate mapping and are not touched. Measured with
+`/usr/bin/time -l` (load plus one token; machine shared, load average 8 to 50): Qwen3-8B Q4_K_M
+maximum resident set 10.13 -> 5.12 GB, Gemma 4 26B-A4B Q4_0 29.3 -> 15.0 GB, peak footprint
+unchanged (7.87 / 15.76 GB), load time unchanged within noise (Gemma 4.0-5.6 s before, 3.6-4.5 s
+after, interleaved). This file (the 30B MoE) was not measured again; the expected resident set is
+about the 21 GB footprint.
+
+**Load time since 6399402 (2026-12-17).** The repack is still a copy into new storage, so the
+footprint and resident-set analysis above still holds. What changed is how fast it runs: tensors
+under 8 MiB of blocks are repacked by a pool of up to 16 threads, one tensor per job, and larger
+tensors split their rows across threads, with the bit packing inlined (`Gguf::load_model` in
+`crates/rustmlx/src/gguf/model.rs`, `GgufWeight::from_blocks` in `crates/rustmlx/src/gguf_quant.rs`).
+The commit reports a 2.8x faster load on a 109B model. The 11.5 s load of this 30B file was measured
+before that commit and has not been measured again.
 
 ### Why the MoE's KLD is higher: selections flip on near-ties of the router logits
 
@@ -174,9 +236,17 @@ standard 2-D `mlp.experts.{0..E}.*` keys for Hugging Face PEFT/Unsloth, and `Lor
 `load_into` accepts both forms ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4). On dense
 `bf16`/`f16`/`f32` MoE checkpoints, `lora_merge` / `--save-merged` merges adapters back into
 standalone safetensors (`mlp.experts.{0..E}.*` or `mlp.switch_mlp.*`, matching the source directory).
-Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and any `shared_expert`
-stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
-`modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora.rs`, `tests/lora_merge.rs`).
+A model with a shared expert (Qwen2-MoE, Qwen3.5-MoE, and Llama 4 or `qwen4exp` GGUF files that carry
+`ffn_*_shexp`) can also adapt it: `--targets shared-expert`, `attn+shared-expert`,
+`experts+shared-expert`, or `attn+experts+shared-expert` (`mlp.shared_expert.{gate,up,down}_proj`;
+[FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)); on a model without one these targets are refused.
+Inkling 2 has no shared expert (its routed experts take `experts` targets); Gemma 4 adapts only
+attention and its dense MLP, so `experts` and `shared-expert` targets are refused there
+([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5). The `deepseek2` family (DeepSeek, Kimi K2,
+GLM-4.7-Flash), GLM-5 and `gpt-oss` refuse adapters altogether (`LlamaModel::adapter_unsupported_arch`).
+Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and the scalar
+`shared_expert_gate` stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
+`modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora/`, `tests/lora_merge.rs`).
 
-Not supported yet: router training (with load-balancing loss), `shared_expert` LoRA, and full-parameter
-MoE fine-tuning via `FullTrainer` (use LoRA + `lora_merge` on dense MoE instead).
+Not supported yet: router training (with load-balancing loss) and full-parameter MoE fine-tuning via
+`FullTrainer`, which refuses any MoE layer (use LoRA + `lora_merge` on dense MoE instead).

@@ -1,7 +1,7 @@
 //! Pure-Rust recursive-descent GBNF (`grammar` request field) parser and bytecode compiler
 //! onto [`Grammar`] (`docs/FP_CONTRACT_GRAMMAR_MASK.md` §4).
 //!
-//! Supports `llama.cpp`-compatible GBNF rules `name ::= alt ("|" alt)*`, `#` comments,
+//! Supports reference-compatible GBNF rules `name ::= alt ("|" alt)*`, `#` comments,
 //! double-quoted string literals `"..."` (with `\n`, `\r`, `\t`, `\\`, `\"`, `\xXX`, `\uXXXX`,
 //! `\UXXXXXXXX`), character classes `[a-z0-9_]` and negated `[^"\\]` (byte-level ASCII + multi-byte
 //! UTF-8 expansion), `.` any-UTF-8-char, grouping `(...)`, and suffix quantifiers `?`, `*`, `+`,

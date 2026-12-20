@@ -135,7 +135,7 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
     let (tok, mut m) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, device)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: mode.f32_residual })?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: mode.f32_residual, ..Default::default() })?)
     } else {
         if mode.f32_residual {
             return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
@@ -308,7 +308,7 @@ fn needle_prompt(tok: &Tokenizer, hay: &str, tokens: usize, depth: f64) -> Resul
 }
 
 /// The prompt as a file for `llama-completion -f`, which drops one trailing newline of the file:
-/// one more `\n`, so that llama.cpp reads exactly `prompt` (ending `</think>\n\n`, token 271).
+/// one more `\n`, so that the GGUF reference reads exactly `prompt` (ending `</think>\n\n`, token 271).
 fn for_llama_file(prompt: &str) -> String {
     format!("{prompt}\n")
 }

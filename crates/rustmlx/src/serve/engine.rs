@@ -6,28 +6,23 @@
 //! round-robin, materializing `slot.cache.arrays()` via [`crate::eval`] on every tick, with
 //! automatic multi-turn prefix KV cache reuse and LRU slot eviction.
 
-use super::chat::{ChatRenderConfig, ThoughtProtocol, TokenStreamDecoder, default_stop_token_ids};
+use super::chat::{ChatRenderConfig, ThoughtProtocol};
 use super::embed::{EmbedJob, RerankJob};
-use super::radix::{
-    ActiveJob, BODY_TAIL_SLACK, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, RadixPrefixCache,
-    apply_reuse_plan, common_prefix_len, plan_slot_reuse, publish_completed_anchors,
-    select_idle_slot, step_slot,
-};
-use super::tools::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily, ToolStreamParser};
+use super::tools::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily};
 use super::watcher::{DisconnectGuard, DisconnectWatcher};
-use crate::grammar::{Grammar, GrammarActivation, GrammarSession, VocabByteTrie};
-use crate::kvcache::KvCacheConfig;
-use crate::nn::LlamaModel;
-use crate::random::{
-    DryBreakers, SamplerChainParams, SamplerState, default_dry_breakers,
-    dry_breakers_from_tokenizer,
-};
-use crate::tokenizer::Tokenizer;
+use crate::grammar::{Grammar, GrammarActivation};
+use crate::random::SamplerChainParams;
 use crate::{Error, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Instant;
+
+mod admit;
+mod slot_ops;
+pub(in crate::serve) mod tick;
+
+pub use tick::run_engine_loop;
 
 /// Streaming / completion events emitted by a slot to its waiting HTTP connection.
 #[derive(Debug)]
@@ -36,6 +31,8 @@ pub enum JobEvent {
         reasoning: String,
         content: String,
         tool_calls: Vec<ToolCallDelta>,
+        /// Per-token logprobs for the tokens behind this delta (empty unless requested).
+        logprobs: Vec<super::logprobs::TokenLogprob>,
     },
     Done {
         finish_reason: &'static str,
@@ -55,6 +52,8 @@ pub struct GenerationJob {
     pub req_id: u64,
     pub prompt_tokens: Vec<u32>,
     pub system_prefix_len: usize,
+    /// Tool calls already in the prompt's history (Kimi numbers new call ids after them).
+    pub history_calls: usize,
     pub explicit_prefix_len: Option<usize>,
     pub cache_prompt: bool,
     pub stream: bool,
@@ -67,6 +66,12 @@ pub struct GenerationJob {
     pub stop_strings: Vec<String>,
     pub grammar: Option<(Grammar, GrammarActivation)>,
     pub tools: Option<(ToolFamily, Vec<ToolDef>)>,
+    /// `logit_bias` + logprob capture (`Default` = neither).
+    pub ext: super::logprobs::SampleExt,
+    /// LoRA adapter set the request runs with (empty: the base model / `model.adapter`).
+    pub lora: super::lora_set::AdapterSetKey,
+    /// Images of the prompt (their media ids are in `prompt_tokens`); encoded at admission.
+    pub media: Vec<crate::vision::media::PendingImage>,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
 }
@@ -124,20 +129,48 @@ impl AtomicSlotStatus {
     }
 }
 
-struct QueueInner {
-    pending: VecDeque<GenerationJob>,
+/// Reason an enqueue onto a model's [`SharedScheduler`] was rejected.
+#[derive(Debug, Clone)]
+pub enum EnqueueError {
+    /// Per-model `max_queue_depth` reached (HTTP 429 for this model only).
+    QueueFull { limit: usize },
+    /// Server or model is shutting down / draining (HTTP 503).
+    Shutdown,
+    /// Internal lock error (HTTP 500).
+    Internal(String),
+}
+
+impl EnqueueError {
+    pub fn to_http(&self) -> (u16, &'static str, String) {
+        match self {
+            EnqueueError::QueueFull { limit } => (
+                429,
+                "rate_limit_error",
+                format!("model request queue is full (limit={limit})"),
+            ),
+            EnqueueError::Shutdown => (503, "server_error", "server is shutting down".into()),
+            EnqueueError::Internal(m) => (500, "server_error", m.clone()),
+        }
+    }
+}
+
+pub(super) struct QueueInner {
+    pending: VecDeque<(GenerationJob, Instant)>,
     pending_embed: VecDeque<EmbedJob>,
     pending_rerank: VecDeque<RerankJob>,
+    pending_slot_ops: VecDeque<super::slot_store::SlotOp>,
     shutdown: bool,
 }
 
 /// Thread-safe handle shared between HTTP connection threads and the GPU scheduler loop.
 pub struct SharedScheduler {
-    inner: Mutex<QueueInner>,
+    pub(super) inner: Mutex<QueueInner>,
     cv: Condvar,
     slots: Vec<AtomicSlotStatus>,
     watcher: Option<Arc<DisconnectWatcher>>,
     next_req_id: AtomicU64,
+    max_queue_depth: AtomicUsize,
+    wake_hook: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     pub alias: String,
     pub ctx_size: usize,
     pub num_slots: usize,
@@ -147,6 +180,22 @@ pub struct SharedScheduler {
     pub is_qwen4: bool,
     pub exec_mode: crate::ExecMode,
     pub chat_render: Arc<ChatRenderConfig>,
+    pub(crate) metrics: super::metrics::ServeMetrics,
+    spec_counters: super::spec::SpecCounters,
+    /// KV persistence / context-shift options (set once by `serve_with_listener`).
+    persist: std::sync::OnceLock<super::slot_store::PersistConfig>,
+    /// Runtime LoRA adapters (`--lora`), their global scales and resolved per-request sets.
+    pub(crate) lora: super::lora_set::LoraBank,
+    /// Image input (`--mmproj`): the model's media store, set once at load.
+    vision: std::sync::OnceLock<VisionFront>,
+}
+
+/// What request threads need for image input: the store (decode, hash, token grid, handles),
+/// the placeholder text each image part becomes, and that text's token id.
+pub struct VisionFront {
+    pub store: Arc<crate::vision::media::MediaStore>,
+    pub marker: String,
+    pub pad_id: u32,
 }
 
 impl SharedScheduler {
@@ -168,12 +217,15 @@ impl SharedScheduler {
                 pending: VecDeque::new(),
                 pending_embed: VecDeque::new(),
                 pending_rerank: VecDeque::new(),
+                pending_slot_ops: VecDeque::new(),
                 shutdown: false,
             }),
             cv: Condvar::new(),
             slots,
             watcher: DisconnectWatcher::new(),
             next_req_id: AtomicU64::new(1),
+            max_queue_depth: AtomicUsize::new(0),
+            wake_hook: std::sync::OnceLock::new(),
             alias,
             ctx_size,
             num_slots,
@@ -183,7 +235,62 @@ impl SharedScheduler {
             is_qwen4,
             exec_mode,
             chat_render,
+            metrics: super::metrics::ServeMetrics::default(),
+            spec_counters: super::spec::SpecCounters::default(),
+            persist: std::sync::OnceLock::new(),
+            lora: super::lora_set::LoraBank::default(),
+            vision: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Enable image input (first call wins).
+    pub fn set_vision(&self, v: VisionFront) {
+        let _ = self.vision.set(v);
+    }
+
+    /// The image input front, when a vision projector is loaded.
+    pub fn vision(&self) -> Option<&VisionFront> {
+        self.vision.get()
+    }
+
+    /// Install the persistence options (first call wins).
+    pub(crate) fn set_persist(&self, cfg: super::slot_store::PersistConfig) {
+        let _ = self.persist.set(cfg);
+    }
+
+    /// The persistence / context-shift options (defaults when never set).
+    pub(crate) fn persist(&self) -> &super::slot_store::PersistConfig {
+        static DEFAULT: std::sync::OnceLock<super::slot_store::PersistConfig> = std::sync::OnceLock::new();
+        self.persist.get().unwrap_or_else(|| DEFAULT.get_or_init(super::slot_store::PersistConfig::default))
+    }
+
+    /// Configure a per-model bounded queue depth (`0` = unbounded).
+    pub(crate) fn set_max_queue_depth(&self, limit: usize) {
+        self.max_queue_depth.store(limit, Ordering::Relaxed);
+    }
+
+    /// Install a router-level wake callback invoked whenever work is enqueued onto this model.
+    pub(crate) fn set_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.wake_hook.set(hook);
+    }
+
+    fn notify_engine(&self) {
+        self.cv.notify_one();
+        if let Some(hook) = self.wake_hook.get() {
+            hook();
+        }
+    }
+
+    /// Queue a slot save / restore / erase for the engine thread.
+    pub fn enqueue_slot_op(&self, op: super::slot_store::SlotOp) -> Result<()> {
+        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(Error::Io("server is shutting down".into()));
+        }
+        g.pending_slot_ops.push_back(op);
+        drop(g);
+        self.notify_engine();
+        Ok(())
     }
 
     pub(crate) fn watch_disconnect(
@@ -202,45 +309,142 @@ impl SharedScheduler {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn enqueue(&self, job: GenerationJob) -> Result<()> {
-        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-        if g.shutdown {
-            return Err(Error::Io("server is shutting down".into()));
+    fn check_queue_limit(&self, g: &QueueInner) -> std::result::Result<(), EnqueueError> {
+        let limit = self.max_queue_depth.load(Ordering::Relaxed);
+        if limit > 0 && (g.pending.len() + g.pending_embed.len() + g.pending_rerank.len()) >= limit {
+            self.metrics.inc_rejected_429();
+            return Err(EnqueueError::QueueFull { limit });
         }
-        g.pending.push_back(job);
-        self.cv.notify_one();
         Ok(())
+    }
+
+    pub fn try_enqueue(&self, job: GenerationJob) -> std::result::Result<(), EnqueueError> {
+        let mut g = self.inner.lock().map_err(|_| EnqueueError::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(EnqueueError::Shutdown);
+        }
+        self.check_queue_limit(&g)?;
+        g.pending.push_back((job, Instant::now()));
+        drop(g);
+        self.notify_engine();
+        Ok(())
+    }
+
+    pub fn try_enqueue_embed(&self, job: EmbedJob) -> std::result::Result<(), EnqueueError> {
+        let mut g = self.inner.lock().map_err(|_| EnqueueError::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(EnqueueError::Shutdown);
+        }
+        self.check_queue_limit(&g)?;
+        g.pending_embed.push_back(job);
+        drop(g);
+        self.notify_engine();
+        Ok(())
+    }
+
+    pub fn try_enqueue_rerank(&self, job: RerankJob) -> std::result::Result<(), EnqueueError> {
+        let mut g = self.inner.lock().map_err(|_| EnqueueError::Internal("scheduler mutex poisoned".into()))?;
+        if g.shutdown {
+            return Err(EnqueueError::Shutdown);
+        }
+        self.check_queue_limit(&g)?;
+        g.pending_rerank.push_back(job);
+        drop(g);
+        self.notify_engine();
+        Ok(())
+    }
+
+    pub fn enqueue(&self, job: GenerationJob) -> Result<()> {
+        self.try_enqueue(job).map_err(|e| match e {
+            EnqueueError::QueueFull { limit } => Error::Io(format!("model request queue is full (limit={limit})")),
+            EnqueueError::Shutdown => Error::Io("server is shutting down".into()),
+            EnqueueError::Internal(m) => Error::Internal(m),
+        })
     }
 
     pub fn enqueue_embed(&self, job: EmbedJob) -> Result<()> {
-        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-        if g.shutdown {
-            return Err(Error::Io("server is shutting down".into()));
-        }
-        g.pending_embed.push_back(job);
-        self.cv.notify_one();
-        Ok(())
+        self.try_enqueue_embed(job).map_err(|e| match e {
+            EnqueueError::QueueFull { limit } => Error::Io(format!("model request queue is full (limit={limit})")),
+            EnqueueError::Shutdown => Error::Io("server is shutting down".into()),
+            EnqueueError::Internal(m) => Error::Internal(m),
+        })
     }
 
     pub fn enqueue_rerank(&self, job: RerankJob) -> Result<()> {
-        let mut g = self.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-        if g.shutdown {
-            return Err(Error::Io("server is shutting down".into()));
-        }
-        g.pending_rerank.push_back(job);
-        self.cv.notify_one();
-        Ok(())
+        self.try_enqueue_rerank(job).map_err(|e| match e {
+            EnqueueError::QueueFull { limit } => Error::Io(format!("model request queue is full (limit={limit})")),
+            EnqueueError::Shutdown => Error::Io("server is shutting down".into()),
+            EnqueueError::Internal(m) => Error::Internal(m),
+        })
     }
 
-    pub fn signal_shutdown(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.shutdown = true;
+    /// Fail every queued job with `code`/`msg` (used on shutdown, drain-abort, or unhealthy isolation).
+    pub(crate) fn fail_queued_jobs(&self, code: u16, msg: &str, set_shutdown: bool) {
+        let (gen_jobs, embed_jobs, rerank_jobs, slot_ops) = {
+            let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if set_shutdown {
+                g.shutdown = true;
+            }
             self.cv.notify_all();
+            (
+                std::mem::take(&mut g.pending),
+                std::mem::take(&mut g.pending_embed),
+                std::mem::take(&mut g.pending_rerank),
+                std::mem::take(&mut g.pending_slot_ops),
+            )
+        };
+        for op in slot_ops {
+            let _ = op.tx.send(Err((code, msg.into())));
         }
+        for (job, _) in gen_jobs {
+            let _ = job.tx.send(JobEvent::Error { code, message: msg.into() });
+        }
+        for job in embed_jobs {
+            let _ = job.tx.send(Err((code, msg.into())));
+        }
+        for job in rerank_jobs {
+            let _ = job.tx.send(Err((code, msg.into())));
+        }
+    }
+
+    /// Stop accepting work and answer every queued job with 503: the engine never pops them
+    /// after shutdown, and their HTTP workers would otherwise wait on the reply forever (and
+    /// `serve_with_listener`, which joins the workers, would never return).
+    pub fn signal_shutdown(&self) {
+        self.fail_queued_jobs(503, "server is shutting down", true);
+        if let Some(hook) = self.wake_hook.get() {
+            hook();
+        }
+    }
+
+    /// Total pending jobs across generation, embedding, and rerank queues.
+    pub(crate) fn total_queue_depth(&self) -> usize {
+        self.inner
+            .lock()
+            .map_or(0, |g| g.pending.len() + g.pending_embed.len() + g.pending_rerank.len())
+    }
+
+    /// Whether this scheduler has any queued work waiting to be popped.
+    pub(crate) fn has_queued_work(&self) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            !g.pending.is_empty()
+                || !g.pending_embed.is_empty()
+                || !g.pending_rerank.is_empty()
+                || !g.pending_slot_ops.is_empty()
+        })
     }
 
     pub fn is_shutdown(&self) -> bool {
         self.inner.lock().map_or(true, |g| g.shutdown)
+    }
+
+    /// Server-wide speculative decoding counters (draft model / n-gram steps, drafted, accepted).
+    pub fn spec_counters(&self) -> super::spec::SpecCountersSnapshot {
+        self.spec_counters.snapshot()
+    }
+
+    pub(super) fn spec_counters_ref(&self) -> &super::spec::SpecCounters {
+        &self.spec_counters
     }
 
     pub fn slot_snapshots(&self) -> Vec<SlotStatus> {
@@ -261,463 +465,6 @@ impl SharedScheduler {
 /// Pick at most one prefilling slot per tick (fewest remaining tokens, earliest `started_at`, lowest `slot_id`).
 pub(super) fn pick_next_prefill_slot(candidates: impl IntoIterator<Item = (usize, usize, Instant, usize)>) -> Option<usize> {
     candidates.into_iter().filter(|&(_, rem, _, _)| rem > 0).min_by_key(|&(_, r, t, id)| (r, t, id)).map(|(i, ..)| i)
-}
-
-/// Run the cooperative multi-slot GPU scheduler loop on the calling thread until shutdown.
-#[allow(clippy::too_many_arguments)]
-pub fn run_engine_loop(
-    model: &LlamaModel, tok: &Tokenizer, sched: &Arc<SharedScheduler>, kv_cfg: KvCacheConfig,
-    prefill_chunk: usize, profile: super::batch_prefill::ServeProfile,
-    coop_prefill_chunk: Option<usize>, mtp_draft_k: usize,
-) -> Result<()> {
-    let prefill_chunk = prefill_chunk.max(1);
-    let chunk_policy = super::batch_prefill::CoopChunkPolicy::for_model(
-        model, sched.num_slots, sched.ctx_size, kv_cfg, prefill_chunk, profile, coop_prefill_chunk,
-    );
-    eprintln!(
-        "rustmlx serve policy: profile={}, coop_prefill_floor={}, coop_prefill_ceil={}{}",
-        profile.as_str(), chunk_policy.arch_floor, chunk_policy.mem_ceiling,
-        coop_prefill_chunk.map_or(String::new(), |n| format!(", override={n}")),
-    );
-    let mut kv_cfg = kv_cfg;
-    kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
-    let stop_ids = default_stop_token_ids(tok);
-    let default_breakers = dry_breakers_from_tokenizer(tok, &default_dry_breakers())?;
-    let allow_prefix_reuse = kv_cfg.window.is_none()
-        && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
-    let allow_spec_lookup = allow_prefix_reuse;
-    let is_recurrent_model =
-        model.config.hybrid.is_some()
-            || model.qwen4.is_some()
-            || model.inkling2.is_some()
-            || model.glm5.is_some();
-    let use_q4_mtp = allow_spec_lookup
-        && mtp_draft_k > 0
-        && model.adapter.is_none()
-        && model.qwen4.as_deref().is_some_and(|q| q.mtp.is_some());
-    let mut radix = RadixPrefixCache::new(sched.num_slots);
-    let mut clock: u64 = 0;
-    let mut slots: Vec<EngineSlot> = (0..sched.num_slots)
-        .map(|id| {
-            let mut cache = model.new_cache_with(kv_cfg)?;
-            cache.qwen4_capture_res_hc = use_q4_mtp;
-            Ok(EngineSlot {
-                id,
-                cache,
-                mtp_state: use_q4_mtp.then(|| crate::qwen4::Qwen4MtpState::new(kv_cfg)),
-                mtp_last_hc: None,
-                cached_tokens: Vec::new(),
-                system_anchor: None,
-                shared_anchor: None,
-                body_anchor: None,
-                prompt_anchor: None,
-                last_used: 0,
-                active: None,
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let mut rerank_cache = model.new_cache_with(kv_cfg)?;
-    let mut vocab_trie: Option<VocabByteTrie> =
-        VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size).ok();
-
-    loop {
-        // 1. Pop pending jobs under a brief mutex hold, then run all admission/prep off-mutex
-        //    so HTTP enqueue() and GET /slots never stall behind vocab scans or radix lookups.
-        let idle_slots = slots.iter().filter(|s| s.active.is_none()).count();
-        let has_active_slots = idle_slots < slots.len();
-        let (admit_jobs, embed_jobs, rerank_jobs) = {
-            let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-            while !g.shutdown
-                && g.pending.is_empty()
-                && g.pending_embed.is_empty()
-                && g.pending_rerank.is_empty()
-                && !has_active_slots
-            {
-                g = sched.cv.wait(g).map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
-            }
-            if g.shutdown {
-                return Ok(());
-            }
-            let mut admit_jobs = Vec::with_capacity(idle_slots);
-            while admit_jobs.len() < idle_slots {
-                let Some(job) = g.pending.pop_front() else {
-                    break;
-                };
-                if job.cancelled.load(Ordering::Relaxed) {
-                    continue;
-                }
-                admit_jobs.push(job);
-            }
-            // Interleave at most 1 embed + 1 rerank job per tick when generation slots are active
-            // so bursty embed/rerank traffic never freezes active SSE decode streams.
-            let any_gen = has_active_slots || !admit_jobs.is_empty();
-            let embed_jobs: Vec<EmbedJob> = if any_gen {
-                g.pending_embed.pop_front().into_iter().collect()
-            } else {
-                g.pending_embed.drain(..).collect()
-            };
-            let rerank_jobs: Vec<RerankJob> = if any_gen {
-                g.pending_rerank.pop_front().into_iter().collect()
-            } else {
-                g.pending_rerank.drain(..).collect()
-            };
-            (admit_jobs, embed_jobs, rerank_jobs)
-        };
-
-        let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|j| j.prompt_tokens.clone()).collect();
-        let mut admit_iter = admit_jobs.into_iter().enumerate();
-        while let Some((admit_i, job)) = admit_iter.next() {
-            if job.cancelled.load(Ordering::Relaxed) {
-                continue;
-            }
-            let max_reuse = job.prompt_tokens.len().saturating_sub(1);
-            let radix_reuse = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
-                radix.best_prefix_len(&job.prompt_tokens, max_reuse)
-            } else {
-                0
-            };
-            let Some(slot_idx) = select_idle_slot(&slots, &job, allow_prefix_reuse, radix_reuse) else {
-                if let Ok(mut g) = sched.inner.lock() {
-                    let rest: Vec<GenerationJob> = admit_iter.map(|(_, j)| j).collect();
-                    for rem in rest.into_iter().rev() {
-                        g.pending.push_front(rem);
-                    }
-                    g.pending.push_front(job);
-                }
-                break;
-            };
-            clock += 1;
-            let peer_lcp = if allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
-                super::radix::peer_prefix_lcp(&job.prompt_tokens, max_reuse, &admit_prompts, admit_i, &slots)
-            } else {
-                0
-            };
-            let slot = &mut slots[slot_idx];
-            slot.last_used = clock;
-            let slot_lcp = if allow_prefix_reuse && job.cache_prompt {
-                common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse)
-            } else {
-                0
-            };
-            let radix_lcp = if allow_prefix_reuse && job.cache_prompt {
-                radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
-            } else {
-                0
-            };
-            let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
-            let plan = plan_slot_reuse(slot, &job, allow_prefix_reuse);
-            let radix_hit = if allow_prefix_reuse && job.cache_prompt {
-                radix.lookup(&job.prompt_tokens, max_reuse, clock)
-            } else {
-                None
-            };
-            let reused = match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
-                Some((rn, shared_pfx, shared_mtp)) => {
-                    match super::radix::import_radix_hit_into_slot(slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp) {
-                        Ok(n) => n,
-                        Err(_) => match apply_reuse_plan(model, kv_cfg, slot, plan) {
-                            Ok(n) => n,
-                            Err(e) => {
-                                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                                continue;
-                            }
-                        },
-                    }
-                }
-                None => match apply_reuse_plan(model, kv_cfg, slot, plan) {
-                    Ok(n) => {
-                        if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state() {
-                            radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], &slot.cache);
-                        }
-                        n
-                    }
-                    Err(e) => {
-                        let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                        continue;
-                    }
-                },
-            };
-            let sys_anchor_at = (allow_prefix_reuse
-                && job.cache_prompt
-                && job.system_prefix_len > reused
-                && job.system_prefix_len <= max_reuse)
-                .then_some(job.system_prefix_len);
-            let explicit_at = job
-                .explicit_prefix_len
-                .filter(|&n| allow_prefix_reuse && job.cache_prompt && n > reused && n <= max_reuse);
-            let learned_at = (allow_prefix_reuse
-                && job.cache_prompt
-                && prev_lcp >= reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
-                && Some(prev_lcp) != sys_anchor_at)
-                .then_some(prev_lcp);
-            let shared_anchor_at = explicit_at.or(learned_at);
-            let body_cand = max_reuse.saturating_sub(BODY_TAIL_SLACK);
-            let body_anchor_at = (allow_prefix_reuse
-                && job.cache_prompt
-                && is_recurrent_model
-                && body_cand > reused.saturating_add(MIN_LEARNED_PREFIX_TOKENS)
-                && Some(body_cand) != sys_anchor_at
-                && Some(body_cand) != shared_anchor_at)
-                .then_some(body_cand);
-            let prompt_anchor_at = (allow_prefix_reuse
-                && job.cache_prompt
-                && is_recurrent_model
-                && max_reuse > reused
-                && Some(max_reuse) != sys_anchor_at
-                && Some(max_reuse) != shared_anchor_at
-                && Some(max_reuse) != body_anchor_at)
-                .then_some(max_reuse);
-
-            let req_id = job.req_id;
-            let prompt_len = job.prompt_tokens.len();
-            let breakers = if job.params.dry_multiplier > 0.0 && job.params.dry_penalty_last_n != 0 {
-                if job.custom_dry_breakers {
-                    match dry_breakers_from_tokenizer(tok, &job.params.dry_sequence_breakers) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
-                            continue;
-                        }
-                    }
-                } else {
-                    default_breakers.clone()
-                }
-            } else {
-                DryBreakers::default()
-            };
-            let sampler = SamplerState::new(&job.params, breakers, &job.prompt_tokens);
-            let decoder = TokenStreamDecoder::new(job.protocol, job.split_reasoning, job.stop_strings.clone());
-            let grammar_session = if let Some((ref g_spec, ref act_mode)) = job.grammar {
-                if vocab_trie.is_none() {
-                    match VocabByteTrie::build(tok, &stop_ids, model.config.vocab_size) {
-                        Ok(vt) => vocab_trie = Some(vt),
-                        Err(e) => {
-                            let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                            continue;
-                        }
-                    }
-                }
-                let v_sz = vocab_trie.as_ref().map_or(model.config.vocab_size, |t| t.vocab_size);
-                match GrammarSession::new(g_spec, act_mode.clone(), false, v_sz) {
-                    Ok(mut gs) => {
-                        gs.update_channel_gate(decoder.answer_preamble_allowlist(tok), "");
-                        Some(gs)
-                    }
-                    Err(e) => {
-                        let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let tool_parser = match &job.tools {
-                Some((fam, defs)) => ToolStreamParser::new(true, *fam, defs.clone(), job.req_id),
-                None => ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), job.req_id),
-            };
-            eprintln!(
-                "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
-                slot.id, prompt_len, reused, job.max_new
-            );
-            sched.update_slot(slot.id, true, Some(req_id), reused, 0);
-            slot.active = Some(ActiveJob {
-                job,
-                reused_tokens: reused,
-                prefill_pos: reused,
-                sys_anchor_at,
-                shared_anchor_at,
-                body_anchor_at,
-                prompt_anchor_at,
-                next_logits: None,
-                pending_token: None,
-                sampler,
-                completion_tokens: 0,
-                decoder,
-                emitted_answer: String::new(),
-                grammar_session,
-                tool_parser,
-                started_at: Instant::now(),
-                prefill_done_at: None,
-                pld_miss: false,
-                mtp_stats: crate::qwen4::MtpRequestStats::default(),
-            });
-        }
-
-        for ej in embed_jobs {
-            let mut out_vecs = Vec::with_capacity(ej.inputs.len());
-            let mut err_out: Option<(u16, String)> = None;
-            for toks in &ej.inputs {
-                match crate::embed::embed_tokens(model, toks, ej.opts) {
-                    Ok(v) => out_vecs.push(v),
-                    Err(Error::InvalidArgument(m)) => {
-                        err_out = Some((400, m));
-                        break;
-                    }
-                    Err(e) => {
-                        err_out = Some((500, e.to_string()));
-                        break;
-                    }
-                }
-            }
-            let _ = ej.tx.send(match err_out {
-                Some(err) => Err(err),
-                None => Ok(out_vecs),
-            });
-        }
-
-        for rj in rerank_jobs {
-            let res = crate::embed::rerank_documents(
-                model,
-                tok,
-                &mut rerank_cache,
-                &rj.query,
-                &rj.documents,
-                rj.instruction.as_deref(),
-                rj.top_n,
-            );
-            let mapped = res.map_err(|e| match e {
-                Error::InvalidArgument(m) | Error::Unsupported(m) => (400, m),
-                other => (500, other.to_string()),
-            });
-            let _ = rj.tx.send(mapped);
-        }
-
-        // 2. Cooperative batched decode + shortest-remaining-prefill-first scheduling.
-        //    Pick at most ONE prefilling slot per tick (fewest remaining prompt tokens, then
-        //    earliest `started_at`, then lowest `slot.id`) so concurrent cold bursts finish
-        //    sequentially (`1x, 2x, 3x, 4x`) instead of stalling every slot to `Nx` TTFT.
-        let step_prefill_chunk = chunk_policy.chunk_for_slots(&slots, sched.pending_len());
-        let (fallback_slots, prefill_stepped) = super::batch_step::step_ready_decode_batch(
-            model,
-            tok,
-            &stop_ids,
-            vocab_trie.as_ref(),
-            kv_cfg,
-            step_prefill_chunk,
-            allow_prefix_reuse,
-            allow_spec_lookup,
-            mtp_draft_k,
-            &mut radix,
-            sched,
-            &mut clock,
-            &mut slots,
-        );
-        let chosen_prefill = if prefill_stepped {
-            None
-        } else {
-            pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
-                let slot = &slots[idx];
-                let act = slot.active.as_ref()?;
-                let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
-                Some((idx, rem, act.started_at, slot.id))
-            }))
-        };
-        for slot_idx in fallback_slots {
-            let is_prefilling = slots[slot_idx]
-                .active
-                .as_ref()
-                .is_some_and(|a| a.prefill_pos < a.job.prompt_tokens.len());
-            if is_prefilling && chosen_prefill != Some(slot_idx) {
-                continue;
-            }
-            let slot = &mut slots[slot_idx];
-            let Some(mut act) = slot.active.take() else {
-                continue;
-            };
-            if act.job.cancelled.load(Ordering::Relaxed) {
-                eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
-                if let Err(e) = super::radix::flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()) {
-                    eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
-                    if let Some(ms) = slot.mtp_state.as_mut() {
-                        ms.clear();
-                    }
-                    slot.mtp_last_hc = None;
-                }
-                clock += 1;
-                publish_completed_anchors(
-                    slot,
-                    &mut radix,
-                    act.job.prompt_tokens.len(),
-                    allow_prefix_reuse && act.job.cache_prompt,
-                    clock,
-                );
-                sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
-                continue;
-            }
-            clock += 1;
-            let step_res = step_slot(
-                model,
-                tok,
-                &stop_ids,
-                vocab_trie.as_ref(),
-                step_prefill_chunk,
-                allow_prefix_reuse,
-                allow_spec_lookup,
-                mtp_draft_k,
-                &mut radix,
-                clock,
-                slot,
-                &mut act,
-            );
-            match step_res {
-                Ok(true) => {
-                    let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
-                    let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
-                    let n_gen = act.completion_tokens;
-                    eprintln!(
-                        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{})",
-                        slot.id,
-                        act.job.req_id,
-                        act.job.prompt_tokens.len(),
-                        act.reused_tokens,
-                        n_gen,
-                        elapsed,
-                        n_gen.saturating_sub(1) as f64 / dec_s,
-                        act.mtp_stats.log_suffix()
-                    );
-                    clock += 1;
-                    slot.last_used = clock;
-                    publish_completed_anchors(
-                        slot,
-                        &mut radix,
-                        act.job.prompt_tokens.len(),
-                        allow_prefix_reuse && act.job.cache_prompt,
-                        clock,
-                    );
-                    sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), n_gen);
-                }
-                Ok(false) => {
-                    sched.update_slot(
-                        slot.id,
-                        true,
-                        Some(act.job.req_id),
-                        slot.cached_tokens.len(),
-                        act.completion_tokens,
-                    );
-                    slot.active = Some(act);
-                }
-                Err(e) => {
-                    eprintln!("[slot {}] req #{}: error: {e}", slot.id, act.job.req_id);
-                    let _ = act.job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-                    if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
-                        fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                        slot.cache = fresh;
-                    }
-                    if let Some(ms) = slot.mtp_state.as_mut() {
-                        ms.clear();
-                    }
-                    slot.mtp_last_hc = None;
-                    slot.cached_tokens.clear();
-                    slot.system_anchor = None;
-                    slot.shared_anchor = None;
-                    slot.body_anchor = None;
-                    slot.prompt_anchor = None;
-                    sched.update_slot(slot.id, false, None, 0, 0);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

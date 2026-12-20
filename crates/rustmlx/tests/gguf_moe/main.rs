@@ -5,6 +5,10 @@
 //! bit for bit), loader errors, and mutation checks of the mapping (docs/moe.md,
 //! docs/LINEAR_ATTENTION.md).
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::nn::LlamaModel;
@@ -31,6 +35,9 @@ fn f16_fields(fmt: GgufFormat) -> &'static [usize] {
         GgufFormat::Q2K => &[80, 82],
         GgufFormat::Q3K => &[108],
         GgufFormat::Q6K => &[208],
+        GgufFormat::MXFP4 | GgufFormat::IQ1M => &[],
+        GgufFormat::TQ1_0 => &[52],
+        GgufFormat::TQ2_0 => &[64],
         _ => &[0],
     }
 }
@@ -42,6 +49,16 @@ pub(crate) fn blocks(fmt: GgufFormat, r: &mut Rng, n: usize) -> Vec<u8> {
         let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| r.next_u32() as u8).collect();
         for &o in f16_fields(fmt) {
             b[o..o + 2].copy_from_slice(&rand_half(r).to_le_bytes());
+        }
+        if fmt == GgufFormat::MXFP4 {
+            b[0] = 112 + (r.next_u32() % 16) as u8; // E8M0 scale 2^-16 .. 2^-1
+        }
+        if fmt == GgufFormat::IQ1M {
+            // IQ1_M's f16 d lives in the top nibbles of its four scale u16s (bytes 49, 51, 53, 55)
+            let d = rand_half(r);
+            for i in 0..4 {
+                b[49 + 2 * i] = (b[49 + 2 * i] & 0x0f) | ((((d >> (4 * i)) & 0xf) as u8) << 4);
+            }
         }
         raw.extend(b);
     }

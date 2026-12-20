@@ -22,7 +22,14 @@ GGUF or legacy `.dat` importance matrices consumed by `rustmlx quantize --imatri
    - any attached `model.adapter` applied identically to `LlamaModel::hidden_states` (so an
      adapter-adapted model can be calibrated directly if desired),
    - Qwen4 multi-stream hyper-connection models (`model.qwen4.is_some()`) refused fail-closed with
-     `Error::Unsupported` naming Qwen4 multi-stream HC.
+     `Error::Unsupported` naming Qwen4 multi-stream HC. Inkling 2 looped MoE and Muse-Glimmer GGUF
+     models are refused likewise.
+   - Gemma 4 (`gemma4` GGUF) runs `imatrix::collect::gemma4`. It is `gemma4::forward_hidden_tapped`
+     without a cache, with the statistics below recorded: sqrt(D) embedding scale, SWA and global
+     `k_eq_v` layers, sandwich norms, the parallel dense GeGLU and routed MoE branches, and
+     `layer_output_scale`. Its residual stream is the model's own. Each layer's recorded `attn_q`
+     input and the output projection's input are bit-identical to `hidden_states_at`'s residuals,
+     normed (`tests/gemma4/imatrix.rs`).
 
 ---
 
@@ -113,6 +120,22 @@ Entries are keyed by canonical llama.cpp GGUF weight names so `Imatrix::quant_we
   - Optional `SharedExpert`: `post_attn_norm(x)` (`[T, D]`) -> `blk.{i}.ffn_gate_shexp.weight`,
     `blk.{i}.ffn_up_shexp.weight`; `swiglu` (`[T, I_shared]`) -> `blk.{i}.ffn_down_shexp.weight`.
   - Unquantised routers (`ffn_gate_inp.weight`, `ffn_gate_inp_shexp.weight`) are omitted.
+- **Gemma 4 (`blk.{i}.*`):** `input_norm(x)` -> `attn_q`, `attn_k`, and `attn_v` only on layers
+  that have it (`k_eq_v` global layers do not). The attention output -> `attn_output`. The
+  pre-FFN norm -> `ffn_gate`, `ffn_up`. `geglu(gate, up)` -> `ffn_down`. On MoE layers the routed
+  `pre_ffw_norm_2(u)` (`[T, top_k, D]`) -> `ffn_gate_up_exps` (the fused GGUF tensor) and the split
+  `ffn_gate_exps` / `ffn_up_exps`, and the routed expert GeGLU -> `ffn_down_exps` (`n_mat = E`).
+  The F32 router `ffn_gate_inp` is omitted.
+  - **Against `llama-imatrix` 1.2.0** (gemma-4-26B-A4B-it Q4_0, one chunk of 128 tokens, Metal).
+    Every one of its 265 non-router entries is present with the same name, and the dense counts
+    are equal. Layer 0's inputs agree to 1e-7 relative. The gap grows with depth to a median of
+    ~4e-3 relative by layer 29 (cosine >= 0.9998 on dense entries): two implementations with
+    different rounding through 30 quantised layers. Expert routing is identical for layers 0-8;
+    over all layers 77 of 30,720 token-expert assignments (0.25%) differ, near-ties flipped by that
+    drift. Expert entries with few tokens therefore differ by more.
+- **Known difference from `llama-imatrix` (all architectures).** `llama-imatrix` overwrites the
+  first token of **every** chunk with BOS when the vocabulary adds one. We prepend BOS once to
+  the token stream, so chunks after the first see their real first token.
 - **Optional `--process-output`:**
   - `norm_hidden_for_logits(x)` (`[T, D]`): `output.weight` (when `lm_head.is_some()`, or
     `token_embd.weight` when tied and `process_output` is requested — `output.weight` is emitted

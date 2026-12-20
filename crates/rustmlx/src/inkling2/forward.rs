@@ -119,7 +119,8 @@ fn run_layer(
 
     // Self-attention: [Q, R, sink, gate] share `inputs[0]`; physical layer `ip` owns any adapter.
     use crate::lora::Module as M;
-    let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(ip, m));
+    let lora_ad = model.active_adapter();
+    let lora = |m: M| lora_ad.get(ip, m);
     let qrsg = layer.q_rel_sink_gate.forward_with(&inputs[0], mm)?;
     let [q0, r_raw, sink_raw, g0] = qrsg.as_slice() else {
         return Err(Error::Internal("q_rel_sink_gate yields four outputs".into()));
@@ -186,7 +187,7 @@ fn run_layer(
         }
         Some(ca) => {
             let need = state.offset + t;
-            let target = ca.config().rows_at(need);
+            let target = ca.rows_at(need);
             let (kn, vn) = (ca.store_rows(&k_heads)?, ca.store_rows(&v_heads)?);
             let (pk, pv) = ca.stores(il).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
             let (kb, vb) = (append_kv_4d(pk, &kn, state.offset, target)?, append_kv_4d(pv, &vn, state.offset, target)?);

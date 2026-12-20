@@ -204,45 +204,63 @@ template <typename QT, typename KVT>
     }
 }
 
+// Merges the per-split partials of one row: 8 simdgroups each fold every 8th split for the same 32 output
+// columns, then simdgroup 0 adds the 8 results in fixed order (deterministic).
 template <typename QT>
 [[kernel]] void t1_attn_mla_reduce(
     device const float*   partials [[buffer(0)]],
     device QT*            O        [[buffer(1)]],
     constant T1MlaParams& P        [[buffer(2)]],
     uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  sg_id    [[simdgroup_index_in_threadgroup]],
     uint                  lane     [[thread_index_in_simdgroup]]
 ) {
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f;
+    constexpr uint NSG = 8u;
 
     const uint d_idx = tg.x * 32u + lane;
     const uint row = tg.y;
     const uint rows = P.b * P.h * P.tq;
-    if (d_idx >= P.dv || row >= rows) return;
+    if (row >= rows) return; // uniform across the threadgroup: the barrier below is safe
 
     const ulong part_stride = ulong(P.dv) + 2ul;
     const ulong base = ulong(row) * P.splits * part_stride;
 
-    float m_tot = NEG_LARGE;
-    for (uint s = 0; s < P.splits; ++s) {
-        const float ls = partials[base + ulong(s) * part_stride + 1ul];
-        if (ls > 0.0f) {
-            m_tot = max(m_tot, partials[base + ulong(s) * part_stride]);
+    float mx = NEG_LARGE;
+    for (uint s = lane; s < P.splits; s += 32u) {
+        if (partials[base + ulong(s) * part_stride + 1ul] > 0.0f) {
+            mx = max(mx, partials[base + ulong(s) * part_stride]);
         }
     }
-    float l_tot = 0.0f;
-    float o_tot = 0.0f;
-    for (uint s = 0; s < P.splits; ++s) {
+    const float m_tot = simd_max(mx);
+    float l_acc = 0.0f;
+    float o_acc = 0.0f;
+    const bool in_range = d_idx < P.dv;
+    for (uint s = sg_id; s < P.splits; s += NSG) {
         const ulong po = base + ulong(s) * part_stride;
         const float ls = partials[po + 1ul];
         if (ls > 0.0f) {
             const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
-            l_tot += ls * w;
-            o_tot = fma(w, partials[po + 2ul + d_idx], o_tot);
+            l_acc += ls * w;
+            if (in_range) o_acc = fma(w, partials[po + 2ul + d_idx], o_acc);
         }
     }
-    const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
-    O[ulong(row) * P.dv + d_idx] = t1_from_f32<QT>(out_v);
+    threadgroup float L_r[NSG];
+    threadgroup float O_r[NSG][32];
+    if (lane == 0u) L_r[sg_id] = l_acc;
+    O_r[sg_id][lane] = o_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u && in_range) {
+        float l_tot = 0.0f;
+        float o_tot = 0.0f;
+        _Pragma("unroll") for (uint i = 0; i < NSG; ++i) {
+            l_tot += L_r[i];
+            o_tot += O_r[i][lane];
+        }
+        const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
+        O[ulong(row) * P.dv + d_idx] = t1_from_f32<QT>(out_v);
+    }
 }
 
 #define RX_T1_MLA_PAIR(TAG, QT, KVT)                                                               \
@@ -254,7 +272,7 @@ template <typename QT>
 #define RX_T1_MLA_RED(TAG, QT)                                                                     \
     template [[host_name("t1_attn_mla_reduce_" #TAG)]]                                             \
     [[kernel]] void t1_attn_mla_reduce<QT>(                                                        \
-        device const float*, device QT*, constant T1MlaParams&, uint3, uint);
+        device const float*, device QT*, constant T1MlaParams&, uint3, uint, uint);
 
 RX_T1_MLA_PAIR(f32, float, float)
 RX_T1_MLA_PAIR(f16, half, half)

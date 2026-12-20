@@ -9,7 +9,7 @@ use rustmlx::Error;
 use rustmlx::gguf::{GgmlType, Gguf, Value};
 
 /// `path` rewritten with its metadata and tensors edited (tensor bytes copied as stored).
-pub(crate) fn rewrite(path: &PathBuf, tag: &str, md: impl Fn(&mut Vec<(String, Value)>), ts: impl Fn(&mut Vec<GTensor>)) -> PathBuf {
+pub(crate) fn rewrite(path: &std::path::Path, tag: &str, md: impl Fn(&mut Vec<(String, Value)>), ts: impl Fn(&mut Vec<GTensor>)) -> TmpPath {
     let g = Gguf::open(path, Device::Cpu).unwrap();
     let mut m = g.header().metadata.clone();
     md(&mut m);
@@ -25,7 +25,7 @@ pub(crate) fn set(md: &mut Vec<(String, Value)>, k: &str, v: Option<Value>) {
     }
 }
 
-fn load_err(p: &PathBuf) -> Error {
+fn load_err(p: &std::path::Path) -> Error {
     let e = match Gguf::open(p, Device::Cpu).unwrap().load_model() {
         Ok(_) => panic!("{} loaded", p.display()),
         Err(e) => e,
@@ -98,7 +98,7 @@ fn malformed_hybrid_files_are_refused() {
     // a missing linear-attention key
     let p = rewrite(&base, "err-key", |m| set(m, "qwen35.ssm.conv_kernel", None), |_| {});
     assert!(matches!(load_err(&p), Error::Format(_)));
-    // `ffn_norm` is not a qwen35 tensor name (llama.cpp writes post_attention_norm)
+    // `ffn_norm` is not a qwen35 tensor name (the GGUF reference writes post_attention_norm)
     let p = rewrite(&base, "err-name", |_| {}, |t| {
         let n = t.iter_mut().find(|t| t.name == "blk.0.post_attention_norm.weight").unwrap();
         n.name = "blk.0.ffn_norm.weight".into();
@@ -120,8 +120,7 @@ fn malformed_or_incomplete_split_gguf_files_are_refused() {
         }
         w.finish().unwrap();
     };
-    let dir = std::env::temp_dir().join(format!("rustmlx-split-err-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-split", "err");
     let t1 = gt("a.weight", &[1.0, 2.0, 3.0, 4.0], &[2, 2], GgmlType::F32);
     let t2 = gt("b.weight", &[5.0, 6.0, 7.0, 8.0], &[2, 2], GgmlType::F32);
 

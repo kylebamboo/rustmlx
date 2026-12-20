@@ -1,12 +1,15 @@
-//! Quantise a dense GGUF model (F32/F16/BF16 tensors) to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M, Q3_K_M/S,
-//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, or Q4_0, optionally with an importance matrix.
+//! Quantise a dense GGUF model (F32/F16/BF16 tensors), or a Hugging Face safetensors directory
+//! converted on the fly ([`HfSource`]), to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M/S, Q3_K_L/M/S,
+//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0 or MXFP4_MOE, optionally with an importance
+//! matrix and per-tensor type overrides.
 //!
 //! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
 //! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, and `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`). Tensor-type
-//! selection (`plan` / `plan_with` in [`plan`]) mirrors `llama-quantize` (`src/llama-quant.cpp`),
+//! selection ([`plan`] / [`plan_with`] / [`plan_overridden`]) mirrors the reference quantiser,
 //! copies metadata with original type tags, sets `general.file_type`, `general.quantization_version`,
-//! and `quantize.imatrix.*` keys, and writes tensors in [`llama_order`] via
-//! [`crate::gguf_write::GgufWriter`].
+//! and `quantize.imatrix.*` keys, and writes tensors in [`reference_order`] via
+//! [`crate::gguf_write::GgufWriter`]. [`quantize`] reads any [`QuantSource`] one tensor at a
+//! time; [`quantize_gguf`] is it on a GGUF file.
 //!
 //! Deterministic: output bytes depend only on the input, [`QuantType`], and the imatrix.
 
@@ -19,51 +22,64 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 mod plan;
-pub use plan::{llama_order, plan, plan_with};
+mod regex;
+mod source;
+pub use plan::{PlanOverrides, parse_ggml_type, plan, plan_overridden, plan_with, reference_order};
+pub use regex::Regex;
+pub use source::{HfSource, QuantSource};
 
 /// Target of a quantisation run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum QuantType {
-    /// Every quantisable tensor Q8_0 (`llama-quantize ... Q8_0`).
+    /// Every quantisable tensor Q8_0 (the reference quantiser's `Q8_0`).
     Q8_0,
-    /// Every quantisable tensor Q4_0 (`llama-quantize ... Q4_0`).
+    /// Every quantisable tensor Q4_0 (the reference quantiser's `Q4_0`).
     Q4_0,
-    /// Every quantisable tensor Q5_0 (`llama-quantize ... Q5_0`).
+    /// Every quantisable tensor Q5_0 (the reference quantiser's `Q5_0`).
     Q5_0,
-    /// Every quantisable tensor Q5_1 (`llama-quantize ... Q5_1`).
+    /// Every quantisable tensor Q5_1 (the reference quantiser's `Q5_1`).
     Q5_1,
-    /// Every quantisable tensor Q2_K, no mixing (`llama-quantize --pure ... Q2_K`).
+    /// Every quantisable tensor Q2_K, no mixing (the reference quantiser's `--pure ... Q2_K`).
     Q2KPure,
-    /// llama.cpp's Q2_K_S mix (`ftype = 21`).
+    /// The GGUF reference's Q2_K_S mix (`ftype = 21`).
     Q2KS,
-    /// llama.cpp's Q2_K mix (`ftype = 10`, `llama-quantize ... Q2_K`).
+    /// The GGUF reference's Q2_K mix (`ftype = 10`, the reference quantiser's `Q2_K`).
     Q2K,
-    /// Every quantisable tensor Q3_K, no mixing (`llama-quantize --pure ... Q3_K_M`).
+    /// Every quantisable tensor Q3_K, no mixing (the reference quantiser's `--pure ... Q3_K_M`).
     Q3K,
-    /// llama.cpp's Q3_K_S mix.
+    /// The GGUF reference's Q3_K_S mix.
     Q3KS,
-    /// llama.cpp's Q3_K_M mix.
+    /// The GGUF reference's Q3_K_M mix.
     Q3KM,
-    /// Every quantisable tensor Q4_K, no mixing (`llama-quantize --pure ... Q4_K_M`).
+    /// Every quantisable tensor Q4_K, no mixing (the reference quantiser's `--pure ... Q4_K_M`).
     Q4K,
-    /// llama.cpp's Q4_K_M mix.
+    /// The GGUF reference's Q4_K_M mix.
     Q4KM,
-    /// Every quantisable tensor Q5_K, no mixing (`llama-quantize --pure ... Q5_K_M`).
+    /// Every quantisable tensor Q5_K, no mixing (the reference quantiser's `--pure ... Q5_K_M`).
     Q5K,
-    /// llama.cpp's Q5_K_S mix.
+    /// The GGUF reference's Q5_K_S mix.
     Q5KS,
-    /// llama.cpp's Q5_K_M mix.
+    /// The GGUF reference's Q5_K_M mix.
     Q5KM,
-    /// Every quantisable tensor Q6_K (`llama-quantize ... Q6_K`).
+    /// Every quantisable tensor Q6_K (the reference quantiser's `Q6_K`).
     Q6K,
-    /// Every quantisable tensor IQ4_NL, no mixing (`llama-quantize --pure ... IQ4_NL`).
+    /// Every quantisable tensor IQ4_NL, no mixing (the reference quantiser's `--pure ... IQ4_NL`).
     IQ4NLPure,
-    /// llama.cpp's IQ4_NL mix (`ftype = 25`).
+    /// The GGUF reference's IQ4_NL mix (`ftype = 25`).
     IQ4NL,
-    /// Every quantisable tensor IQ4_XS, no mixing (`llama-quantize --pure ... IQ4_XS`).
+    /// Every quantisable tensor IQ4_XS, no mixing (the reference quantiser's `--pure ... IQ4_XS`).
     IQ4XSPure,
-    /// llama.cpp's IQ4_XS mix (`ftype = 30`).
+    /// The GGUF reference's IQ4_XS mix (`ftype = 30`).
     IQ4XS,
+    /// Every quantisable tensor Q4_1 but the output (the reference quantiser's `Q4_1`, `ftype = 3`).
+    Q4_1,
+    /// The GGUF reference's Q4_K_S mix (`ftype = 14`).
+    Q4KS,
+    /// The GGUF reference's Q3_K_L mix (`ftype = 13`).
+    Q3KL,
+    /// The GGUF reference's MXFP4_MOE (`ftype = 38`): 3-D expert tensors MXFP4, every other
+    /// quantisable tensor (the output included) Q8_0.
+    MXFP4MoE,
 }
 
 impl QuantType {
@@ -74,6 +90,10 @@ impl QuantType {
             "q4_0" => Some(QuantType::Q4_0),
             "q5_0" => Some(QuantType::Q5_0),
             "q5_1" => Some(QuantType::Q5_1),
+            "q4_1" => Some(QuantType::Q4_1),
+            "q4_k_s" => Some(QuantType::Q4KS),
+            "q3_k_l" => Some(QuantType::Q3KL),
+            "mxfp4_moe" => Some(QuantType::MXFP4MoE),
             "q2_k_pure" => Some(QuantType::Q2KPure),
             "q2_k_s" => Some(QuantType::Q2KS),
             "q2_k" | "q2_k_m" => Some(QuantType::Q2K),
@@ -94,10 +114,14 @@ impl QuantType {
         }
     }
 
-    /// llama.cpp `llama_ftype` written to `general.file_type` (`include/llama.h`).
+    /// The GGUF reference's file-type code written to `general.file_type`.
     pub fn file_type(self) -> u32 {
         match self {
             QuantType::Q4_0 => 2,
+            QuantType::Q4_1 => 3,
+            QuantType::Q3KL => 13,
+            QuantType::Q4KS => 14,
+            QuantType::MXFP4MoE => 38,
             QuantType::Q8_0 => 7,
             QuantType::Q5_0 => 8,
             QuantType::Q5_1 => 9,
@@ -118,11 +142,13 @@ impl QuantType {
         match self {
             QuantType::Q8_0 => GgmlType::Q8_0,
             QuantType::Q4_0 => GgmlType::Q4_0,
+            QuantType::Q4_1 => GgmlType::Q4_1,
+            QuantType::MXFP4MoE => GgmlType::MXFP4,
             QuantType::Q5_0 => GgmlType::Q5_0,
             QuantType::Q5_1 => GgmlType::Q5_1,
             QuantType::Q2KPure | QuantType::Q2KS | QuantType::Q2K => GgmlType::Q2_K,
-            QuantType::Q3K | QuantType::Q3KS | QuantType::Q3KM => GgmlType::Q3_K,
-            QuantType::Q4K | QuantType::Q4KM => GgmlType::Q4_K,
+            QuantType::Q3K | QuantType::Q3KS | QuantType::Q3KM | QuantType::Q3KL => GgmlType::Q3_K,
+            QuantType::Q4K | QuantType::Q4KM | QuantType::Q4KS => GgmlType::Q4_K,
             QuantType::Q5K | QuantType::Q5KS | QuantType::Q5KM => GgmlType::Q5_K,
             QuantType::Q6K => GgmlType::Q6_K,
             QuantType::IQ4NLPure | QuantType::IQ4NL => GgmlType::IQ4_NL,
@@ -144,6 +170,8 @@ impl QuantType {
                 | QuantType::Q2K
                 | QuantType::Q3KS
                 | QuantType::Q3KM
+                | QuantType::Q3KL
+                | QuantType::Q4KS
                 | QuantType::Q4KM
                 | QuantType::Q5KS
                 | QuantType::Q5KM
@@ -156,10 +184,10 @@ impl QuantType {
 /// `GGML_QNT_VERSION`, written to `general.quantization_version`.
 pub const QUANTIZATION_VERSION: u32 = 2;
 
-/// An importance matrix for [`quantize_gguf`], with the file name llama-quantize records.
+/// An importance matrix for [`quantize_gguf`], with the file name the reference quantiser records.
 #[derive(Clone, Debug)]
 pub struct QuantImatrix {
-    /// Written to `quantize.imatrix.file` (llama-quantize writes the file name without its
+    /// Written to `quantize.imatrix.file` (the reference quantiser writes the file name without its
     /// directory).
     pub file_name: String,
     pub imatrix: Imatrix,
@@ -183,13 +211,15 @@ fn base_name(p: &str) -> String {
 pub struct QuantizeOptions {
     /// Worker threads for the encoder (>= 1). Does not change the output.
     pub threads: usize,
-    /// Importance matrix (`llama-quantize --imatrix`), if any.
+    /// Importance matrix (the reference quantiser's `--imatrix`), if any.
     pub imatrix: Option<QuantImatrix>,
+    /// Per-tensor type overrides and output-tensor options ([`PlanOverrides`]).
+    pub overrides: PlanOverrides,
 }
 
 impl Default for QuantizeOptions {
     fn default() -> Self {
-        QuantizeOptions { threads: std::thread::available_parallelism().map_or(1, |n| n.get()), imatrix: None }
+        QuantizeOptions { threads: std::thread::available_parallelism().map_or(1, |n| n.get()), imatrix: None, overrides: PlanOverrides::default() }
     }
 }
 
@@ -206,8 +236,8 @@ pub struct TensorReport {
     pub imatrix: bool,
 }
 
-/// Metadata keys llama.cpp needs to load a llama/qwen model; refused if the input lacks one.
-fn check_required(g: &Gguf) -> Result<()> {
+/// Metadata keys the GGUF reference needs to load a llama/qwen model; refused if the input lacks one.
+fn check_required(g: &(impl QuantSource + ?Sized)) -> Result<()> {
     let arch = g
         .get("general.architecture")
         .and_then(Value::as_str)
@@ -215,16 +245,16 @@ fn check_required(g: &Gguf) -> Result<()> {
     for k in ["block_count", "context_length", "embedding_length", "attention.head_count"] {
         let key = format!("{arch}.{k}");
         if g.get(&key).is_none() {
-            return Err(Error::Format(format!("input lacks {key}, which llama.cpp requires")));
+            return Err(Error::Format(format!("input lacks {key}, which the GGUF reference requires")));
         }
     }
     if g.get("tokenizer.ggml.model").is_none() {
-        return Err(Error::Format("input lacks tokenizer.ggml.model, which llama.cpp requires".into()));
+        return Err(Error::Format("input lacks tokenizer.ggml.model, which the GGUF reference requires".into()));
     }
     Ok(())
 }
 
-/// The output metadata as llama-quantize builds it (`llama-quant.cpp` 3316-3343).
+/// The output metadata as the reference quantiser builds it.
 pub fn out_metadata(input: &[(String, Value)], qt: QuantType, imatrix: Option<(&QuantImatrix, usize)>) -> Result<Vec<(String, Value)>> {
     let mut md: Vec<(String, Value)> = input.iter().filter(|(k, _)| !matches!(k.as_str(), "split.no" | "split.count" | "split.tensors.count")).cloned().collect();
     let mut set = |k: &str, v: Value| {
@@ -234,12 +264,12 @@ pub fn out_metadata(input: &[(String, Value)], qt: QuantType, imatrix: Option<(&
     set("general.quantization_version", Value::U32(QUANTIZATION_VERSION));
     set("general.file_type", Value::U32(qt.file_type()));
     if let Some((im, n_entries)) = imatrix {
-        // llama_model_kv_override::val_str is char[128]: strncpy keeps 127 bytes
+        // the reference's override string field is char[128]: strncpy keeps 127 bytes
         let short = |s: String| -> Result<String> {
             match s.len() {
                 0..=127 => Ok(s),
                 _ if s.is_char_boundary(127) => Ok(s[..127].to_string()),
-                _ => Err(Error::Unsupported(format!("imatrix name {s:?}: llama-quantize would cut it inside a UTF-8 character"))),
+                _ => Err(Error::Unsupported(format!("imatrix name {s:?}: the reference quantiser would cut it inside a UTF-8 character"))),
             }
         };
         set("quantize.imatrix.file", Value::String(short(im.file_name.clone())?));
@@ -271,6 +301,7 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
         GgmlType::Q4_0 => GgufFormat::Q4_0,
         GgmlType::Q5_0 => GgufFormat::Q5_0,
         GgmlType::Q5_1 => GgufFormat::Q5_1,
+        GgmlType::Q4_1 => GgufFormat::Q4_1,
         GgmlType::Q2_K => GgufFormat::Q2K,
         GgmlType::Q3_K => GgufFormat::Q3K,
         GgmlType::Q4_K => GgufFormat::Q4K,
@@ -278,45 +309,41 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
         GgmlType::Q6_K => GgufFormat::Q6K,
         GgmlType::IQ4_NL => GgufFormat::IQ4NL,
         GgmlType::IQ4_XS => GgufFormat::IQ4XS,
+        GgmlType::MXFP4 => GgufFormat::MXFP4,
         GgmlType::F16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect()),
         GgmlType::F32 => return Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        GgmlType::BF16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes()).collect()),
         t => return Err(Error::Unsupported(format!("encoding to {} is not implemented", t.name()))),
     };
     if k == 0 || !x.len().is_multiple_of(k) {
         return Err(Error::InvalidArgument(format!("encode: {} values are not rows of {k}", x.len())));
     }
     let rows = x.len() / k;
-    if let Some(w) = weights
-        && w.len() != k
-    {
-        if w.is_empty() || !w.len().is_multiple_of(k) {
+    // one importance vector per matrix (a 3-D expert tensor has one per expert); every row is
+    // encoded on its own with its matrix's weights, so rows split freely between workers
+    let n_mat = match weights {
+        Some(w) if w.is_empty() || !w.len().is_multiple_of(k) => {
             return Err(Error::InvalidArgument(format!("encode: {} importance weights for rows of {k}", w.len())));
         }
-        let n_mat = w.len() / k;
-        if !rows.is_multiple_of(n_mat) {
-            return Err(Error::InvalidArgument(format!("encode: {rows} rows are not divisible by {n_mat} imatrix matrices")));
-        }
-        let rows_per_mat = rows / n_mat;
-        let per_threads = (threads.max(1) / n_mat.max(1)).max(1);
-        let mut out = Vec::with_capacity(fmt.raw_len(rows, k).map_err(Error::InvalidArgument)?);
-        for m in 0..n_mat {
-            let xm = &x[m * rows_per_mat * k..(m + 1) * rows_per_mat * k];
-            let wm = &w[m * k..(m + 1) * k];
-            out.extend(encode(ty, xm, k, per_threads, Some(wm))?);
-        }
-        return Ok(out);
+        Some(w) => w.len() / k,
+        None => 1,
+    };
+    if !rows.is_multiple_of(n_mat) {
+        return Err(Error::InvalidArgument(format!("encode: {rows} rows are not divisible by {n_mat} imatrix matrices")));
     }
+    let rows_per_mat = rows / n_mat;
     let per = rows.div_ceil(threads.max(1)).max(1);
-    let chunk = move |c: &[f32]| -> std::result::Result<Vec<u8>, String> {
+    let chunk = move |first_row: usize, c: &[f32]| -> std::result::Result<Vec<u8>, String> {
         let Some(w) = weights else { return reference::gguf_quant::quantize(fmt, c, None) };
         let mut out = Vec::new();
-        for row in c.chunks(k) {
-            out.extend(reference::gguf_quant::quantize(fmt, row, Some(w))?);
+        for (r, row) in c.chunks(k).enumerate() {
+            let m = (first_row + r) / rows_per_mat;
+            out.extend(reference::gguf_quant::quantize(fmt, row, Some(&w[m * k..(m + 1) * k]))?);
         }
         Ok(out)
     };
     let parts: Vec<std::result::Result<Vec<u8>, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = x.chunks(per * k).map(|c| s.spawn(move || chunk(c))).collect();
+        let hs: Vec<_> = x.chunks(per * k).enumerate().map(|(i, c)| s.spawn(move || chunk(i * per, c))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder thread panicked".into()))).collect()
     });
     let mut out = Vec::with_capacity(fmt.raw_len(rows, k).map_err(Error::InvalidArgument)?);
@@ -326,7 +353,7 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
     Ok(out)
 }
 
-/// The importance weights llama-quantize uses for tensor `t`.
+/// The importance weights the reference quantiser uses for tensor `t`.
 fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) -> Result<Option<&'a [f32]>> {
     let Some(v) = values.get(&t.name) else { return Ok(None) };
     let want = t.dims[0] * t.dims.get(2).copied().unwrap_or(1) * t.dims.get(3).copied().unwrap_or(1);
@@ -339,17 +366,29 @@ fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) ->
     }
 }
 
-/// Quantise the GGUF at `input` into `output`, tensors (and the report) in [`llama_order`].
+/// Quantise the GGUF at `input` (and its split shards, if any) into `output`, tensors (and the
+/// report) in [`reference_order`]: [`quantize`] on the opened file.
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
-    // never truncate the input (it is memory-mapped: a truncated mapping faults on read)
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
-        && a == b
-    {
-        return Err(Error::InvalidArgument(format!("output {} is the input file", output.display())));
+    let _end = crate::gguf_write::InterruptScope::enter();
+    crate::gguf_write::check_output(output)?;
+    quantize(&Gguf::open(input, Device::Cpu)?, output, qt, opts)
+}
+
+/// Quantise `src` into the GGUF file `output`, reading one tensor at a time, tensors (and the
+/// report) in [`reference_order`]. Refuses an `output` that is one of `src`'s
+/// [`QuantSource::input_files`]. `output` (symlinks resolved) is checked first
+/// ([`crate::gguf_write::check_output`]) and replaced only once the new file is complete: on
+/// error an existing `output` is kept.
+pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
+    // a stop requested before the call is honoured; whatever the outcome, none outlives the run
+    let _end = crate::gguf_write::InterruptScope::enter();
+    let out = crate::gguf_write::ReplacingFile::create(output)?;
+    // never truncate an input (inputs are memory-mapped: a truncated mapping faults on read)
+    if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
+        return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
-    let g = Gguf::open(input, Device::Cpu)?;
-    check_required(&g)?;
-    let types = plan_with(&g, qt, opts.imatrix.is_some())?;
+    check_required(src)?;
+    let types = plan_overridden(src, qt, opts.imatrix.is_some(), &opts.overrides)?;
     let values = match &opts.imatrix {
         Some(im) => {
             let v = im.imatrix.quant_weights();
@@ -360,16 +399,19 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
         }
         None => BTreeMap::new(),
     };
-    let md = out_metadata(&g.header().metadata, qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
-    let order = llama_order(g.tensors());
-    let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: g.tensors()[i].name.clone(), ty: types[i], dims: g.tensors()[i].dims.clone() }).collect();
-    let file = std::fs::File::create(output).map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
-    let run = || -> Result<Vec<TensorReport>> {
-        let mut w = GgufWriter::new(std::io::BufWriter::new(file), &md, specs)?;
+    let md = out_metadata(src.metadata(), qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
+    let order = reference_order(src.tensors());
+    let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: src.tensors()[i].name.clone(), ty: types[i], dims: src.tensors()[i].dims.clone() }).collect();
+    // written beside `output` and renamed over it on success: a failure midway (a conversion
+    // error in a streamed tensor, a full disk) leaves an existing `output` as it was
+    out.finish(|file| {
+        // the header layout of the pinned reference quantiser (llama.cpp 1.2.0)
+        let mut w = GgufWriter::new_padded(std::io::BufWriter::new(file), &md, specs)?;
         let mut report = Vec::with_capacity(types.len());
         for &i in &order {
-            let (t, ty) = (&g.tensors()[i], types[i]);
-            let raw = g.raw_bytes(&t.name)?;
+            crate::gguf_write::check_interrupt()?;
+            let (t, ty) = (&src.tensors()[i], types[i]);
+            let raw = src.tensor_bytes(i)?;
             let (data, weighted) = if ty == t.ty {
                 (raw, false)
             } else {
@@ -392,6 +434,7 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
                                 | GgmlType::Q4_0
                                 | GgmlType::Q5_0
                                 | GgmlType::Q5_1
+                                | GgmlType::Q4_1
                                 | GgmlType::IQ4_NL
                                 | GgmlType::IQ4_XS
                         ),
@@ -402,9 +445,6 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
         }
         w.finish()?;
         Ok(report)
-    };
-    run().inspect_err(|_| {
-        let _ = std::fs::remove_file(output);
     })
 }
 
@@ -413,7 +453,7 @@ mod tests {
     use super::plan::{Category, category, layer_of, n_dims, use_more_bits};
 
     #[test]
-    fn use_more_bits_matches_llama_cpp() {
+    fn use_more_bits_matches_gguf_reference() {
         let got: Vec<usize> = (0..28).filter(|&i| use_more_bits(i, 28)).collect();
         assert_eq!(got, [0, 1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27]);
         assert_eq!((0..8).filter(|&i| use_more_bits(i, 8)).collect::<Vec<_>>(), [0, 3, 6, 7]);

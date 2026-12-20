@@ -141,6 +141,22 @@ fn check_pattern_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Gemma 4's routed experts take no adapters and it has no `shared_expert` (its always-on branch is
+/// the dense `mlp.*`): name that instead of a generic "matches no projection" refusal.
+pub(crate) fn refuse_gemma4_expert_targets(model: &crate::nn::LlamaModel, targets: &Targets) -> Result<()> {
+    let Targets::Modules(list) = targets else { return Ok(()) };
+    if model.gemma4.is_none() {
+        return Ok(());
+    }
+    let expert = |t: &&String| canonical_path(t).split('.').any(|p| matches!(p, "switch_mlp" | "experts" | "shared_expert"));
+    match list.iter().find(expert) {
+        Some(t) => Err(Error::Unsupported(format!(
+            "target module {t:?}: MoE expert and shared-expert targets are not supported on Gemma 4 (its routed experts take no adapters and it has no shared_expert; adapt the dense MLP with mlp, attn+mlp, or all-linear)"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn parse_decimal(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;

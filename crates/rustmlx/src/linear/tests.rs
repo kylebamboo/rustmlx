@@ -459,3 +459,70 @@ fn set_conv_w_stores_what_load_stores() {
     assert!(la.conv_taps.iter().all(Array::is_evaluated));
     assert_eq!(bits(la), before, "the same values give the same weight and taps");
 }
+
+/// Whether the pending graph behind `a` contains a node with a primitive matching `pred`.
+fn graph_has(a: &Array, pred: impl Fn(&crate::array::Prim) -> bool) -> bool {
+    let (mut stack, mut seen) = (vec![a.clone()], std::collections::HashSet::new());
+    while let Some(x) = stack.pop() {
+        if !seen.insert(std::sync::Arc::as_ptr(&x.0) as usize) {
+            continue;
+        }
+        if let crate::array::State::Pending { prim, inputs } = &*x.0.state() {
+            if pred(prim) {
+                return true;
+            }
+            stack.extend(inputs.iter().cloned());
+        }
+    }
+    false
+}
+
+/// LoRA adapters on every linear-attention projection (and the rest, PEFT all-linear; out_proj in
+/// the file's and in the tiled head order) keep cached decode and short verify calls (T <= 8) on
+/// the fused GDN kernels: the projections are adapted before `gdn_pre_t1`, out_proj after
+/// `gdn_post_norm_t1`. Their logits, conv windows and S states equal the unfused one-shot
+/// forward's bit for bit, on both streams, and GPU == CPU.
+#[test]
+fn lora_adapted_hybrid_decode_takes_the_fused_path_bit_exactly() {
+    let toks = tokens(14, 9);
+    for tiled in [false, true] {
+        let mut per_dev = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let mut m = model(dev);
+            if tiled {
+                for b in &mut m.layers {
+                    if let crate::nn::Mixer::Linear(la) = &mut b.mixer {
+                        la.out_tiled = Some(HK);
+                    }
+                }
+            }
+            let cfg = crate::lora::LoraConfig { r: 4, alpha: 8.0, target_modules: crate::lora::Targets::AllLinear, seed: 5, ..Default::default() };
+            let mut ad = crate::lora::LoraAdapter::new(&m, cfg).unwrap();
+            let mut r = reference::rng::Rng::new(17);
+            let ps = ad.params().into_iter().map(|p| {
+                let v: Vec<f32> = (0..p.size()).map(|_| r.uniform(-0.2, 0.2)).collect();
+                Array::from_slice(&v, p.shape(), p.device()).unwrap().astype(p.dtype())
+            });
+            ad.set_params(ps.collect()).unwrap();
+            m.adapter = Some(ad);
+            // one-shot (T = 14 > 8: the unfused path)
+            let mut c1 = KvCache::new(KINDS.len(), KvCacheConfig::default());
+            let one = m.forward(&toks, &mut c1, false).unwrap().to_bits().unwrap();
+            // prefill 9 (unfused), 3 decode steps (T = 1), one verify call of 2 (T = 2)
+            let mut c2 = KvCache::new(KINDS.len(), KvCacheConfig::default());
+            let mut got = m.forward(&toks[..9], &mut c2, false).unwrap().to_bits().unwrap();
+            for part in [&toks[9..10], &toks[10..11], &toks[11..12], &toks[12..]] {
+                let y = m.forward(part, &mut c2, false).unwrap();
+                // (a T > 1 call is evaluated inside `forward`, atomically with the cache)
+                if part.len() == 1 {
+                    assert!(graph_has(&y, |p| matches!(p, crate::array::Prim::GdnPreT1 { .. })), "tiled {tiled} {dev:?}: LoRA decode left the fused GDN path");
+                }
+                got.extend(y.to_bits().unwrap());
+            }
+            assert_eq!(got, one, "tiled {tiled} {dev:?}: fused LoRA decode != unfused one-shot");
+            assert_eq!(states(&c2), states(&c1), "tiled {tiled} {dev:?}: recurrent states differ");
+            per_dev.push(got);
+        }
+        assert_eq!(per_dev[0], per_dev[1], "tiled {tiled}: GPU != CPU");
+    }
+}

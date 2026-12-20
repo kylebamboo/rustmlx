@@ -7,6 +7,9 @@
 //! records the host/GPU timeline of 20 more steps (`alloc::set_timeline`) and splits the
 //! median step's wall time into host phases, GPU execution and the idle gaps between them.
 //!
+//! `BD_CHUNK=2048` prefills in chunks of that many tokens (a 32k context takes about 35 s instead of 2 min).
+//! The step token is fixed, so an MoE model keeps hitting the same experts: use `bench_matrix` for tok/s.
+//!
 //! `--attn flash` runs the opt-in flash attention (a different numerical definition: its
 //! logits hash differs from the default's).
 //!
@@ -111,7 +114,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let context: u32 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(20).max(1);
     // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir.as_str()).extension().is_some_and(|e| e == "gguf") {
-        rustmlx::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
+        rustmlx::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual, ..Default::default() })?
     } else {
         if f32_residual {
             return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
@@ -121,7 +124,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     m.attn_impl = attn;
     m.matmul_impl = matmul;
     m.exec_mode = if exact_t2 { rustmlx::ExecMode::Exact } else { rustmlx::ExecMode::Fast };
-    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, quant: kv_quant, ..Default::default() })?;
+    let mut cache = m.new_cache_with(rustmlx::kvcache::KvCacheConfig { store_dtype: kv_dtype, quant: kv_quant, prefill_chunk: std::env::var("BD_CHUNK").ok().map(|v| v.parse().unwrap_or_else(|_| panic!("BD_CHUNK must be a token count, got {v:?}"))), ..Default::default() })?;
     let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
     let t = Instant::now();
     m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?;

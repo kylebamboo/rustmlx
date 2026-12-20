@@ -1,5 +1,5 @@
 //! Compute a calibration importance matrix (`Imatrix`) for `rustmlx quantize --imatrix` and
-//! `llama-quantize --imatrix`, on Metal GPU or `--cpu` (`GPU == CPU` 0-ULP bit-exact;
+//! the reference quantiser's `--imatrix`, on Metal GPU or `--cpu` (`GPU == CPU` 0-ULP bit-exact;
 //! `docs/FP_CONTRACT_IMATRIX.md`).
 //!
 //! cargo run --release -p rustmlx --example imatrix -- [OPTIONS] <model-dir-or.gguf>
@@ -128,7 +128,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (tok, mut model) = if is_gguf {
         let g = Gguf::open(&model_path, device)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(GgufLoadOptions { f32_residual })?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with(GgufLoadOptions { f32_residual, ..Default::default() })?)
     } else {
         if f32_residual {
             return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));

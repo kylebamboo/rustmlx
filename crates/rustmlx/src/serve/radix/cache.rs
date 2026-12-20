@@ -1,18 +1,19 @@
-//! Cross-slot LRU Copy-on-Write [`KvSharedPrefix`] Radix Prefix Cache and Prompt-Lookup
-//! Speculative Draft Generator (`M = K + 1 <= 4`, `0 B` extra VRAM) for `rustmlx serve`.
+//! Cross-slot LRU Copy-on-Write [`KvSharedPrefix`] Radix Prefix Cache for `rustmlx serve`
+//! (n-gram prompt lookup lives in `serve/spec.rs`).
 
 use super::common_prefix_len;
 use crate::Array;
 use crate::kvcache::KvSharedPrefix;
-use crate::qwen4::Qwen4MtpState;
+use crate::mtp::MtpState;
+use crate::serve::lora_set::AdapterSetKey;
 
-pub(in crate::serve) type SharedMtpPrefix = Option<(Qwen4MtpState, Array)>;
+/// MTP state of a prefix entry and the main model's hidden state at its last position. The hidden
+/// state is absent for entries published without it (stateless learned prefixes) and for partial
+/// (common-prefix) hits, whose MTP state is cut to the hit; `resume_mtp` re-derives it.
+pub(in crate::serve) type SharedMtpPrefix = Option<(MtpState, Option<Array>)>;
 
 /// Maximum shareable CoW prefix checkpoints retained across slots (bounded memory; evicted by LRU).
 const MAX_RADIX_ENTRIES: usize = 16;
-
-/// Maximum speculative draft tokens verified in one `M = K + 1 <= 4` decode pass.
-pub(in crate::serve) const MAX_DRAFT_TOKENS: usize = 3;
 
 fn default_radix_max_bytes() -> usize {
     const MIN_CAP: usize = 128 << 20;
@@ -30,6 +31,8 @@ fn default_radix_max_bytes() -> usize {
 
 struct RadixEntry {
     tokens: Vec<u32>,
+    /// LoRA adapter set the KV was computed under: entries only match requests of the same set.
+    lora: AdapterSetKey,
     prefix: KvSharedPrefix,
     mtp: SharedMtpPrefix,
     last_used: u64,
@@ -44,6 +47,8 @@ pub(in crate::serve) struct RadixPrefixCache {
     cap: usize,
     max_bytes: usize,
     total_bytes: usize,
+    /// Entries published since the last drain, offered to the `--cache-disk` cache (`None`: off).
+    spill: Option<Vec<crate::serve::disk_cache::SpillItem>>,
 }
 
 impl RadixPrefixCache {
@@ -56,7 +61,25 @@ impl RadixPrefixCache {
             cap,
             max_bytes,
             total_bytes: 0,
+            spill: None,
         }
+    }
+
+    /// Record published entries for the disk prompt cache from now on.
+    pub(in crate::serve) fn enable_spill(&mut self) {
+        self.spill.get_or_insert_with(Vec::new);
+    }
+
+    /// Entries published since the last call (empty when spilling is off).
+    pub(in crate::serve) fn take_spills(&mut self) -> Vec<crate::serve::disk_cache::SpillItem> {
+        self.spill.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Insert an entry loaded from the disk cache (not offered back to it).
+    pub(in crate::serve) fn insert_from_disk(&mut self, tokens: Vec<u32>, prefix: KvSharedPrefix, mtp: SharedMtpPrefix, clock: u64) {
+        let spill = self.spill.take();
+        self.insert(tokens, prefix, mtp, clock, &AdapterSetKey::default());
+        self.spill = spill;
     }
 
     fn distinct_entry_bytes(&self) -> usize {
@@ -65,7 +88,7 @@ impl RadixPrefixCache {
         for e in &self.entries {
             total = total.saturating_add(e.prefix.add_unique_bytes(&mut seen));
             if let Some((ref ms, ref hc)) = e.mtp {
-                total = total.saturating_add(ms.add_unique_bytes(hc, &mut seen));
+                total = total.saturating_add(ms.add_unique_bytes(hc.as_ref(), &mut seen));
             }
         }
         total
@@ -124,9 +147,10 @@ impl RadixPrefixCache {
 
     /// Length of the longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`
     /// (read-only: does not update LRU timestamps).
-    pub(in crate::serve) fn best_prefix_len(&self, prompt_tokens: &[u32], max_reuse: usize) -> usize {
+    pub(in crate::serve) fn best_prefix_len(&self, prompt_tokens: &[u32], max_reuse: usize, lora: &AdapterSetKey) -> usize {
         self.entries
             .iter()
+            .filter(|e| e.lora == *lora)
             .map(|e| Self::entry_match_len(e, prompt_tokens, max_reuse))
             .max()
             .unwrap_or(0)
@@ -138,9 +162,10 @@ impl RadixPrefixCache {
         prompt_tokens: &[u32],
         max_reuse: usize,
         clock: u64,
+        lora: &AdapterSetKey,
     ) -> Option<(usize, KvSharedPrefix, SharedMtpPrefix)> {
         let mut best: Option<(usize, usize)> = None;
-        for (i, e) in self.entries.iter().enumerate() {
+        for (i, e) in self.entries.iter().enumerate().filter(|(_, e)| e.lora == *lora) {
             let m = Self::entry_match_len(e, prompt_tokens, max_reuse);
             if m > 0 && best.is_none_or(|(_, bm)| m > bm) {
                 best = Some((i, m));
@@ -152,7 +177,12 @@ impl RadixPrefixCache {
         if match_len == e.tokens.len() {
             Some((match_len, e.prefix.clone(), e.mtp.clone()))
         } else {
-            Some((match_len, e.prefix.slice_stateless(match_len)?, None))
+            let mtp = e.mtp.as_ref().map(|(ms, _)| {
+                let mut ms = ms.clone();
+                ms.truncate(match_len - 1);
+                (ms, None)
+            });
+            Some((match_len, e.prefix.slice_stateless(match_len)?, mtp))
         }
     }
 
@@ -182,6 +212,7 @@ impl RadixPrefixCache {
         prefix: KvSharedPrefix,
         mtp: SharedMtpPrefix,
         clock: u64,
+        lora: &AdapterSetKey,
     ) {
         if tokens.is_empty() {
             return;
@@ -193,16 +224,21 @@ impl RadixPrefixCache {
         let mut solo_seen = std::collections::HashSet::new();
         let mut entry_bytes = prefix.add_unique_bytes(&mut solo_seen);
         if let Some((ref ms, ref hc)) = mtp {
-            entry_bytes = entry_bytes.saturating_add(ms.add_unique_bytes(hc, &mut solo_seen));
+            entry_bytes = entry_bytes.saturating_add(ms.add_unique_bytes(hc.as_ref(), &mut solo_seen));
         }
         if entry_bytes > self.max_bytes {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
+        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens && e.lora == *lora) {
             self.entries.swap_remove(pos);
+        }
+        // Only base-model KV goes to the disk prompt cache (its files carry no adapter-set key).
+        if let Some(sp) = self.spill.as_mut().filter(|_| lora.is_empty()) {
+            sp.push((tokens.clone(), prefix.clone(), mtp.clone()));
         }
         self.entries.push(RadixEntry {
             tokens,
+            lora: lora.clone(),
             prefix,
             mtp,
             last_used: clock,
@@ -223,45 +259,4 @@ impl RadixPrefixCache {
             self.total_bytes = self.distinct_entry_bytes();
         }
     }
-}
-
-/// Prompt-Lookup Decoding (PLD): find the most recent N-gram (`n = 4` down to `min_ngram`) in
-/// `history` matching the trailing `n` tokens of `history`, and return up to `max_draft` (`<= 3`)
-/// continuation tokens (excluding `stop_ids`).
-pub(in crate::serve) fn propose_prompt_lookup(
-    history: &[u32],
-    stop_ids: &[u32],
-    max_draft: usize,
-    min_ngram: usize,
-) -> Vec<u32> {
-    let k_max = max_draft.min(MAX_DRAFT_TOKENS);
-    let lo_ng = min_ngram.clamp(2, 4);
-    if k_max == 0 || history.len() < lo_ng + 2 {
-        return Vec::new();
-    }
-    let search_start = history.len().saturating_sub(4096);
-    let win = &history[search_start..];
-    for ngram in (lo_ng..=4).rev() {
-        if win.len() <= ngram + 1 {
-            continue;
-        }
-        let needle = &win[win.len() - ngram..];
-        let limit = win.len() - ngram;
-        for pos in (0..limit - 1).rev() {
-            if &win[pos..pos + ngram] == needle {
-                let mut draft = Vec::with_capacity(k_max);
-                for &tok in &win[pos + ngram..(pos + ngram + k_max).min(win.len())] {
-                    if stop_ids.contains(&tok) {
-                        break;
-                    }
-                    draft.push(tok);
-                }
-                if !draft.is_empty() {
-                    return draft;
-                }
-                break;
-            }
-        }
-    }
-    Vec::new()
 }

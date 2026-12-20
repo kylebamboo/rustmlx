@@ -77,7 +77,7 @@ fn front_matter() {
 fn agrees_with_gguf_py() {
     let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hf_metadata_cases.json");
     let fx = crate::json::parse_bytes(&std::fs::read(fx).unwrap()).unwrap();
-    let root = std::env::temp_dir().join(format!("rustmlx-hfmeta-{}", std::process::id()));
+    let root = crate::tmp_path::TmpPath::dir("rustmlx-hfmeta", "cases");
     let (mut same, mut refused) = (0, 0);
     for (n, c) in fx.get("cases").unwrap().as_array().unwrap().iter().enumerate() {
         let s = |k: &str| c.get(k).and_then(Json::as_str);
@@ -123,7 +123,7 @@ fn agrees_with_gguf_py() {
         assert_eq!(ours, want, "{what}");
         same += 1;
     }
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root);
     for sc in fx.get("scalars").unwrap().as_array().unwrap() {
         let sc = sc.as_array().unwrap();
         let (text, ty) = (sc[0].as_str().unwrap(), sc[1].as_str().unwrap());

@@ -11,6 +11,12 @@ struct T1MoeGatherParams {
     uint e, idx_off, max_items, aux;
 };
 
+// Stored rows between consecutive experts of a GGUF weight: `w_es` (set by the host from the weight's strides) when
+// it is a view that skips rows (the gate or up half of a fused gate_up stack), else the expert's own `own_rows`.
+static inline uint t1_gg_exp_rows(constant T1MoeGatherParams& P, uint own_rows) {
+    return P.w_es != 0 ? uint(P.w_es) : own_rows;
+}
+
 static inline bool t1_moe_load_item(
     device const uint* sc,
     constant T1MoeGatherParams& P,
@@ -83,8 +89,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
     const uint b_n  = tid >> SEG_SHIFT;
     const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);
     const uint col_local = n0 + b_n;
-    const ulong col_global = ulong(e) * ulong(P.n) + ulong(col_local);
-    const ulong qs_row = col_global * ulong(P.k / F::PER);
+    const ulong col_global = ulong(e) * ulong(t1_gg_exp_rows(P, P.n)) + ulong(col_local);
 
     // Hybrid len < 4 coalesced K-streaming micro-path (e.g. M=4..8 MTP/SpecDec verify):
     // NSG SGs split the 64 output cols (8 cols/SG for mm64, 16 cols/SG for mm32).
@@ -92,8 +97,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
         constexpr uint W_PER_SEG = 16u / F::PER;
         constexpr uint COLS_PER_SG = 64u / NSG;
         const uint n_segs = P.k >> 4;
-        const ulong words_per_row = ulong(P.k / F::PER);
-        const ulong e_col_base = ulong(e) * ulong(P.n);
+        const ulong e_col_base = ulong(e) * ulong(t1_gg_exp_rows(P, P.n));
         const bool contig = (P.x_cs == 1);
         long a_base[3];
         uint out_row[3];
@@ -116,7 +120,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
             for (uint seg = lane; seg < n_segs; seg += 32u) {
                 const uint k0 = seg << 4;
                 const typename F::Meta ms = F::seg(MT, wrow, k0, P.k);
-                const ulong qbase = wrow * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qbase = T1QL<F>::at(wrow, k0, P.k);
                 uint ws[W_PER_SEG];
                 t1_load_seg_words_shared<W_PER_SEG>(QS, qbase, ws);
                 float wv[16];
@@ -226,7 +230,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                 sb = F::load_sb(MT, col_global, k_seg, P.k);
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col_global, k_seg, P.k, sb);
-            const ulong wi = qs_row + k_seg / F::PER;
+            const ulong wi = T1QL<F>::at(col_global, k_seg, P.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
             t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
@@ -477,6 +481,7 @@ RX_T1_MOE_GGUF_INST(iq2_xs,  T1GgufIQ2XS)
 RX_T1_MOE_GGUF_INST(iq2_s,   T1GgufIQ2S)
 RX_T1_MOE_GGUF_INST(iq3_xxs, T1GgufIQ3XXS)
 RX_T1_MOE_GGUF_INST(iq3_s,   T1GgufIQ3S)
+RX_T1_MOE_GGUF_INST(mxfp4, T1GgufMXFP4)
 
 #define RX_T1_MOE_DENSE_INST(TAG, IN_T, OUT_T)                                                     \
     template [[host_name("t1_moe_dense_mm64_" #TAG)]]                                              \

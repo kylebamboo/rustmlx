@@ -24,20 +24,25 @@
 //! them (its Unicode version lags), measured from HF itself by
 //! `scripts/gen_unicode_tables.py` ([`HF_TOKENIZERS_VERSION`]).
 //!
-//! GGUF files ([`Tokenizer::from_gguf`]) are tokenized as llama.cpp does, which differs
+//! GGUF files ([`Tokenizer::from_gguf`]) are tokenized as the GGUF reference does, which differs
 //! from HF in its character tables, contraction case folding, special-token splitting
 //! and normalisation (none); see the `gguf` submodule.
 
 mod gguf;
 pub mod jinja;
-mod llama_cpp_tables;
+mod gguf_ref_case_tables;
+mod gguf_ref_tables;
 mod load;
 mod nfc;
 mod nfc_tables;
 mod pretokenize;
 mod spm_bpe;
 mod unicode_tables;
+mod unigram;
+pub(crate) use unigram::decode_base64;
+mod unigram_gguf;
 mod wordpiece;
+mod wordpiece_load;
 mod wordpiece_tables;
 
 use crate::{Error, Result};
@@ -50,7 +55,7 @@ pub(super) fn next_tokenizer_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub use llama_cpp_tables::LLAMA_CPP_VERSION;
+pub use gguf_ref_tables::GGUF_REF_VERSION;
 pub use nfc::normalize_nfc;
 pub use unicode_tables::HF_TOKENIZERS_VERSION;
 
@@ -66,7 +71,11 @@ struct AddedToken {
     match_content: String,
     id: u32,
     normalized: bool,
-    /// Split out even without `parse_special` (llama.cpp's user-defined tokens; unused for
+    /// Strip trailing whitespace immediately before this token when matched (`lstrip` in HF).
+    lstrip: bool,
+    /// Strip leading whitespace immediately after this token when matched (`rstrip` in HF).
+    rstrip: bool,
+    /// Split out even without `parse_special` (the GGUF reference's user-defined tokens; unused for
     /// tokenizer.json, where `parse_special = false` is not supported).
     user_defined: bool,
 }
@@ -98,10 +107,10 @@ pub struct Tokenizer {
     /// `Split` pattern (Qwen / Llama 3), if any, applied first.
     split: Option<Pattern>,
     classes: Classes,
-    /// llama.cpp special-token splitting: indices into `added`, each token's every
+    /// GGUF reference special-token splitting: indices into `added`, each token's every
     /// occurrence split out in this order (longest first). `None`: HF's leftmost-longest.
     special_order: Option<Vec<usize>>,
-    /// Ids decoded as their raw text, never through the byte map (llama.cpp's control and
+    /// Ids decoded as their raw text, never through the byte map (the GGUF reference's control and
     /// user-defined tokens).
     verbatim_ids: std::collections::HashSet<u32>,
     /// ByteLevel `add_prefix_space`: a space before every piece not starting with one.
@@ -116,18 +125,20 @@ pub struct Tokenizer {
     /// first byte -> `normalized: true` indices into `added` (matched on normalized text after NFC)
     norm_added_by_first: HashMap<u8, Vec<usize>>,
     special_ids: std::collections::HashSet<u32>,
-    /// Ids that decode to nothing (llama.cpp's UNUSED and BYTE token types in BPE vocabs).
+    /// Ids that decode to nothing (the GGUF reference's UNUSED and BYTE token types in BPE vocabs).
     empty_ids: std::collections::HashSet<u32>,
     byte_chars: [char; 256],
     char_bytes: HashMap<char, u8>,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
-    /// GGUF: the BOS id `encode(.., true)` prepends (llama.cpp's `add_bos` rule).
+    /// GGUF: the BOS id `encode(.., true)` prepends (the GGUF reference's `add_bos` rule).
     bos: Option<u32>,
     /// Gemma 4 SPM-style `▁` space-escaped raw-UTF-8 BPE with `<0xXX>` byte fallback (`None`: byte-level BPE).
     spm_bpe: Option<spm_bpe::SpmBpe>,
     /// BERT / `nomic-bert` WordPiece (`tokenizer.json` `"WordPiece"` or GGUF `"bert"` / `"wpm"`).
     wordpiece: Option<wordpiece::WordPiece>,
+    /// SentencePiece Unigram (`tokenizer.json` `"Unigram"`, e.g. XLM-RoBERTa, BGE-M3, T5).
+    unigram: Option<unigram::Unigram>,
     /// Embedded `tokenizer.chat_template` + special-token strings for Jinja2 rendering.
     pub(crate) chat_meta: ChatTemplateMeta,
 }
@@ -146,8 +157,8 @@ impl Tokenizer {
         self.instance_id
     }
 
-    /// The BOS id that `encode(text, true)` prepends, for a GGUF tokenizer: llama.cpp's
-    /// `llama_vocab_get_add_bos` (the `tokenizer.ggml.add_bos_token` key, else the
+    /// The BOS id that `encode(text, true)` prepends, for a GGUF tokenizer: the GGUF reference's
+    /// add-BOS rule (the `tokenizer.ggml.add_bos_token` key, else the
     /// pre-tokenizer's default: true for Llama 3, false for Qwen2) and its BOS id. `None` when
     /// no BOS is added, and for tokenizer.json (whose post-processor template decides).
     pub fn adds_bos(&self) -> Option<u32> {
@@ -176,7 +187,7 @@ impl Tokenizer {
         &self.chat_meta
     }
 
-    /// Tokenize an already-rendered Jinja2 chat prompt following `llama-server` invariants:
+    /// Tokenize an already-rendered Jinja2 chat prompt following the reference server's invariants:
     /// parses special tokens (`parse_special = true`), suppresses automatic post-processor
     /// BOS/EOS wrapping (`add_special_tokens = false`), and prepends a single BOS token iff
     /// the tokenizer is configured to add BOS and `rendered` did not already emit it at token 0.
@@ -202,6 +213,15 @@ impl Tokenizer {
         self.id_to_token.len()
     }
 
+    /// The id of `token` when it is an added / special token (never a plain vocabulary entry,
+    /// which [`Tokenizer::token_to_id`] falls back to).
+    pub fn added_token_id(&self, token: &str) -> Option<u32> {
+        self.added_by_first
+            .get(token.as_bytes().first()?)
+            .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| t.content == token))
+            .map(|t| t.id)
+    }
+
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.added_by_first
             .get(token.as_bytes().first()?)
@@ -222,23 +242,25 @@ impl Tokenizer {
         self.encode_with(text, add_special_tokens, true)
     }
 
-    /// [`Tokenizer::encode`] with llama.cpp's `parse_special` switch (`llama_tokenize`).
+    /// [`Tokenizer::encode`] with the GGUF reference's `parse_special` switch.
     /// With `parse_special` (what `encode` does), every special token written in the text is
-    /// split out as its id. Without it, only user-defined tokens are (llama.cpp's
+    /// split out as its id. Without it, only user-defined tokens are (the GGUF reference's
     /// `tokenizer_st_partition` skips control and unknown tokens), so text such as
-    /// `<|endoftext|>` is tokenised as plain text, as `llama-perplexity` and
-    /// `llama-tokenize --no-parse-special` do. `parse_special = false` is defined for GGUF
+    /// `<|endoftext|>` is tokenised as plain text, as the reference perplexity tool and
+    /// the reference tokenizer's `--no-parse-special` do. `parse_special = false` is defined for GGUF
     /// tokenizers only; a tokenizer.json gives `Error::Unsupported`.
     pub fn encode_with(&self, text: &str, add_special_tokens: bool, parse_special: bool) -> Result<Vec<u32>> {
         let mut ids = if add_special_tokens { self.prefix.clone() } else { vec![] };
         if let Some(order) = &self.special_order {
             let order: Vec<usize> = order.iter().copied().filter(|&k| parse_special || self.added[k].user_defined).collect();
-            for frag in self.split_specials(text, &order) {
+            for (n, frag) in self.split_specials(text, &order).into_iter().enumerate() {
                 match frag {
                     Ok(id) => ids.push(id),
                     Err(t) => {
                         if let Some(wp) = &self.wordpiece {
                             wp.encode_plain(&wp.normalize(t), &self.vocab, &mut ids)?;
+                        } else if let Some(spm) = &self.spm_bpe {
+                            spm.encode_plain_at(t, &self.vocab, &mut ids, n == 0)?;
                         } else {
                             self.encode_plain(t, &mut ids)?;
                         }
@@ -251,7 +273,7 @@ impl Tokenizer {
             return Ok(ids);
         }
         if !parse_special {
-            return Err(unsupported("parse_special = false (llama.cpp semantics) needs a GGUF tokenizer"));
+            return Err(unsupported("parse_special = false (GGUF reference semantics) needs a GGUF tokenizer"));
         }
         let bytes = text.as_bytes();
         let (mut start, mut i) = (0, 0);
@@ -262,9 +284,15 @@ impl Tokenizer {
                 .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.content.as_bytes())));
             match hit {
                 Some(t) => {
-                    self.encode_segment(&text[start..i], &mut ids)?;
+                    let seg = if t.lstrip { text[start..i].trim_end() } else { &text[start..i] };
+                    self.encode_segment(seg, &mut ids)?;
                     ids.push(t.id);
                     i += t.content.len();
+                    if t.rstrip {
+                        while let Some(c) = text[i..].chars().next().filter(|c| c.is_whitespace()) {
+                            i += c.len_utf8();
+                        }
+                    }
                     start = i;
                 }
                 None => i += 1,
@@ -277,7 +305,7 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// llama.cpp's special-token splitting: for each token in `order`, every (leftmost,
+    /// The GGUF reference's special-token splitting: for each token in `order`, every (leftmost,
     /// non-overlapping) occurrence in the remaining text fragments is split out. Fragments
     /// in order: `Ok(id)` for a token, `Err(text)` for non-empty plain text.
     fn split_specials<'t>(&self, text: &'t str, order: &[usize]) -> Vec<std::result::Result<u32, &'t str>> {
@@ -331,6 +359,8 @@ impl Tokenizer {
         }
         let norm = if let Some(wp) = &self.wordpiece {
             Cow::Owned(wp.normalize(text))
+        } else if let Some(ug) = &self.unigram {
+            Cow::Owned(ug.normalize(text))
         } else if self.nfc {
             nfc::normalize_nfc(text)
         } else {
@@ -348,9 +378,15 @@ impl Tokenizer {
                 .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.match_content.as_bytes())));
             match hit {
                 Some(t) => {
-                    self.encode_plain(&norm[start..i], ids)?;
+                    let seg = if t.lstrip { norm[start..i].trim_end() } else { &norm[start..i] };
+                    self.encode_plain(seg, ids)?;
                     ids.push(t.id);
                     i += t.match_content.len();
+                    if t.rstrip {
+                        while let Some(c) = norm[i..].chars().next().filter(|c| c.is_whitespace()) {
+                            i += c.len_utf8();
+                        }
+                    }
                     start = i;
                 }
                 None => i += 1,
@@ -369,6 +405,9 @@ impl Tokenizer {
         }
         if let Some(wp) = &self.wordpiece {
             return wp.encode_plain(text, &self.vocab, ids);
+        }
+        if let Some(ug) = &self.unigram {
+            return ug.encode_plain(text, ids);
         }
         let mut err = None;
         self.for_each_piece(text, |piece| {
@@ -504,6 +543,7 @@ impl Tokenizer {
     #[inline]
     pub fn lstrip_leading_space(&self) -> bool {
         self.spm_bpe.as_ref().is_some_and(|s| s.lstrip_leading_space())
+            || self.unigram.as_ref().is_some_and(|u| u.add_prefix_space())
     }
 
     /// Append the decoded bytes of a single non-WordPiece token `id` into `out` in `O(1)`,
@@ -542,6 +582,17 @@ impl Tokenizer {
             }
             return Ok(());
         }
+        if let Some(ug) = &self.unigram {
+            let base = out.len();
+            ug.decode_token(tok, out);
+            if *lstrip {
+                if out.get(base) == Some(&b' ') {
+                    out.remove(base);
+                }
+                *lstrip = false;
+            }
+            return Ok(());
+        }
         let mapped: Option<Vec<u8>> = tok.chars().map(|c| self.char_bytes.get(&c).copied()).collect();
         match mapped {
             Some(b) => out.extend(b),
@@ -553,7 +604,7 @@ impl Tokenizer {
     /// Bytes of `ids`. As HF's ByteLevel decoder, per token (added tokens included): its
     /// characters mapped back to bytes if all are in the byte map, else its raw UTF-8. For
     /// GGUF `"llama"` SentencePiece (`add_space_prefix = true`), strips one leading `' '` on the
-    /// first emitted token (`llama.cpp` `detokenize` / SentencePiece dummy-prefix unescape).
+    /// first emitted token (GGUF reference `detokenize` / SentencePiece dummy-prefix unescape).
     pub fn decode_bytes(&self, ids: &[u32], skip_special_tokens: bool) -> Result<Vec<u8>> {
         if let Some(wp) = &self.wordpiece {
             let mut pieces = Vec::with_capacity(ids.len());
@@ -607,16 +658,26 @@ mod tests {
         assert_eq!(s("I'm  here's", Pattern::Qwen), ["I", "'m", " ", " here", "'s"]);
         assert_eq!(s("x 12345", Pattern::Qwen), ["x", " ", "1", "2", "3", "4", "5"]);
         assert_eq!(s("x 12345", Pattern::Llama3), ["x", " ", "123", "45"]);
+        // Kimi K2: Han runs stand alone, letters split camelCase, digits in threes, no `/` in punctuation tails
+        assert_eq!(s("Hello\u{4e16}\u{754c}foo bar\u{4e2d}\u{6587}", Pattern::KimiK2), ["Hello", "\u{4e16}\u{754c}", "foo", " bar", "\u{4e2d}\u{6587}"]);
+        assert_eq!(s("x 12345", Pattern::KimiK2), ["x", " ", "123", "45"]);
+        assert_eq!(s("a //\nb", Pattern::KimiK2), ["a", " //\n", "b"]);
+        assert_eq!(s("it's IT'S", Pattern::KimiK2), ["it's", " IT'S"]);
+        // MiniCPM5: digit runs are cut out first, so the blanks before them stay one piece (Llama 3: two)
+        assert_eq!(s("  123 ab", Pattern::MiniCpm5), ["  ", "123", " ab"]);
+        assert_eq!(s("  123 ab", Pattern::Llama3), [" ", " ", "123", " ab"]);
+        assert_eq!(s("a1234567b", Pattern::MiniCpm5), ["a", "123", "456", "7", "b"]);
+        assert_eq!(s("", Pattern::MiniCpm5), Vec::<&str>::new());
         assert_eq!(s("a\n\n  b", Pattern::Qwen), ["a", "\n\n", " ", " b"]);
         assert_eq!(s("hi!!\n", Pattern::Qwen), ["hi", "!!\n"]);
         assert_eq!(s("x   ", Pattern::Qwen), ["x", "   "]);
         assert_eq!(s("I'M", Pattern::Qwen), ["I", "'M"]);
         assert_eq!(s("I'M", Pattern::Gpt2), ["I", "'", "M"]);
-        // llama.cpp: no LONG S folding; Unicode 16 letters are not letters yet
+        // The GGUF reference: no LONG S folding; Unicode 16 letters are not letters yet
         assert_eq!(s("x'\u{17f}x", Pattern::Qwen), ["x", "'\u{17f}", "x"]);
-        assert_eq!(split("x'\u{17f}x", Pattern::Qwen, Classes::LlamaCpp), ["x", "'\u{17f}x"]);
+        assert_eq!(split("x'\u{17f}x", Pattern::Qwen, Classes::GgufRef), ["x", "'\u{17f}x"]);
         assert_eq!(s("a\u{1c89}", Pattern::Qwen), ["a\u{1c89}"]);
-        assert_eq!(split("a\u{1c89}", Pattern::Qwen, Classes::LlamaCpp), ["a", "\u{1c89}"]);
+        assert_eq!(split("a\u{1c89}", Pattern::Qwen, Classes::GgufRef), ["a", "\u{1c89}"]);
         assert_eq!(s(" hello  world", Pattern::Gpt2), [" hello", " ", " world"]);
     }
 }

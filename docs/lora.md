@@ -2,7 +2,8 @@
 
 `rustmlx::lora` and `rustmlx::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
-Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2), whatever the base
+Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2; adapters are refused on
+gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7 and GLM-5: `LoraTrainer` / `DpoTrainer` refuse them at construction), whatever the base
 weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`/...).
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
@@ -30,21 +31,30 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 ## Quick start
 
 ```
-cargo run --release -p rustmlx --example lora_train -- --steps 60 --out my-adapter <model-dir or .gguf>
-cargo run --release -p rustmlx --example generate -- --adapter my-adapter <model-dir or .gguf> "<prompt>"
+rustmlx lora-train --steps 60 --out my-adapter <model-dir or .gguf>
+rustmlx generate --adapter my-adapter <model-dir or .gguf> "<prompt>"
 # On a dense bf16/f16/f32 safetensors model, optionally merge into a standalone HF checkpoint:
-cargo run --release -p rustmlx --example lora_merge -- --base <model-dir> --adapter my-adapter --out my-merged-model
+rustmlx lora-merge --base <model-dir> --adapter my-adapter --out my-merged-model
 ```
 
 `lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
-pair is wrapped in the model's chat format (ChatML, Llama 3 headers, or DeepSeek-R1-Distill
-`<｜begin▁of▁sentence｜><｜User｜>...<｜Assistant｜><think>\n...<｜end▁of▁sentence｜>`), and only the response tokens (plus the end-of-turn token)
-are trained on. By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
+pair is wrapped in one of 7 chat formats detected from the tokenizer's special tokens
+(`dpo::chat::ChatDelimiters`: ChatML, DeepSeek-R1-Distill
+`<｜begin▁of▁sentence｜><｜User｜>...<｜Assistant｜><think>\n...<｜end▁of▁sentence｜>`, Llama 3, Llama 4,
+Muse, Gemma 4, Inkling 2; other vocabularies are refused), and only the response tokens (plus the
+end-of-turn token) are trained on. By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
 hybrid models, and **attention only** on MoE models (opt in to MoE experts via `--targets attn+experts`,
 `--targets experts`, or `--targets all-linear`; pass `--peft-experts` to save 2-D `mlp.experts.{0..E}.*`
 PEFT/Unsloth keys instead of packed 3-D `switch_mlp.*`).
-Flags: `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
-`attn+experts`, `linear-attn`, or comma-separated names like `q_proj,v_proj,gate_proj,up_proj,down_proj`),
+Flags (full table: [CLI_REFERENCE.md](CLI_REFERENCE.md) §2.2, or `rustmlx lora-train --help`):
+`--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
+`attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or comma-separated names like
+`q_proj,v_proj,gate_proj,up_proj,down_proj`),
+`--dora` (DoRA / QDoRA), `--ia3` (IA³ vectors; with `--feedforward-modules LIST`; the rank, alpha,
+rsLoRA, dropout, seed, pattern and LoRA+ flags are refused with it, and `--feedforward-modules`
+without it),
+`--lr X`, `--lr-schedule constant|cosine|linear`, `--warmup-steps W`, `--min-lr M`,
+`--loraplus-lr-ratio R` (LoRA+: `lora_B` learns `R` times faster),
 `--rank R`, `--alpha A`, `--dropout P` (bit-exact Philox-4x32-10 training dropout,
 [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)), `--rank-pattern K:R,...`,
 `--alpha-pattern K:A,...`, `--layers SPEC` (e.g. `0,1` or `12..28`), `--train-norms`,
@@ -54,7 +64,7 @@ full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_
 `--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
 `--batch B`, `--accum N`,
-`--rslora`, `--lr X`, `--seed S`, `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
+`--rslora`, `--seed S`, `--low-mem` (caps the idle Metal buffer pool at 256 MiB), `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
 are taken in file order, cycling; nothing is sorted or bucketed, so a run is reproducible from the
 file alone. Each step prints its tokens, target count, loss, gradient norm, time and tokens/s.
@@ -65,7 +75,10 @@ On a 0.6B model a CPU step takes minutes (a GPU step about a quarter of a second
 
 ```rust
 use rustmlx::lora::{completion_mask, LoraAdapter, LoraConfig, LoraTrainer};
-model.adapter = Some(LoraAdapter::new(&model, LoraConfig::default())?); // r 8, alpha 16, q/k/v/o
+// for_model: r 8, alpha 16, all-linear on dense/hybrid, attention-only on MoE (lora-train's
+// default targets); LoraConfig::default() targets q/k/v/o only
+let cfg = LoraConfig { r: 16, alpha: 32.0, ..LoraConfig::for_model(&model.config) };
+model.adapter = Some(LoraAdapter::new(&model, cfg)?);
 let mut trainer = LoraTrainer::new(&model, 1e-3, 0.0)?;                  // AdamW, lr, weight decay
 let stats = trainer.step(&mut model, &tokens, &completion_mask(prompt_len, tokens.len()))?;
 println!("loss {} grad norm {}", stats.loss, stats.grad_norm);
@@ -84,7 +97,8 @@ Add `with_norms()`, `with_all_norms(&model)` (includes `q_norm`/`k_norm` when pr
 previously attached `modules_to_save` base weights and installs the new saved weights; use
 `LoraAdapter::detach_from(&mut model)` to detach and restore the base model cleanly. Plain
 `LoraAdapter::load(dir, &model)` refuses adapters with `modules_to_save`. `embed_tokens`, tied or
-quantised `lm_head`, and hybrid-model norms are refused (`Unsupported`).
+quantised `lm_head`, and norms on Qwen3.5 / Qwen3.5-MoE hybrids, Qwen4, Muse-Glimmer and Gemma 4
+are refused (`Unsupported`), so `--train-norms` fails on those models.
 
 ## Batches and gradient accumulation
 
@@ -174,7 +188,17 @@ recurrence's gradient is pinned in
 - **Memory.** The backward pass does not store the recurrent states. It keeps one checkpoint state per
   chunk of tokens and recomputes the chunk (32 tokens on Qwen3.5-0.8B; a static rule that never
   changes bits).
-- Not supported: LoRA with residual steering on a hybrid (the steering forward refuses it).
+- **LoRA with residual steering** is allowed on hybrids, as on dense models: nothing refuses the
+  combination. Both the forward (`LlamaModel` in `nn/model.rs`) and the tapped forward
+  (`steer/tap.rs`) apply the steering hook to each block's output after its LoRA-adapted
+  linear-attention or attention projections and MLP, so steering sees the post-LoRA residual
+  ([FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md)). The test `lora_and_steering_coexist_post_lora`
+  checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
+  `rustmlx serve --lora DIR --control-vector FILE` (single model) combines them; `rustmlx generate`
+  has no steering flag and `rustmlx steer` no adapter flag. Steering itself is refused on Qwen4,
+  Inkling 2 and GLM-5, and LoRA on gpt-oss, DeepSeek2/GLM-4.7 and GLM-5, whatever the other one is.
+  Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
+  `dpo-train`; at construction and at every step), `full-train` and `rustmlx imatrix`.
 
 ## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen models
 
@@ -246,14 +270,16 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 ## Full dense fine-tuning (`rustmlx::finetune`)
 
 For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
-Qwen3, and dense hybrid Qwen3.5), `rustmlx::finetune::FullTrainer` and `examples/full_train` train
+Qwen3, and dense hybrid Qwen3.5; Mistral (sliding window included) and Phi-4 pass the same checks but
+are untested; MoE, quantised, Qwen4, Llama 4, Inkling 2, Muse-Glimmer and Gemma 4 models are
+refused), `rustmlx::finetune::FullTrainer` and `rustmlx full-train` train
 every parameter full-rank with f32 master weights and export a Hugging Face safetensors checkpoint
 (single-file or 4 GiB sharded) that loads directly into `generate`
 ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)):
 
 ```
-cargo run --release -p rustmlx --example full_train -- --steps 20 --lr 1e-5 --out my-model <model-dir>
-cargo run --release -p rustmlx --example generate -- my-model "<prompt>"
+rustmlx full-train --steps 20 --lr 1e-5 --out my-model <model-dir>
+rustmlx generate my-model "<prompt>"
 ```
 
 ## Limits (v1)

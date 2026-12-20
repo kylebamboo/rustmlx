@@ -81,6 +81,13 @@ impl Weights {
         self.gguf.get(name)
     }
 
+    /// Drop the in-memory arrays and GGUF weights whose names start with `prefix` (file-backed
+    /// safetensors entries stay: they are views of a mapping shared by the whole file).
+    pub(crate) fn release_prefix(&mut self, prefix: &str) {
+        self.arrays.retain(|k, _| !k.starts_with(prefix));
+        self.gguf.retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.index.contains_key(name) || self.arrays.contains_key(name) || self.gguf.contains_key(name)
     }

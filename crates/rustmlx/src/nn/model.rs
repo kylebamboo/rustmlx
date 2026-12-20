@@ -29,6 +29,10 @@ pub struct LlamaModel {
     /// Execution precision tier: `Exact` (T2, default for library/training/tests) or `Fast`
     /// (T1 hardware `simdgroup_matrix`, default for production inference CLIs).
     pub exec_mode: crate::ExecMode,
+    /// `true` while `LoraAdapter::install_into` swaps `modules_to_save` weights into the model and
+    /// has not yet recorded the adapter; a panic in that window leaves it set, meaning the weights
+    /// may be half-swapped with nothing recording which (the C ABI then refuses to recover).
+    pub install_in_progress: bool,
     pub steer: Option<steer::ResidualSteer>,
     /// Loaded decoder tensor prefix (e.g. `"model."` or `"model.language_model."`).
     pub(crate) decoder_prefix: String,
@@ -48,8 +52,39 @@ pub struct LlamaModel {
     pub deepseek2: Option<Box<crate::deepseek2::DeepSeek2Extra>>,
     /// GLM-5.3 / `Glm5Next` (`glm5next` / `glm5-next`) hybrid 3:1 KDA + DSA + 4-stream mHC decoder.
     pub glm5: Option<Box<crate::glm5::Glm5Extra>>,
+    /// gpt-oss (`gpt-oss`) sink attention, alternating SWA / full layers and biased SwiGLU-OAI MoE.
+    pub gpt_oss: Option<Box<crate::gpt_oss::GptOssExtra>>,
+    /// Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 + attention + MoE blocks (`layers` is empty).
+    pub nemotron_h: Option<Box<crate::nemotron_h::NemotronHExtra>>,
+    /// Nanbeige (`nanbeige`) looped stack: `layers` holds the physical blocks, run `loops` times.
+    pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
+    /// Images this model can take as media token ids (`crate::vision::media`; set with a
+    /// vision projector, `--mmproj`).
+    pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
+}
+
+/// The weights [`LlamaModel::from_weights`] builds from: borrowed (kept whole) or owned
+/// (each layer's tensors released once the layer is built).
+enum WeightSrc<'a> {
+    Borrowed(&'a Weights),
+    Owned(Weights),
+}
+
+impl WeightSrc<'_> {
+    fn get(&self) -> &Weights {
+        match self {
+            WeightSrc::Borrowed(w) => w,
+            WeightSrc::Owned(w) => w,
+        }
+    }
+
+    fn release_prefix(&mut self, prefix: &str) {
+        if let WeightSrc::Owned(w) = self {
+            w.release_prefix(prefix);
+        }
+    }
 }
 
 impl LlamaModel {
@@ -73,7 +108,20 @@ impl LlamaModel {
         LlamaModel::from_weights(config, &w, device)
     }
 
-    pub fn from_weights(mut config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
+    pub fn from_weights(config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
+        Self::build(config, &mut WeightSrc::Borrowed(w), device)
+    }
+
+    /// [`LlamaModel::from_weights`] consuming `w`: each decoder layer's tensors are dropped from
+    /// `w` as soon as that layer is built, so the stacked q/k/v and gate/up copies of one layer
+    /// never coexist with every other layer's unstacked originals (the GGUF loader's peak
+    /// memory). The model is the same, bit for bit.
+    pub fn from_weights_owned(config: Config, w: Weights, device: Device) -> Result<LlamaModel> {
+        Self::build(config, &mut WeightSrc::Owned(w), device)
+    }
+
+    fn build(mut config: Config, src: &mut WeightSrc<'_>, device: Device) -> Result<LlamaModel> {
+        let w = src.get();
         // locate the decoder: "<prefix>embed_tokens.weight" (e.g. "model." or "language_model.model.")
         let embed_name = w
             .names()
@@ -93,7 +141,7 @@ impl LlamaModel {
             })
         });
         let zc = !mlx_layout && config.hybrid.as_ref().is_some_and(|h| h.zero_centred_norms);
-        let norm = |name: &str| -> Result<RmsNorm> {
+        let norm = |w: &Weights, name: &str| -> Result<RmsNorm> {
             let raw = w.get(&format!("{name}.weight"))?;
             // zero-centred (Qwen3.5): 1 + w in f32, once
             let (weight, zc_raw) = if zc {
@@ -105,10 +153,11 @@ impl LlamaModel {
             };
             Ok(RmsNorm { weight, eps: config.rms_norm_eps, zc_raw })
         };
-        let lin = |name: &str| Linear::load(w, name, g);
-        let opt_norm = |name: &str| if w.contains(&format!("{name}.weight")) { norm(name).map(Some) } else { Ok(None) };
+        let lin = |w: &Weights, name: &str| Linear::load(w, name, g);
+        let opt_norm = |w: &Weights, name: &str| if w.contains(&format!("{name}.weight")) { norm(w, name).map(Some) } else { Ok(None) };
         let mut layers = vec![];
         for i in 0..config.num_layers {
+            let w = src.get();
             let l = format!("{p}layers.{i}");
             let kind = crate::linear::layer_kind(&config, i)?;
             let mixer = match kind {
@@ -122,9 +171,9 @@ impl LlamaModel {
                     let output_gate = config.hybrid.as_ref().is_some_and(|h| h.attn_output_gate);
                     Mixer::Attention(Attention {
                         qkv: super::mixtral_phi::load_attention_qkv(w, &l, &config, output_gate, g)?,
-                        o: lin(&format!("{l}.self_attn.o_proj"))?,
-                        q_norm: opt_norm(&format!("{l}.self_attn.q_norm"))?,
-                        k_norm: opt_norm(&format!("{l}.self_attn.k_norm"))?,
+                        o: lin(w, &format!("{l}.self_attn.o_proj"))?,
+                        q_norm: opt_norm(w, &format!("{l}.self_attn.q_norm"))?,
+                        k_norm: opt_norm(w, &format!("{l}.self_attn.k_norm"))?,
                         output_gate,
                     })
                 }
@@ -135,10 +184,12 @@ impl LlamaModel {
                     Some(mc) if mc.is_sparse(i) => FeedForward::Moe(Box::new(super::mixtral_phi::load_layer_moe(w, &l, &config, mc, g)?)),
                     _ => FeedForward::Dense(super::mixtral_phi::load_dense_mlp(w, &l, &config, g)?),
                 },
-                input_norm: norm(&format!("{l}.input_layernorm"))?,
-                post_attn_norm: norm(&format!("{l}.post_attention_layernorm"))?,
+                input_norm: norm(w, &format!("{l}.input_layernorm"))?,
+                post_attn_norm: norm(w, &format!("{l}.post_attention_layernorm"))?,
             });
+            src.release_prefix(&format!("{l}."));
         }
+        let w = src.get();
         if let Some(mc) = &mut config.moe {
             let widths: Vec<Option<usize>> = layers
                 .iter()
@@ -160,10 +211,10 @@ impl LlamaModel {
         let head = root.map(|r| format!("{r}lm_head")).into_iter().chain([String::from("lm_head")]).find(|h| w.contains(&format!("{h}.weight")));
         let (lm_head, lm_head_prefix) = match (config.tie_word_embeddings, head) {
             (Some(true), _) | (None, None) => (None, String::from("lm_head")),
-            (_, Some(h)) => (Some(lin(&h)?), h),
+            (_, Some(h)) => (Some(lin(w, &h)?), h),
             (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
         };
-        let embed = Embedding(lin(embed_name.trim_end_matches(".weight"))?, false);
+        let embed = Embedding(lin(w, embed_name.trim_end_matches(".weight"))?, false);
         if embed.0.out_features() != config.vocab_size || embed.0.in_features() != config.hidden_size {
             return Err(Error::Format(format!(
                 "embedding is [{}, {}], config has vocab_size {} and hidden_size {}",
@@ -173,7 +224,7 @@ impl LlamaModel {
                 config.hidden_size
             )));
         }
-        let final_norm = norm(&format!("{p}norm"))?;
+        let final_norm = norm(w, &format!("{p}norm"))?;
         Ok(LlamaModel {
             config,
             embed,
@@ -185,6 +236,7 @@ impl LlamaModel {
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,
+            install_in_progress: false,
             steer: None,
             decoder_prefix: p,
             lm_head_prefix,
@@ -195,6 +247,10 @@ impl LlamaModel {
             gemma4: None,
             deepseek2: None,
             glm5: None,
+            gpt_oss: None,
+            nemotron_h: None,
+            nanbeige: None,
+            media: None,
             f32_residual: false,
         })
     }
@@ -204,75 +260,31 @@ impl LlamaModel {
         self.f32_residual
     }
 
-    /// Resident GPU/unified-memory weight bytes held by `self`'s base model (excluding any
-    /// attached [`LlamaModel::adapter`]), deduplicated by underlying buffer allocation.
-    pub fn base_weight_bytes(&self) -> usize {
-        self.count_weight_bytes(false)
-    }
-
-    /// Resident GPU/unified-memory weight bytes held by `self` (including any attached
-    /// [`LlamaModel::adapter`]), deduplicated by underlying buffer allocation so multiple views
-    /// into one mapped `.safetensors` shard or looped weight sharing are counted once.
-    pub fn weight_bytes(&self) -> usize {
-        self.count_weight_bytes(true)
-    }
-
-    fn count_weight_bytes(&self, include_adapter: bool) -> usize {
-        let mut seen_bufs = std::collections::HashSet::new();
-        let mut total = 0usize;
-        let orig_map = if !include_adapter {
-            self.adapter.as_ref().map_or_else(Vec::new, |ad| ad.saved_installed_originals())
-        } else {
-            Vec::new()
-        };
-        let mut add = |mut a: Array| {
-            if let Some((_, orig)) = orig_map.iter().find(|(id, _)| *id == a.ptr_id() as usize) {
-                a = orig.clone();
-            }
-            while let Some((crate::array::Prim::View, mut ins)) = a.pending() {
-                let Some(src) = ins.pop() else { break };
-                a = src;
-            }
-            if let Some(s) = a.storage() {
-                if seen_bufs.insert(std::sync::Arc::as_ptr(&s) as usize) {
-                    total = total.saturating_add(s.buffer().len());
-                }
-            } else {
-                total = total.saturating_add(crate::alloc::bucket(a.size().saturating_mul(a.dtype().size())));
-            }
-        };
-        for a in crate::lora::base_arrays(self) {
-            add(a);
-        }
-        if let Some(q4) = &self.qwen4 {
-            add(q4.unit_d.clone());
-        }
-        if let Some(ik) = &self.inkling2 {
-            add(ik.unit_d.clone());
-            add(ik.unit_hd.clone());
-        }
-        if include_adapter && let Some(ad) = &self.adapter {
-            for a in ad.resident_arrays() {
-                add(a);
-            }
-        }
-        total
-    }
-
     /// Logical KV cache slots (`config.num_layers`, or `cache_slots()` on `inkling2_loop`).
     pub(crate) fn cache_layers(&self) -> usize {
-        if let Some(ink) = &self.inkling2 {
+        if let Some(nb) = &self.nanbeige {
+            nb.logical_layers()
+        } else if let Some(ink) = &self.inkling2 {
             ink.config.cache_slots()
         } else if let Some(ds) = &self.deepseek2 {
             ds.layers.len()
         } else if let Some(g5) = &self.glm5 {
             g5.layers.len()
+        } else if let Some(nh) = &self.nemotron_h {
+            nh.layers.len()
         } else {
             self.layers.len()
         }
     }
 
     /// An empty cache in the default (full) mode.
+    /// Whether prefill chunks must keep images whole: every model with image input (an image is
+    /// identified by its start id, which a later chunk would not see; Gemma 4 also decodes the
+    /// image block non-causally).
+    pub fn whole_images_per_forward(&self) -> bool {
+        self.media.is_some()
+    }
+
     pub fn new_cache(&self) -> KvCache {
         KvCache::new(self.cache_layers(), KvCacheConfig::default())
     }
@@ -287,7 +299,25 @@ impl LlamaModel {
     /// tokens and which reaches `context` tokens, used as `usage` says ([`crate::kvcache::estimate`];
     /// hybrids: the attention layers' rows plus the linear layers' constant-size states).
     pub fn kv_estimate(&self, prompt: usize, context: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
-        crate::linear::kv_estimate(self, prompt, context, config, usage)
+        crate::linear::kv_estimate(self, prompt, context, 0, config, usage)
+    }
+
+    /// [`LlamaModel::kv_estimate`] for a cache that reserved `reserve` tokens
+    /// ([`KvCache::reserve`](crate::kvcache::KvCache::reserve)) before its first call: no growth overlap when
+    /// `reserve >= context`. Only the stores sized by the hint count it (the K/V stores and DeepSeek / GLM MLA
+    /// latents do; Qwen4's QSA indexer and MTP stores size themselves, so a Qwen4 estimate ignores `reserve` and keeps
+    /// its growth overlap), see [`LlamaModel::reserve_kv`].
+    pub fn kv_estimate_reserved(&self, prompt: usize, context: usize, reserve: usize, config: &KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
+        crate::linear::kv_estimate(self, prompt, context, reserve, config, usage)
+    }
+
+    /// Reserve `tokens` on `cache` ([`KvCache::reserve`](crate::kvcache::KvCache::reserve)) if this model's stores
+    /// honour the hint (not Qwen4, whose indexer / pool stores size themselves); the hint [`LlamaModel::kv_estimate_reserved`]
+    /// assumes. Returns the tokens reserved (0: none).
+    pub fn reserve_kv(&self, cache: &mut KvCache, tokens: usize) -> usize {
+        let tokens = if self.qwen4.is_some() { 0 } else { tokens };
+        cache.reserve(tokens);
+        tokens
     }
 
     /// MoE routing geometry `(num_experts, top_k)` across this model's layers, or `(1, 1)` for
@@ -336,16 +366,24 @@ impl LlamaModel {
     /// `forward`, as a call of its own or as one chunk of a chunked call ([`Call`]).
     fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, call: Call) -> Result<Array> {
         let t = tokens.len();
+        // a chunk is never re-chunked (one that keeps an image whole may exceed the chunk size)
         if let Some(c) = cache.config().chunk()
             && t > c
+            && matches!(call, Call::Own)
         {
             let end = call.rope_len().unwrap_or((cache.len() + t) as u64);
             let mut ck = cache.checkpoint()?;
             let mut chunks = |cache: &mut KvCache| -> Result<Array> {
                 let mut rows = vec![];
-                for (n, part) in tokens.chunks(c).enumerate() {
+                let mut bounds = vec![0usize];
+                while let Some(&s) = bounds.last().filter(|&&s| s < t) {
+                    let e = (s + c).min(t);
+                    bounds.push(if self.whole_images_per_forward() { crate::vision::media::whole_image_end(tokens, s, e) } else { e });
+                }
+                for (s, e) in bounds.iter().zip(&bounds[1..]).map(|(&s, &e)| (s, e)) {
+                    let part = &tokens[s..e];
                     cache.begin_chunk(&mut ck, part.len())?;
-                    let last = (n + 1) * c >= t;
+                    let last = e >= t;
                     if last || !last_only {
                         let y = self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end })?;
                         let mut roots = cache.arrays();
@@ -367,7 +405,7 @@ impl LlamaModel {
             }
             return out;
         }
-        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some() || self.glm5.is_some()) && matches!(call, Call::Own);
+        let atomic = t > 1 && (self.config.hybrid.is_some() || self.qwen4.is_some() || self.inkling2.is_some() || self.glm5.is_some() || self.nemotron_h.is_some()) && matches!(call, Call::Own);
         if atomic {
             return crate::linear::atomic_call(cache, Some(t), |cache| {
                 let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
@@ -471,9 +509,7 @@ impl LlamaModel {
             Some(cache) => cache.len(),
             None => 0,
         };
-        if let Some(ad) = &self.adapter {
-            ad.check_model(self)?;
-        }
+        self.check_active_adapter()?;
         if let Some(q4) = &self.qwen4 {
             return crate::qwen4::forward_hidden(self, q4, tokens, b, cache, rope_len);
         }
@@ -486,6 +522,9 @@ impl LlamaModel {
             }
             return crate::inkling2::forward_hidden(self, ink, tokens, b, cache);
         }
+        if self.nanbeige.is_some() && self.steer.is_some() {
+            return Err(Error::Unsupported("residual steering is not supported on looped Nanbeige models".into()));
+        }
         if let Some(mu) = &self.muse {
             return crate::muse::forward_hidden(self, mu, tokens, b, cache, rope_len);
         }
@@ -493,14 +532,17 @@ impl LlamaModel {
             return crate::gemma4::forward_hidden(self, g4, tokens, b, cache, rope_len);
         }
         if let Some(ds) = &self.deepseek2 {
-            if self.steer.is_some() {
-                return Err(Error::Unsupported("residual steering is not yet supported on DeepSeek2/GLM-4.7 models".into()));
-            }
             return crate::deepseek2::forward_hidden(self, ds, tokens, b, cache, rope_len);
+        }
+        if let Some(nh) = &self.nemotron_h {
+            return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache, rope_len);
+        }
+        if let Some(go) = &self.gpt_oss {
+            return crate::gpt_oss::forward_hidden(self, go, tokens, b, cache, rope_len);
         }
         if let Some(g5) = &self.glm5 {
             if self.steer.is_some() {
-                return Err(Error::Unsupported("residual steering is not yet supported on GLM-5 models".into()));
+                return Err(Error::Unsupported(format!("residual steering is not yet supported on {} models", self.hybrid_arch_label())));
             }
             return crate::glm5::model::forward_hidden(self, g5, tokens, b, cache, rope_len);
         }
@@ -510,8 +552,9 @@ impl LlamaModel {
         let end = rope_len.unwrap_or((offset + t) as u64);
         let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
-        let mask = AttnMask::Causal { offset: off32, window: 0 };
+        let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+        let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
         let cap_steps = cache.as_deref().is_some_and(|c| c.capture_spec_steps && t > 1);
@@ -526,8 +569,10 @@ impl LlamaModel {
         let mut all_lin_lazy = true;
         steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
-        for (i, layer) in self.layers.iter().enumerate() {
-            let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
+        for i in 0..n {
+            let layer = &self.layers[i % self.layers.len()];
+            let lora_ad = self.active_adapter();
+            let lora = |m: crate::lora::Module| lora_ad.get(i, m);
             use crate::lora::Module as M;
             let h = layer.input_norm.forward(&x)?;
             let a = match &layer.mixer {
@@ -573,6 +618,10 @@ impl LlamaModel {
                 }
             };
             let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+            let q = match &q_temp {
+                Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?,
+                None => q,
+            };
             let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
             let v = heads(yv, c.num_kv_heads, &None)?;
             let o = match cache.as_deref() {
@@ -580,7 +629,7 @@ impl LlamaModel {
                 // attention whatever `attn_impl` says; flash is for cached generation
                 None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
                 Some(cache) => {
-                    let (o, kv) = cache.attend_mode(i, &q, &k, &v, scale, self.attn_impl, self.exec_mode == crate::ExecMode::Fast)?;
+                    let (o, kv) = self.attend_swa(cache, i, &q, &k, &v, scale, self.exec_mode == crate::ExecMode::Fast)?;
                     new_kv.push(Some(kv));
                     new_lin.push(None);
                     for dst in &mut spec_lin {
@@ -599,6 +648,9 @@ impl LlamaModel {
             let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;
             x = steer::hook(&self.steer, i, x, offset, end as usize)?;
+            if self.nanbeige.is_some_and(|nb| nb.norm_after(i)) {
+                x = self.norm.forward(&x)?;
+            }
         }
         if let Some(cache) = cache {
             cache.commit_spec(new_kv, new_lin, t, spec_lin);
@@ -607,120 +659,5 @@ impl LlamaModel {
             }
         }
         x.try_reshape(&[b * t, c.hidden_size])
-    }
-
-    /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or
-    /// `max_new` tokens. Calls `on_token` with each new token as soon as it is known.
-    pub fn generate_greedy(&self, prompt: &[u32], max_new: usize, stop: &[u32], mut on_token: impl FnMut(u32)) -> Result<Vec<u32>> {
-        let mut cache = self.new_cache();
-        let mut out = vec![];
-        let mut next = self.forward(prompt, &mut cache, true)?;
-        for _ in 0..max_new {
-            let tok = next.try_argmax(-1)?.to_bits()?[0];
-            out.push(tok);
-            on_token(tok);
-            if stop.contains(&tok) {
-                break;
-            }
-            next = self.forward(&[tok], &mut cache, true)?;
-        }
-        Ok(out)
-    }
-
-    /// Sampled decoding: as [`LlamaModel::generate_greedy`], but the token at step s is
-    /// `random::sample(logits_s, params, key.fold_in(s))`. With temperature 0 it equals
-    /// greedy decoding token for token. The same key gives the same tokens on every run and
-    /// on either device.
-    pub fn generate_sampled(
-        &self,
-        prompt: &[u32],
-        max_new: usize,
-        stop: &[u32],
-        params: &crate::random::SamplingParams,
-        key: crate::random::Key,
-        on_token: impl FnMut(u32),
-    ) -> Result<Vec<u32>> {
-        self.generate_sampled_in(&mut self.new_cache(), prompt, max_new, stop, params, key, on_token)
-    }
-
-    /// As [`LlamaModel::generate_sampled`], continuing `cache` (of any mode, see
-    /// [`LlamaModel::new_cache_with`]): the prompt is appended after the cached tokens.
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_sampled_in(
-        &self,
-        cache: &mut KvCache,
-        prompt: &[u32],
-        max_new: usize,
-        stop: &[u32],
-        params: &crate::random::SamplingParams,
-        key: crate::random::Key,
-        mut on_token: impl FnMut(u32),
-    ) -> Result<Vec<u32>> {
-        params.validate()?;
-        let mut out = vec![];
-        let mut next = self.forward(prompt, cache, true)?;
-        for s in 0..max_new {
-            let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-            let tok = crate::random::sample(&next, params, key.fold_in(step))?.to_bits()?[0];
-            out.push(tok);
-            on_token(tok);
-            if stop.contains(&tok) {
-                break;
-            }
-            next = self.forward(&[tok], cache, true)?;
-        }
-        Ok(out)
-    }
-
-    /// Sampled decoding with the extended `llama.cpp`-order Philox sampler chain
-    /// (`docs/FP_CONTRACT_SAMPLING_EXT.md`), starting from a fresh default [`KvCache`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_with_sampler(
-        &self,
-        prompt: &[u32],
-        max_new: usize,
-        stop: &[u32],
-        params: &crate::random::SamplerChainParams,
-        state: &mut crate::random::SamplerState,
-        key: crate::random::Key,
-        on_token: impl FnMut(u32),
-    ) -> Result<Vec<u32>> {
-        self.generate_with_sampler_in(&mut self.new_cache(), prompt, max_new, stop, params, state, key, on_token)
-    }
-
-    /// As [`LlamaModel::generate_with_sampler`], continuing `cache` and reading `[1, V]` logits
-    /// directly from unified memory after evaluating `[cache..., &next]` in one command buffer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_with_sampler_in(
-        &self,
-        cache: &mut KvCache,
-        prompt: &[u32],
-        max_new: usize,
-        stop: &[u32],
-        params: &crate::random::SamplerChainParams,
-        state: &mut crate::random::SamplerState,
-        key: crate::random::Key,
-        mut on_token: impl FnMut(u32),
-    ) -> Result<Vec<u32>> {
-        params.validate().map_err(Error::InvalidArgument)?;
-        let mut out = Vec::new();
-        let mut next = self.forward(prompt, cache, true)?;
-        for s in 0..max_new {
-            let step = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-            {
-                let mut roots = cache.arrays();
-                roots.push(&next);
-                crate::eval(&roots)?;
-            }
-            let tok = crate::random::sample_chain(&next, params, state, key.fold_in(step))?;
-            state.accept(tok);
-            out.push(tok);
-            on_token(tok);
-            if stop.contains(&tok) {
-                break;
-            }
-            next = self.forward(&[tok], cache, true)?;
-        }
-        Ok(out)
     }
 }

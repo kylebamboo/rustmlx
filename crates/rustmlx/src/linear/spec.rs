@@ -52,12 +52,18 @@ pub(crate) fn gdr_with_steps(
 /// When `capture_spec_steps` is true and a slot has `m_s > 1`, returns `m_s - 1` intermediate
 /// [`LinearState`] prefix snapshots for that slot so [`crate::kvcache::KvCache::truncate_speculative`]
 /// can rewind rejected draft tokens in O(1).
+///
+/// `lora` adapts `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a` and `out_proj` (in that
+/// order) exactly as [`super::GatedDeltaNet::forward_adapted_spec`] does: the input adapters on
+/// the batched projections, and with an `out_proj` adapter the recurrence emits the Hugging Face
+/// head order and the adapted projection reads it.
 #[allow(clippy::type_complexity)]
 pub(crate) fn gdn_batch_tokens_step(
     la: &super::GatedDeltaNet,
     h: &Array,
     slot_ranges: &[(usize, usize)],
     prev_states: &[Option<&LinearState>],
+    lora: &[Option<&crate::lora::LoraLayer>; 5],
     mm: crate::MatmulImpl,
     capture_spec_steps: bool,
 ) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>, Vec<Array>)> {
@@ -79,7 +85,7 @@ pub(crate) fn gdn_batch_tokens_step(
     let (nk, nv) = (hk * dk, hv * dv);
     let (dt, dev) = (h.dtype(), h.device());
 
-    let ys = la.proj.forward_with(h, mm)?;
+    let ys = crate::lora::adapt_all(la.proj.forward_with(h, mm)?, h, &lora[..4])?;
     let [qkv, z, bl, al] = ys.as_slice() else {
         return Err(Error::Internal("linear attention projections yield four outputs".into()));
     };
@@ -124,13 +130,19 @@ pub(crate) fn gdn_batch_tokens_step(
             st_ss.push(&st.s);
         }
         if conv_ok {
-            let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let out_tiled_hk = match lora[4] {
+                Some(_) => 0,
+                None => la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0),
+            };
             let (post, next_states, all_steps, lazy_keep) = super::batch_t1::forward_batch_mt(
                 &st_convs, &st_ss, slot_ranges, qkv, &la.conv_w, bl, al, &la.dt_bias, &la.neg_a,
                 &la.norm_w, z, hk, hv, dk, dv, kk, out_tiled_hk, la.sigmoid_gate, la.eps,
                 capture_spec_steps,
             )?;
-            let out = la.out.forward_with(&post, mm)?;
+            let out = match lora[4] {
+                Some(_) => la.out_adapted(&post, 1, m_tot, lora[4], mm)?,
+                None => la.out.forward_with(&post, mm)?,
+            };
             return Ok((out, next_states, all_steps, lazy_keep));
         }
     }
@@ -172,7 +184,10 @@ pub(crate) fn gdn_batch_tokens_step(
             && dk <= 256
             && kk >= 1
         {
-            let out_tiled_hk = la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let out_tiled_hk = match lora[4] {
+                Some(_) => 0,
+                None => la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0),
+            };
             let (post_s, conv_next, s1, steps, keep_s) = super::fused_t1::forward_t1_fused(
                 &st.conv,
                 &qkv_s,
@@ -234,7 +249,7 @@ pub(crate) fn gdn_batch_tokens_step(
         let zf = z_s.try_reshape(&[1, t, hv, dv])?.try_astype(Dtype::F32)?;
         let gate = if la.sigmoid_gate { super::sigmoid_f32(&zf)? } else { super::silu_f32(&zf)? };
         let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
-        let gt = match la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
+        let gt = match la.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k) && lora[4].is_none()) {
             Some(hk_t) => g
                 .try_reshape(&[1, t, hk_t, hv / hk_t, dv])?
                 .try_transpose(&[0, 1, 3, 2, 4])?
@@ -247,7 +262,10 @@ pub(crate) fn gdn_batch_tokens_step(
     }
     let post_refs: Vec<&Array> = posts.iter().collect();
     let post = Array::try_concatenate(&post_refs, 1)?;
-    let out = la.out.forward_with(&post, mm)?;
+    let out = match lora[4] {
+        Some(_) => la.out_adapted(&post, 1, m_tot, lora[4], mm)?,
+        None => la.out.forward_with(&post, mm)?,
+    };
     Ok((out, next_states, all_steps, fallback_lazy))
 }
 
@@ -258,10 +276,11 @@ impl super::GatedDeltaNet {
         h: &Array,
         slot_ranges: &[(usize, usize)],
         prev_states: &[Option<&LinearState>],
+        lora: &[Option<&crate::lora::LoraLayer>; 5],
         mm: crate::MatmulImpl,
         capture_spec_steps: bool,
     ) -> Result<(Array, Vec<LinearState>, Vec<Vec<LinearState>>, Vec<Array>)> {
-        gdn_batch_tokens_step(self, h, slot_ranges, prev_states, mm, capture_spec_steps)
+        gdn_batch_tokens_step(self, h, slot_ranges, prev_states, lora, mm, capture_spec_steps)
     }
 }
 

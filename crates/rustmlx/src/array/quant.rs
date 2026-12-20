@@ -112,7 +112,10 @@ impl Array {
         self.require_float("gguf_matmul_t")?;
         let nd = self.ndim();
         let n = qs.shape().first().copied().unwrap_or(0);
-        let k = qs.shape().get(1).copied().unwrap_or(0).checked_mul(fmt.per_word()).ok_or_else(|| invalid("gguf_matmul_t K overflow".into()))?;
+        let k = fmt.k_of_qs_row(qs.shape().get(1).copied().unwrap_or(0)).ok_or_else(|| invalid(format!("gguf_matmul_t: {fmt:?} qs {:?} is not a whole number of blocks per row", qs.shape())))?;
+        if fmt.interleaved() && (qs.ptr_id() != meta.ptr_id() || qs.offset() != meta.offset() || qs.shape() != meta.shape()) {
+            return Err(invalid(format!("gguf_matmul_t: interleaved {fmt:?} binds one array as qs and meta, got qs {:?} and meta {:?}", qs.shape(), meta.shape())));
+        }
         if nd < 2 || qs.ndim() != 2 || meta.ndim() != 2 || self.shape()[nd - 1] != n || qs.device() != self.device() || meta.device() != self.device() {
             return Err(invalid(format!("gguf_matmul_t: g {:?} vs planes qs {:?} meta {:?}", self.shape(), qs.shape(), meta.shape())));
         }

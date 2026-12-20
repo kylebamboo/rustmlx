@@ -1,0 +1,114 @@
+{#- Synthetic stand-in for the Nanbeige4.3 chat template, written for this repository in its own words:
+    the same constructs (ChatML turns, a content macro, a reversed scan for the last real user turn, think
+    blocks split out of the content, XML tool calls, merged tool-response turns, defined-ness tests). -#}
+{%- macro text_of(c) -%}
+    {%- if c is string -%}
+        {{- c -}}
+    {%- elif c is iterable and c is not mapping -%}
+        {%- for part in c -%}
+            {%- if part is mapping and part.type == 'text' -%}
+                {{- part.text -}}
+            {%- elif part is string -%}
+                {{- part -}}
+            {%- elif part is mapping and part.type in ['image', 'image_url', 'audio'] -%}
+                {{- '[no ' ~ (part.type | replace('_url', '')) ~ ' input]' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- c -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set call_style = call_style if call_style is defined else 'xml' -%}
+{%- if tools -%}
+    {{- '<|im_start|>system\n' -}}
+    {%- if messages|length > 0 and messages[0].get('role', '') == 'system' -%}
+        {{- text_of(messages[0].content) + '\n\n' -}}
+    {%- else -%}
+        {{- 'Use the tools when they help.\n' -}}
+    {%- endif -%}
+    {{- '# Tools\n<tools>' -}}
+    {%- for tool in tools -%}
+        {{- '\n' ~ (tool | tojson) -}}
+    {%- endfor -%}
+    {%- if call_style == 'json' -%}
+        {{- '\n</tools>\nAnswer with <tool_call>{"name": ..., "arguments": {...}}</tool_call>.<|im_end|>\n' -}}
+    {%- else -%}
+        {{- '\n</tools>\nAnswer with:\n<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call><|im_end|>\n' -}}
+    {%- endif -%}
+{%- elif messages|length > 0 and messages[0].get('role', '') == 'system' -%}
+    {{- '<|im_start|>system\n' + text_of(messages[0].content) + '<|im_end|>\n' -}}
+{%- else -%}
+    {{- '<|im_start|>system\nYou are an assistant.<|im_end|>\n' -}}
+{%- endif -%}
+{%- set ns = namespace(scanning=true, last_user=messages|length - 1) -%}
+{%- for message in messages[::-1] -%}
+    {%- set idx = (messages|length - 1) - loop.index0 -%}
+    {%- if ns.scanning and message.get('role', '') == 'user' and not (text_of(message.content).startswith('<tool_response>') and text_of(message.content).endswith('</tool_response>')) -%}
+        {%- set ns.scanning = false -%}
+        {%- set ns.last_user = idx -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+    {%- set content = text_of(message.content) -%}
+    {%- if message.get('role', '') == 'system' -%}
+        {%- if not loop.first -%}
+            {{- raise_exception('System message must be at the beginning.') -}}
+        {%- endif -%}
+    {%- elif message.get('role', '') == 'assistant' -%}
+        {%- set thought = '' -%}
+        {%- if message.reasoning_content is string -%}
+            {%- set thought = message.reasoning_content -%}
+        {%- elif '</think>' in content -%}
+            {%- set thought = content.split('</think>', 1)[0].rsplit('<think>', 1)[-1].strip('\n') -%}
+            {%- set content = content.rsplit('</think>', 1)[-1].strip('\n') -%}
+        {%- endif -%}
+        {%- set content = content|trim -%}
+        {%- set thought = thought|trim -%}
+        {%- if (keep_thinking is defined and keep_thinking is false) and loop.index0 < ns.last_user -%}
+            {{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' + content -}}
+        {%- else -%}
+            {{- '<|im_start|>assistant\n<think>\n' + thought + '\n</think>\n\n' + content -}}
+        {%- endif -%}
+        {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping -%}
+            {%- for call in message.tool_calls -%}
+                {%- if call.function is defined -%}
+                    {%- set call = call.function -%}
+                {%- endif -%}
+                {%- if call_style == 'json' -%}
+                    {{- ('\n' if (loop.first and content) or not loop.first else '') + '<tool_call>\n{"name": "' + call.name + '", "arguments": ' -}}
+                    {{- call.arguments if call.arguments is string else call.arguments | tojson -}}
+                    {{- '}\n</tool_call>' -}}
+                {%- else -%}
+                    {{- ('\n\n' if loop.first and content|trim else '\n' if not loop.first else '') + '<tool_call>\n<function=' + call.name + '>\n' -}}
+                    {%- if call.arguments is defined -%}
+                        {%- for key, value in call.arguments|items -%}
+                            {{- '<parameter=' + key + '>\n' -}}
+                            {{- (value | string if value is string else value | tojson | safe) -}}
+                            {{- '\n</parameter>\n' -}}
+                        {%- endfor -%}
+                    {%- endif -%}
+                    {{- '</function>\n</tool_call>' -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message.get('role', '') == 'tool' -%}
+        {%- if loop.previtem and loop.previtem.get('role', '') != 'tool' -%}
+            {{- '<|im_start|>user' -}}
+        {%- endif -%}
+        {{- '\n<tool_response>\n' + content + '\n</tool_response>' -}}
+        {%- if loop.last or loop.nextitem.get('role', '') != 'tool' -%}
+            {{- '<|im_end|>\n' -}}
+        {%- endif -%}
+    {%- elif message.get('role', '') != '' -%}
+        {{- '<|im_start|>' + message.get('role', '') + '\n' + content + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking is defined and enable_thinking is false -%}
+        {{- '<think>\n\n</think>\n\n' -}}
+    {%- else -%}
+        {{- '<think>\n' -}}
+    {%- endif -%}
+{%- endif -%}

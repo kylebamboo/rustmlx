@@ -1,11 +1,15 @@
 # Plan: operators, fusion, autodiff, KV quantisation, paged attention
 
+> **Archived design record.** This page keeps the original plan and decisions, with "done" notes
+> added over time; several draft statements below are superseded (some are marked). For the current
+> state see [ROADMAP.md](ROADMAP.md) and the [README](../README.md).
+
 Status: A1, A2 and A3 sampling done. A3: Philox-4x32-10 keys/bits/uniform, Gumbel-max `categorical`, `argsort`/`argsort_ranks`/`sort`, `gather_last`, sequential `cumsum`, `random::sample` (temperature, top-k, top-p) and `LlamaModel::generate_sampled`; exit test A passes (seeded sampling identical on GPU and CPU and across runs, tests/model.rs). Still open in A3: `normal`, `pad`, general `gather`/`scatter`, RoPE scaling. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Reordered by measurement: C (autodiff) before B (fusion). On an idle GPU a small dependent dispatch costs 5.6 us (4.4 us GPU); decode's fusible patterns (residual add + RMSNorm, q/k-norm + RoPE) would save about 4 dispatches per layer, roughly 0.8 ms of a 20 ms token (~4%). Fusion pays where graphs are long chains of small ops, i.e. training (backward and optimizer), so B's codegen is designed and measured against C's graphs. C done: vjp/grad/value_and_grad with rules for every primitive; SGD and AdamW (`rustmlx::optim`). Exit test C passes: a small decoder trained 50 AdamW steps (loss 7.97 -> 0.0064) has bit-identical parameters on GPU and CPU and across runs (tests/train.rs). Next: fine-tuning `LlamaModel` (parameter access, LoRA over frozen quantised weights), then B (fusion) against these graphs.
 
 Originally a draft for discussion. It sits between the current state (decode at 50 tok/s short /
-28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6.
+28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6 (now in [roadmap-history.md](roadmap-history.md#phases-26)).
 
-Priority: the four "very important" capabilities in `docs/ROADMAP.md` come first: quant
+Priority: the four "very important" capabilities ([roadmap-history.md](roadmap-history.md#from-exact-runtime-to-practical-alternative); all done) came first: quant
 compatibility (GGUF), LoRA/QLoRA training, long context, and decode speed vs llama.cpp. Items below
 serve them: E and D feed long context; C feeds LoRA.
 
@@ -15,7 +19,8 @@ The README becomes a landing page; usage moves to focused guides, one source of 
 - `README.md`: one paragraph on what rustmlx is (a bit-exact Metal runtime), a 30-second install
   plus a hello-inference snippet, supported models and formats (Qwen/Llama dense, Qwen MoE, GGUF
   Q8_0/Q4_K/Q6_K/Q4_K_M, MLX 4/8-bit), links to the guides, and a pointer to FP_CONTRACT.md. No
-  full flag lists, hyperparameter tables, troubleshooting or contract details.
+  full flag lists, hyperparameter tables, troubleshooting or contract details. (Later the README
+  gained a task-to-command table; the full flag lists live in [CLI_REFERENCE.md](CLI_REFERENCE.md).)
 - `docs/inference.md`: loading safetensors and GGUF, greedy and sampled generation, flags, memory
   (the pool cap, `device_info`), troubleshooting (unsupported quant types, the first-use compile).
 - `docs/lora.md`: training a LoRA/QLoRA adapter, choosing r and alpha, rsLoRA, PEFT export,
@@ -32,7 +37,7 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   engineering rules and checks, moved out of the README). Loading a PEFT adapter is
   `generate --adapter`, so it has no separate example.
 
-## Decided contract changes for quantised matmul (1 and 2 done; 3 done as an opt-in mode; 4 next)
+## Decided contract changes for quantised matmul (all done; 3 and 4 as opt-in modes)
 
 Taken to reach the llama.cpp speed target, all still GPU == CPU exact (T2); only the definition of
 the bits moves, with the reference updated in lock-step and FP_CONTRACT written before code:
@@ -49,7 +54,7 @@ the bits moves, with the reference updated in lock-step and FP_CONTRACT written 
    size and order, owned exp), itself GPU == CPU exact. A different numerical model from the default
    attention, which stays the default and unchanged. Done (FP_CONTRACT "Flash attention").
 
-Order: 1, 2 and 3 are done; next is decision 4, the opt-in f32-residual mode.
+Order: 1, 2 and 3 are done; decision 4, the opt-in f32-residual mode, followed (done, see "Next").
 
 4. **Opt-in "f32 residual stream, half-precision matmul operands" mode for F16/BF16 GGUF files**
    (decided; next: split-K and flash attention have landed). The residual stream, norms and attention stay f32; only the values
@@ -64,7 +69,7 @@ Order: 1, 2 and 3 are done; next is decision 4, the opt-in f32-residual mode.
 S = 256 (`reference::linalg::QSEG`), each chain from +0, a sequential left fold in segment order,
 one rounding to the activation dtype; identical for decode (matrix-vector, one lane per (column,
 segment)) and prefill (tiled, a running total folded at every segment boundary) and for the MoE
-gathered kernels. Measured in ROADMAP "Performance analysis" (split-K round). The x-gradient
+gathered kernels. Measured in PERFORMANCE.md "Performance analysis" (split-K round). The x-gradient
 through quantised layers is unchanged (`g @ dequantize(W)`, the stored weights rounded to x's
 dtype): an option for later is the f32 weights there too.
 
@@ -79,8 +84,9 @@ dtype): an option for later is the f32 weights there too.
   and the model-card keys as `convert_hf_to_gguf.py` derives them (`hf_to_gguf::metadata`; a model
   card whose relevant keys use YAML outside our subset is refused). Still open: Llama checkpoints
   must declare `PreTrainedTokenizerFast`.
-- Quantiser: no per-expert imatrix entries, no Q5_K -> Q5_1 fallback. The imatrix collector
-  (future) and encoder speed (deferred) are in ROADMAP.md, "Quantiser".
+- Quantiser (superseded, all now done): per-expert imatrix entries (one `counts` per expert
+  matrix, `rustmlx::imatrix`), the Q5_K -> Q5_1 fallback (`gguf_quantize/plan.rs`), the native
+  `rustmlx imatrix` collector, and row-parallel `--threads` ([roadmap-history-capabilities.md](roadmap-history-capabilities.md#gguf-item-1-file-config-tokenizer-quantised-types-quantiser)).
 
 ## Precision & Dual-Mode Execution Policy
 
@@ -242,7 +248,7 @@ Status: done as designed (group 64 pinned, 32 allowed; one packed u32 row per (t
 values and parameters). Measured against the design's expectation: decode attention turned out
 latency-bound (sequential P·V chains), not bandwidth-bound, so 8-bit saves 47% of KV memory but
 does not speed attention up (15-25% slower decode). Quality gate numbers, the sliding window with
-sinks and chunked prefill: ROADMAP "Long context".
+sinks and chunked prefill: [roadmap-history-capabilities.md](roadmap-history-capabilities.md#long-context-item-3).
 - **Definition:** on write, each (token, KV head) row of `head_dim` is quantised in groups (32 or
   64; 8-bit, later 4-bit) with MLX's affine scheme, computed on the GPU with the same ops as
   `reference::quant::quantize`: exact min/max selection, then `div`, `rint`, clamp. Attention is
@@ -295,7 +301,9 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    (needs only the x-gradient through `QMatmul`)?
 4. **Batching API.** Decided (2026-12-11): multi-sequence serving is **not** a goal for now. E
    (paged attention, continuous batching, defragmentation) is deferred until serving is explicitly
-   in scope; the single-sequence KV cache is sufficient (docs/COMPACTION.md).
+   in scope; the single-sequence KV cache is sufficient (docs/COMPACTION.md). *Superseded:*
+   `rustmlx serve` now does multi-slot `B > 1` batched decode over per-slot caches with a CoW radix
+   prefix cache; the block-table pool (`kvcache::PagedKvPool`) exists but serve does not use it yet.
 
 ## Next (decided 2026-12-11)
 1. GGUF MoE (loader mapping + gathered GGUF kernels), with Qwen3.5 GGUF loading.
@@ -305,7 +313,8 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    for `rustmlx bf16 vs HF f32` vs `5.42e-4` for `HF bf16 chunked` and `5.14e-4` for `HF bf16 recurrent`;
    the ~4x higher token-0 KL `~2.0e-3` occurs in HF's own `bf16` run as well, and `KL_rest` for `t >= 1`
    is `4.97e-4` vs `4.88e-4`). Both sit at equal `bf16` rounding radius from `f32`; no code change needed.
-4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one.
+4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one. (Later done: all of
+   them load; `NVFP4` is still refused.)
 5. Performance tidy-ups (Q6_K matvec, MoE routing fusion) only after profiling shows them.
    Follow-up (16-bit KV store, **done**): `f16` flash decode slowdown traced to 16-element K/V load
    batches + per-element predicated `half -> float` Phase 3 loads crossing a register-occupancy
@@ -384,7 +393,7 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     keeps attention-only as the PEFT-interoperable MoE default; `--targets` adds `experts` and
     `attn+experts`. Verified GPU == CPU == rerun on dense, MLX 4-bit, and GGUF Q8_0 MoE models with
     dropout, batching, accumulation, `modules_to_save` norms, save/load round-trips, host-oracle
-    and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustmlx/tests/moe_lora.rs`).
+    and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustmlx/tests/moe_lora/`).
 - **Model support matrix additions:**
   - `DeepSeek-R1-Distill-Qwen (7B/14B)` — LoRA, QLoRA, full fine-tune, export.
   - `Qwen35-MoE GGUF` (`qwen35moe`, single-file and multi-shard `*-00001-of-0000N.gguf`, `qwen35`/`qwen4` GGUF pre-tokenizer) — supported (inference, LoRA/QLoRA, `SparseMoe` + packed expert LoRA).

@@ -66,6 +66,23 @@ fn dir_transpose_matmul(dir: &Array, lin: &Linear) -> Result<Array> {
     out.try_contiguous()
 }
 
+/// The architecture checks of [`to_rank1_lora`], with no forward and no bundle: `Unsupported`,
+/// naming the architecture, where the export is refused, so a caller (the `abliterate --mode lora`
+/// CLI) can refuse before probing or [`super::auto_select`] sweeps.
+pub fn check_rank1_lora_supported(model: &LlamaModel) -> Result<()> {
+    if let Some(arch) = model.adapter_unsupported_arch() {
+        return Err(Error::Unsupported(format!(
+            "to_rank1_lora is not supported on {arch} models (their forward refuses LoRA adapters, so the exported adapter could not be applied)"
+        )));
+    }
+    if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
+        return Err(Error::Unsupported(
+            "to_rank1_lora is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Construct a reversible, PEFT-compatible rank-`k` (`k >= 1`) [`LoraAdapter`] implementing
 /// `W + (-alpha * U)(U^T W) = W - alpha * U (U^T W)` on `model`.
 ///
@@ -87,11 +104,7 @@ pub fn to_rank1_lora(
     if !cfg.include_attn_out && !cfg.include_mlp_down {
         return Err(inv("to_rank1_lora requires at least one of include_attn_out or include_mlp_down"));
     }
-    if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
-        return Err(Error::Unsupported(
-            "to_rank1_lora is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
-        ));
-    }
+    check_rank1_lora_supported(model)?;
     if bundle.hidden_size != model.config.hidden_size {
         return Err(inv(format!(
             "DirectionBundle hidden_size {} != model hidden_size {}",
@@ -155,7 +168,7 @@ pub fn to_rank1_lora(
     let d = model.config.hidden_size;
     let neg_alpha = Array::scalar(-cfg.alpha, model.device)?;
     let mut params = Vec::new();
-    for i in 0..model.layers.len() {
+    for (i, layer) in model.layers.iter().enumerate() {
         let Some(dir) = dir_map.get(&i) else {
             continue;
         };
@@ -164,7 +177,7 @@ pub fn to_rank1_lora(
             if adapter.get(i, m).is_none() {
                 continue;
             }
-            let lin = match (m, &model.layers[i].mixer, &model.layers[i].mlp) {
+            let lin = match (m, &layer.mixer, &layer.mlp) {
                 (Module::O, Mixer::Attention(a), _) => &a.o,
                 (Module::OutProj, Mixer::Linear(la), _) => {
                     if la.out_tiled.is_some() {

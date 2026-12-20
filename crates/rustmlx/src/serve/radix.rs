@@ -6,18 +6,17 @@
 //!   prompt, explicit `cache_control` / `cache_prefix_tokens` boundary, or learned LCP prefix, it
 //!   publishes a CoW handle so any other slot (even concurrently!) can adopt the longest matching
 //!   prefix in `O(layers)` without copying KV bytes or re-prefilling.
-//! - [`propose_prompt_lookup`] scans the slot's token history (`cached_tokens`) from most-recent to
-//!   oldest for an N-gram suffix match (`N = 4` down to `2`) and proposes up to `MAX_DRAFT_TOKENS`
-//!   (`3`) draft tokens, verified in a single `M = K + 1 <= 4` `model.forward` pass (`matvec4` /
-//!   `qmatvec`, ~1.22x the cost of `M = 1`) with 100% lossless rollback on rejection.
+//! - [`step_slot`] runs single-slot decode, delegating draft-model / n-gram speculation to
+//!   `spec::single_slot_step` (lossless verification, O(1) KV rollback on rejection).
 
 use super::chat::TokenStreamDecoder;
 use super::engine::{GenerationJob, JobEvent};
+use super::tools::opener::{CallOpener, TokenText, route_answer};
 use super::tools::{ToolCallDelta, ToolStreamParser};
 use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
 use crate::nn::{KvCache, LlamaModel};
-use crate::qwen4::{MtpRequestStats, Qwen4MtpState};
+use crate::mtp::{MtpRequestStats, MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32_in_place};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Error, Result};
@@ -82,17 +81,33 @@ pub(super) struct ActiveJob {
     pub(super) emitted_answer: String,
     pub(super) grammar_session: Option<GrammarSession>,
     pub(super) tool_parser: ToolStreamParser,
+    /// Where tool calls open (arms the lazy tool grammar, gates the parser); `None` without tools.
+    pub(super) call_opener: Option<CallOpener>,
+    pub(super) enqueued_at: Instant,
     pub(super) started_at: Instant,
     pub(super) prefill_done_at: Option<Instant>,
+    pub(super) first_token_at: Option<Instant>,
     pub(super) pld_miss: bool,
     pub(super) mtp_stats: MtpRequestStats,
+    pub(super) spec_stats: super::spec::SpecRequestStats,
+}
+
+impl ActiveJob {
+    /// Whether the grammar is masking this slot now. A lazy `auto` tool grammar stays dormant
+    /// until its call-open token, and a dormant one must not cost the slot GPU batch sampling,
+    /// batched MTP depth or stochastic drafting.
+    pub(super) fn grammar_engaged(&self) -> bool {
+        self.grammar_session.as_ref().is_some_and(GrammarSession::is_active)
+    }
 }
 
 pub(super) struct EngineSlot {
     pub(super) id: usize,
     pub(super) cache: KvCache,
-    pub(super) mtp_state: Option<Qwen4MtpState>,
+    pub(super) mtp_state: Option<MtpState>,
     pub(super) mtp_last_hc: Option<Array>,
+    /// Per-slot `--draft-model` KV state (`None` without a draft model).
+    pub(super) draft: Option<super::spec::SlotDraftState>,
     pub(super) cached_tokens: Vec<u32>,
     pub(super) system_anchor: Option<PrefixAnchor>,
     pub(super) shared_anchor: Option<PrefixAnchor>,
@@ -100,16 +115,22 @@ pub(super) struct EngineSlot {
     pub(super) prompt_anchor: Option<PrefixAnchor>,
     pub(super) last_used: u64,
     pub(super) active: Option<ActiveJob>,
+    /// Set by a context shift (`--context-shift`): only the first `n` cached rows still match a
+    /// fresh prefill of `cached_tokens`; the slot is cut back to them before any reuse.
+    pub(super) shifted_keep: Option<usize>,
+    /// Adapter set of the KV held by `cache` (and of the active job's forwards).
+    pub(super) lora: super::lora_set::SlotLora,
 }
 
 pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+mod mtp_step;
 mod reuse;
 pub(super) use reuse::{
     apply_reuse_plan, import_radix_hit_into_slot, late_bind_radix_prefix, peer_prefix_lcp,
-    plan_slot_reuse, select_idle_slot,
+    plan_slot_reuse, resume_mtp, select_idle_slot,
 };
 
 pub(super) fn next_prefill_end(
@@ -138,18 +159,20 @@ pub(super) fn publish_completed_anchors(
     enabled: bool,
     clock: u64,
 ) {
-    if !enabled {
+    if !enabled || slot.shifted_keep.is_some() {
         return;
     }
-    let mtp_at = |n: usize, lhc: Option<&Array>| -> Option<(Qwen4MtpState, Array)> {
-        let (ms, hc) = (slot.mtp_state.as_ref()?, lhc?);
+    // The MTP state cut to `n` tokens, with the hidden state at `n - 1` when the anchor kept it
+    // (otherwise a hit re-derives it, see `resume_mtp`).
+    let mtp_at = |n: usize, lhc: Option<&Array>| -> Option<(MtpState, Option<Array>)> {
+        let ms = slot.mtp_state.as_ref()?;
         if n == 0 || ms.len() < n - 1 {
             return None;
         }
         let mut ms_sub = ms.clone();
         ms_sub.truncate(n - 1);
         crate::eval(&ms_sub.arrays()).ok()?;
-        Some((ms_sub, hc.clone()))
+        Some((ms_sub, lhc.cloned()))
     };
     let mut published_any = false;
     for anch in [&slot.body_anchor, &slot.prompt_anchor].into_iter().flatten() {
@@ -164,6 +187,7 @@ pub(super) fn publish_completed_anchors(
                 shared,
                 mtp_at(n, anch.mtp_last_hc.as_ref()),
                 clock,
+                &slot.lora.key,
             );
             published_any = true;
         }
@@ -173,7 +197,7 @@ pub(super) fn publish_completed_anchors(
         if n >= MIN_LEARNED_PREFIX_TOKENS
             && let Ok(shared) = slot.cache.export_shared_stateless_at(n)
         {
-            radix.insert(slot.cached_tokens[..n].to_vec(), shared, None, clock);
+            radix.insert(slot.cached_tokens[..n].to_vec(), shared, mtp_at(n, None), clock, &slot.lora.key);
         }
     }
 }
@@ -185,13 +209,31 @@ pub(super) fn sample_one(
     grammar: Option<(&mut GrammarSession, &VocabByteTrie)>,
     seed: u64,
     step: usize,
+    ext: &mut super::logprobs::SampleExt,
 ) -> Result<u32> {
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
     let key = Key::new(seed).fold_in(s32);
+    let biased = ext.biased(logits)?;
+    let logits = biased.as_ref().unwrap_or(logits);
+    let tok = sample_core(logits, params, sampler, grammar, key, ext)?;
+    ext.record(tok);
+    Ok(tok)
+}
+
+fn sample_core(
+    logits: &Array,
+    params: &SamplerChainParams,
+    sampler: &mut SamplerState,
+    grammar: Option<(&mut GrammarSession, &VocabByteTrie)>,
+    key: Key,
+    ext: &mut super::logprobs::SampleExt,
+) -> Result<u32> {
     if let Some((gs, trie)) = grammar {
         let vocab = logits.size();
         let mut need_dense = false;
-        match gs.mask_evaluated_row(logits, trie)? {
+        let step = gs.mask_evaluated_row(logits, trie)?;
+        ext.capture_mask(&step);
+        match step {
             HostMaskStep::Forced(only_tok) => {
                 if params.mirostat == 2 {
                     sampler.mirostat_mu = reference::ops::add(
@@ -216,11 +258,12 @@ pub(super) fn sample_one(
             return sample_chain_f32_in_place(gs.materialize_sparse_into_dense(vocab), params, sampler, key);
         }
     }
+    ext.capture_logits(logits)?;
     sample_chain(logits, params, sampler, key)
 }
 
-pub(super) fn flush_pending_mtp(mtp_state: Option<&Qwen4MtpState>, mtp_last_hc: Option<&Array>) -> Result<()> {
-    let mut roots: Vec<&Array> = mtp_state.map_or_else(Vec::new, Qwen4MtpState::arrays);
+pub(super) fn flush_pending_mtp(mtp_state: Option<&MtpState>, mtp_last_hc: Option<&Array>) -> Result<()> {
+    let mut roots: Vec<&Array> = mtp_state.map_or_else(Vec::new, MtpState::arrays);
     if let Some(h) = mtp_last_hc {
         roots.push(h);
     }
@@ -235,11 +278,12 @@ fn send_delta(
     reasoning: String,
     content: String,
     tool_calls: Vec<ToolCallDelta>,
+    logprobs: Vec<super::logprobs::TokenLogprob>,
 ) -> bool {
-    if reasoning.is_empty() && content.is_empty() && tool_calls.is_empty() {
+    if reasoning.is_empty() && content.is_empty() && tool_calls.is_empty() && logprobs.is_empty() {
         return true;
     }
-    tx.send(JobEvent::Delta { reasoning, content, tool_calls }).is_ok()
+    tx.send(JobEvent::Delta { reasoning, content, tool_calls, logprobs }).is_ok()
 }
 
 /// Emit one verified token through `act.decoder`, `act.grammar_session`, `act.tool_parser`, and
@@ -254,12 +298,17 @@ pub(super) fn emit_verified_token(
     sampled: u32,
 ) -> Result<bool> {
     act.sampler.accept(sampled);
+    let unseen = act.grammar_session.as_ref().is_some_and(|gs| !gs.is_active());
     if let (Some(gs), Some(trie)) = (act.grammar_session.as_mut(), vocab_trie) {
         gs.accept_token(trie, sampled)?;
     }
     let out = act.decoder.push_token(tok, stop_ids, sampled)?;
+    let lps = act.job.ext.take_for_emit(sampled, out.stopped_by_token);
     if !out.stopped_by_token {
         act.completion_tokens += 1;
+        if act.first_token_at.is_none() {
+            act.first_token_at = Some(Instant::now());
+        }
     }
     if !out.content_delta.is_empty() {
         act.emitted_answer.push_str(&out.content_delta);
@@ -267,14 +316,32 @@ pub(super) fn emit_verified_token(
     if let Some(gs) = act.grammar_session.as_mut() {
         gs.update_channel_gate(act.decoder.answer_preamble_allowlist(tok), &act.emitted_answer);
     }
-    let (vis_content, mut tc_deltas) = act.tool_parser.push(&out.content_delta);
-    if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas.split_off(0)) {
+    if act.decoder.take_block_boundary() {
+        act.tool_parser.start_block();
+    }
+    // The call-open detector sees every token's own text, thoughts included.
+    let piece = match act.call_opener {
+        Some(_) => tok.token_piece_bytes(sampled, false)?,
+        None => Vec::new(),
+    };
+    let message_end = act.decoder.take_tool_message_end();
+    let step = TokenText {
+        sampled: Some(sampled),
+        piece: &piece,
+        reasoning: &out.reasoning_delta,
+        content: &out.content_delta,
+        unseen,
+        message_end,
+    };
+    let (vis_content, mut tc_deltas) =
+        route_answer(act.call_opener.as_mut(), act.grammar_session.as_mut(), &mut act.tool_parser, step);
+    if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas.split_off(0), lps) {
         act.job.cancelled.store(true, Ordering::Relaxed);
         return Ok(true);
     }
     if out.stopped {
         let (tail_c, tail_tc) = act.tool_parser.finish();
-        let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc);
+        let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc, Vec::new());
         let reason = if act.tool_parser.has_tool_calls() {
             "tool_calls"
         } else {
@@ -291,16 +358,19 @@ pub(super) fn emit_verified_token(
     }
     if act.completion_tokens >= act.job.max_new {
         let (rf, cf) = act.decoder.finish_on_length(tok)?;
-        let (vis_cf, mut tc_f) = act.tool_parser.push(&cf);
+        let (vis_cf, mut tc_f) = route_answer(
+            act.call_opener.as_mut(),
+            None,
+            &mut act.tool_parser,
+            TokenText { reasoning: &rf, content: &cf, ..TokenText::default() },
+        );
         let (tail_c, tail_tc) = act.tool_parser.finish();
         tc_f.extend(tail_tc);
         let combined_c = format!("{vis_cf}{tail_c}");
-        let _ = send_delta(&act.job.tx, rf, combined_c, tc_f);
-        let reason = if act.tool_parser.has_tool_calls() {
-            "tool_calls"
-        } else {
-            "length"
-        };
+        let _ = send_delta(&act.job.tx, rf, combined_c, tc_f, Vec::new());
+        // A turn cut by the token budget reports `length` even when calls were parsed: the last
+        // call may be truncated.
+        let reason = "length";
         let _ = act.job.tx.send(JobEvent::Done {
             finish_reason: reason,
             prompt_tokens: prompt_len,
@@ -326,19 +396,18 @@ pub(super) fn step_slot(
     allow_prefix_reuse: bool,
     allow_spec_lookup: bool,
     mtp_draft_k: usize,
+    spec: &super::spec::SpecCtx<'_>,
     radix: &mut RadixPrefixCache,
     clock: u64,
     slot: &mut EngineSlot,
     act: &mut ActiveJob,
 ) -> Result<bool> {
-    let q4_mtp = model
-        .qwen4
-        .as_deref()
-        .and_then(|q| q.mtp.as_deref())
+    let mtp_head = model
+        .mtp_head()
         .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
-        reuse::late_bind_radix_prefix(radix, clock, slot, act, allow_prefix_reuse);
+        reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse);
         let end = next_prefill_end(
             act.prefill_pos,
             prefill_chunk,
@@ -350,11 +419,12 @@ pub(super) fn step_slot(
                 act.prompt_anchor_at,
             ],
         );
+        let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
         let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
         let logits = model.forward(chunk, &mut slot.cache, true)?;
         let ch_hc = slot.cache.qwen4_last_res_hc.take();
         let new_last_hc =
-            super::batch_prefill::advance_prefill_mtp(model, q4_mtp, slot, act.prefill_pos, chunk, ch_hc)?;
+            super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?;
         {
             let mut roots = slot.cache.arrays();
             if let Some(ms) = slot.mtp_state.as_ref() {
@@ -400,7 +470,7 @@ pub(super) fn step_slot(
             (Some(gs), Some(tr)) => Some((gs, tr)),
             _ => None,
         };
-        let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?;
+        let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?;
         if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s)? {
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
             return Ok(true);
@@ -439,7 +509,7 @@ pub(super) fn step_slot(
             }
             let next = model.forward(&batch_in, &mut slot.cache, true)?;
             let ff_last_hc = match (
-                q4_mtp,
+                mtp_head,
                 slot.mtp_state.as_mut(),
                 slot.mtp_last_hc.as_ref(),
                 slot.cache.qwen4_last_res_hc.take(),
@@ -474,163 +544,31 @@ pub(super) fn step_slot(
         }
     }
 
-    // Rank 9 Qwen4 `blk.40` NextN/MTP Lossless `0-ULP` Speculative Verification (`K = 3`, `M = 4`,
-    // `docs/FP_CONTRACT_QWEN4.md` §5):
+    // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
     if allow_spec_lookup
-        && rem_budget > 0
-        && let (Some(mtp), Some(ms), Some(prev_hc)) =
-            (q4_mtp, slot.mtp_state.as_mut(), slot.mtp_last_hc.clone())
-        && ms.len() + 1 == slot.cached_tokens.len()
-        && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k.min(3))
+        && let Some(done) = mtp_step::mtp_verify_step(
+            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_head, rem_budget, slot, act, sampled,
+        )?
     {
-        let kd = mtp_draft_k.min(3).min(rem_budget);
-        let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
-        let g_draft = g_probe.as_mut().zip(vocab_trie);
-        let draft =
-            mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft)?;
-        if draft.is_empty() {
-            let next = model.forward(&[sampled], &mut slot.cache, true)?;
-            let nhc = slot.cache.qwen4_last_res_hc.take();
-            {
-                let mut roots = slot.cache.arrays();
-                if let Some(ref h) = nhc {
-                    roots.push(h);
-                }
-                roots.push(&next);
-                crate::eval(&roots)?;
-            }
-            slot.mtp_last_hc = nhc;
-            slot.cached_tokens.push(sampled);
-            act.next_logits = Some(next);
-            return Ok(false);
-        }
-        let base_len = slot.cache.len();
-        let mut verify_in = Vec::with_capacity(1 + draft.len());
-        verify_in.push(sampled);
-        verify_in.extend_from_slice(&draft);
-        let all_logits = slot.cache.forward_speculative(model, &verify_in)?;
-        let batch_hc = slot
-            .cache
-            .qwen4_last_res_hc
-            .take()
-            .ok_or_else(|| Error::Internal("Qwen4 MTP verify missing res_hc".into()))?;
-        {
-            let mut roots = slot.cache.arrays();
-            roots.push(&all_logits);
-            roots.push(&batch_hc);
-            crate::eval(&roots)?;
-        }
-        slot.cached_tokens.push(sampled);
-        let mut step_accepted = 0usize;
-        for (i, &d_tok) in draft.iter().enumerate() {
-            let row = all_logits.try_slice(0, i, i + 1)?;
-            let g_step = act.grammar_session.as_mut().zip(vocab_trie);
-            let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens)?;
-            let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
-            if v_tok == d_tok {
-                step_accepted += 1;
-            }
-            if done || v_tok != d_tok {
-                act.mtp_stats.record_step(draft.len(), step_accepted);
-                let keep = base_len + 1 + i;
-                slot.cache.truncate_speculative(keep)?;
-                slot.cached_tokens.truncate(keep);
-                if i > 0 {
-                    let mtp_in = batch_hc.try_slice(1, 0, i)?;
-                    mtp.populate_state_only(model, &mtp_in, &draft[..i], ms)?;
-                }
-                if done {
-                    let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
-                    let mut roots = slot.cache.arrays();
-                    if i > 0 {
-                        roots.extend(ms.arrays());
-                    }
-                    roots.push(&lhc);
-                    crate::eval(&roots)?;
-                    slot.mtp_last_hc = Some(lhc);
-                    return Ok(true);
-                }
-                slot.mtp_last_hc = Some(batch_hc.try_slice(1, i, i + 1)?);
-                act.pending_token = Some(v_tok);
-                return Ok(false);
-            }
-            slot.cached_tokens.push(v_tok);
-        }
-        act.mtp_stats.record_step(draft.len(), step_accepted);
-        slot.cache.clear_speculative();
-        let n_d = draft.len();
-        let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
-        mtp.populate_state_only(model, &mtp_in, &draft, ms)?;
-        slot.mtp_last_hc = Some(batch_hc.try_slice(1, n_d, n_d + 1)?);
-        act.next_logits = Some(all_logits.try_slice(0, n_d, n_d + 1)?);
-        return Ok(false);
+        return Ok(done);
     }
 
-    if allow_spec_lookup
-        && q4_mtp.is_none()
-        && !slot.cache.has_recurrent_state()
-        && rem_budget > 1
-    {
-        slot.cached_tokens.push(sampled);
-        let min_ng = if act.pld_miss && model.config.moe.is_some() { 3 } else { 2 };
-        let draft = propose_prompt_lookup(
-            &slot.cached_tokens,
-            stop_ids,
-            (rem_budget - 1).min(MAX_DRAFT_TOKENS),
-            min_ng,
-        );
-        slot.cached_tokens.pop();
-        if !draft.is_empty() && slot.cache.config().chunk().is_none_or(|c| c > draft.len()) {
-            let base_len = slot.cache.len();
-            let mut verify_in = Vec::with_capacity(1 + draft.len());
-            verify_in.push(sampled);
-            verify_in.extend_from_slice(&draft);
-            let all_logits = model.forward(&verify_in, &mut slot.cache, false)?;
-            {
-                let mut roots = slot.cache.arrays();
-                roots.push(&all_logits);
-                crate::eval(&roots)?;
-            }
-            slot.cached_tokens.push(sampled);
-            for (i, &d_tok) in draft.iter().enumerate() {
-                let row = all_logits.try_slice(0, i, i + 1)?;
-                let g_step = match (act.grammar_session.as_mut(), vocab_trie) {
-                    (Some(gs), Some(tr)) => Some((gs, tr)),
-                    _ => None,
-                };
-                let v_tok = sample_one(
-                    &row,
-                    &act.job.params,
-                    &mut act.sampler,
-                    g_step,
-                    act.job.seed,
-                    act.completion_tokens,
-                )?;
-                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)? {
-                    let keep = base_len + 1 + i;
-                    let _ = slot.cache.truncate_stateless(keep);
-                    slot.cached_tokens.truncate(keep);
-                    return Ok(true);
-                }
-                if v_tok != d_tok {
-                    act.pld_miss = i == 0;
-                    let keep = base_len + 1 + i;
-                    slot.cache.truncate_stateless(keep)?;
-                    slot.cached_tokens.truncate(keep);
-                    act.pending_token = Some(v_tok);
-                    return Ok(false);
-                }
-                slot.cached_tokens.push(v_tok);
-            }
-            act.pld_miss = false;
-            act.next_logits = Some(all_logits.try_slice(0, draft.len(), draft.len() + 1)?);
-            return Ok(false);
+    // Generic speculation (draft model / n-gram lookup); with an MTP head it runs on the steps
+    // where MTP did not draft, and the MTP state then follows the committed tokens.
+    if allow_spec_lookup && !slot.cache.has_recurrent_state() && rem_budget > 1 {
+        let is_moe = model.config.moe.is_some();
+        let n0 = slot.cached_tokens.len();
+        if let Some(done) =
+            super::spec::single_slot_step(spec, model, tok, stop_ids, vocab_trie, is_moe, slot, act, sampled)?
+        {
+            mtp_step::sync_mtp_after_spec(model, mtp_head, slot, n0)?;
+            return Ok(done);
         }
     }
 
     let next = model.forward(&[sampled], &mut slot.cache, true)?;
     let single_lhc = match (
-        q4_mtp,
+        mtp_head,
         slot.mtp_state.as_mut(),
         slot.mtp_last_hc.as_ref(),
         slot.cache.qwen4_last_res_hc.take(),
@@ -665,4 +603,4 @@ pub(super) fn step_slot(
 }
 
 mod cache;
-pub(super) use cache::{MAX_DRAFT_TOKENS, RadixPrefixCache, propose_prompt_lookup};
+pub(super) use cache::RadixPrefixCache;

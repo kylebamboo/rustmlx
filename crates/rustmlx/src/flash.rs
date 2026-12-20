@@ -53,31 +53,46 @@ const DECODE_MAX_TQ: usize = 4;
 /// Prefill threadgroup: 16 rows and 256 threads (`kernels::FLASH_PREFILL_THREADS`), or 128
 /// (`kernels::FLASH_PREFILL_THREADS_F32`) for f32 queries over f32 K/V with D <= 128; both
 /// checked against the MSL. `kv` is the dtype K/V rows are read in (a quantised cache's rows
-/// count as the activation dtype). The measured best tiles (flash_attention.metal and ROADMAP,
+/// count as the activation dtype). The measured best tiles (flash_attention.metal and PERFORMANCE.md,
 /// "Flash attention (opt-in)": M3 Ultra, Tq 2048 at depth 0 to 64k); a 16-bit KV store under
 /// f32 queries takes 256 (M3 Ultra, Qwen3-8B shapes, a 2048-row chunk, interleaved medians,
 /// 128 vs 256 threads: bf16 K/V 79.8 vs 71.6 ms at 8k keys, 300.2 vs 271.8 at 32k; f16 71.1 vs
 /// 65.4 and 264.4 vs 248.4; f32 K/V 83.5 vs 90.4 and 320.2 vs 348.3). Any tile gives the same bits.
 const PREFILL_ROWS: usize = kernels::FLASH_PREFILL_ROWS;
+/// Head dims 257..=512: 8-row tiles (`kernels::FLASH_PREFILL_ROWS_WIDE`, 256 threads, one 128-key
+/// chunk per segment), the 16-row q tile not fitting threadgroup memory. Same bits.
+fn prefill_rows(d: usize) -> usize {
+    if d > 256 { kernels::FLASH_PREFILL_ROWS_WIDE } else { PREFILL_ROWS }
+}
+/// Largest head dim of the flash kernels (DC = 4 dims per thread).
+pub(crate) const MAX_D: usize = 512;
+/// Dims per thread of the instantiated kernels: 1 (D <= 128), 2 (D <= 256) or 4 (D <= 512).
+fn dims_per_thread(d: usize) -> usize {
+    match d.div_ceil(128) {
+        0 | 1 => 1,
+        2 => 2,
+        _ => 4,
+    }
+}
 fn prefill_threads(dt: Dtype, kv: Dtype, d: usize) -> usize {
     if dt == Dtype::F32 && kv == Dtype::F32 && d <= 128 { kernels::FLASH_PREFILL_THREADS_F32 } else { kernels::FLASH_PREFILL_THREADS }
 }
 /// `q`: "" (dtype K/V rows) or "_q8" (packed 8-bit rows of a quantised KV cache); `kv` as
 /// [`prefill_threads`] (names `.._f32_kv{f16,bf16}` for a 16-bit store).
 fn prefill_kernel(q: &str, dt: Dtype, kv: Dtype, d: usize) -> String {
-    format!("flash_prefill{q}_r{PREFILL_ROWS}_t{}_d{}_{}", prefill_threads(dt, kv, d), d.div_ceil(128).max(1), crate::kvcache::kernel_dt(dt, kv))
+    format!("flash_prefill{q}_r{}_t{}_d{}_{}", prefill_rows(d), prefill_threads(dt, kv, d), dims_per_thread(d), crate::kvcache::kernel_dt(dt, kv))
 }
 
 /// Kernel name for `rows` rows per threadgroup (an instantiated R) and head dim `d`
-/// (DC = ceil(D / 128) dims per thread).
+/// ([`dims_per_thread`]).
 fn variant(kind: &str, rows: usize, d: usize, dt: &str) -> String {
-    format!("flash_{kind}_r{rows}_d{}_{dt}", d.div_ceil(128).max(1))
+    format!("flash_{kind}_r{rows}_d{}_{dt}", dims_per_thread(d))
 }
 
 impl Array {
     /// Opt-in flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"). Shapes,
     /// masks and GQA as [`Array::try_attention`]: `q` [B, H, Tq, D]; `k`, `v` [B, Hkv, Tk, D];
-    /// H a multiple of Hkv; D <= 256. A row with no visible key (including Tk = 0) is NaN.
+    /// H a multiple of Hkv; D <= 512. A row with no visible key (including Tk = 0) is NaN.
     pub fn try_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         q.require_float("flash attention")?;
         let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
@@ -91,14 +106,15 @@ impl Array {
         }
         let (qs, ks) = (q.shape(), k.shape());
         let (b, h, tq, d, hkv) = (qs[0], qs[1], qs[2], qs[3], ks[1]);
-        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > 256 || !scale.is_finite() {
+        if ks[0] != b || ks[3] != d || v.shape() != ks || hkv == 0 || h % hkv != 0 || d > MAX_D || !scale.is_finite() {
             return Err(invalid(format!(
-                "flash attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= 256, finite scale",
+                "flash attention shapes q {qs:?}, k {ks:?}, v {:?}: need k == v == [B, Hkv, Tk, D], H % Hkv == 0, D <= {MAX_D}, finite scale",
                 v.shape()
             )));
         }
         // keys are stepped in a 32-bit uint: refused on every device, as `try_attention`
         kernels::row_len(ks[2])?;
+        refuse_bidirectional_window("flash attention", mask)?;
         if let AttnMask::Causal { offset, .. } = mask
             && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
         {
@@ -135,6 +151,7 @@ impl Array {
             )));
         }
         kernels::row_len(ks[2])?;
+        refuse_bidirectional_window("fast flash attention", mask)?;
         if let AttnMask::Causal { offset, .. } = mask
             && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
         {
@@ -163,6 +180,36 @@ impl Array {
         )
     }
 
+    /// Muse's gated decode attention, `[B, 1, H * D] = R(R(o) * R(sigmoid(gate)))` for `o = attention(q, k, v)` of one
+    /// query row (`q [B, H, 1, D]`) transposed to `[B, 1, H * D]`. On the Fast tier's decode shapes (GPU, dense K/V,
+    /// `D` in 64/128/256/512, `gate` of q's dtype) the sigmoid and the multiply fold into the split-K reduce
+    /// (`Prim::FastFlashDecodeGated`, one dispatch fewer); every other input composes the unfused ops, which give
+    /// the same values up to the reduce's own `exp` rounding. `gate` is `[B, Tq, H * D]` (the folded form takes `Tq = 1`).
+    pub fn try_fast_flash_decode_gated(q: &Array, k: &Array, v: &Array, gate: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        let (b, h, tq, d) = if q.ndim() == 4 { (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]) } else { (0, 0, 0, 0) };
+        if gate.shape() != [b, tq, h * d] || gate.dtype() != q.dtype() || gate.device() != q.device() {
+            return Err(invalid(format!("gated decode attention: q {:?}, gate {:?} {:?}", q.shape(), gate.shape(), gate.dtype())));
+        }
+        let o = Self::try_fast_flash_attention(q, k, v, scale, mask)?;
+        let foldable = tq == 1
+            && q.device() == crate::Device::Gpu
+            && matches!(d, 64 | 128 | 256 | 512)
+            && k.dtype() != Dtype::U32
+            && o.shape() == [b, h, 1, d];
+        // everything the encoder needs, decided here: hardware simdgroup matrices and head-strided K/V
+        let strided = |ins: &[Array]| matches!((kv_head_stride(ins[1].shape(), ins[1].strides()), kv_head_stride(ins[2].shape(), ins[2].strides())), (Some(a), Some(b)) if a == b);
+        if let (true, Some((Prim::FastFlashAttention { scale_bits, mask }, ins))) = (foldable && crate::eval::fast_norm::fast_fusion_caps().0, o.pending())
+            && strided(&ins)
+        {
+            let mut ins = ins;
+            ins.push(gate.try_contiguous()?);
+            return Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, q.dtype(), vec![b, 1, h * d], q.device(), ins);
+        }
+        let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, tq, h * d])?;
+        let g = crate::linear::sigmoid_f32(&gate.try_astype(Dtype::F32)?)?.try_astype(q.dtype())?;
+        o.try_binary(&g, crate::BinaryOp::Mul)
+    }
+
     /// Tier T1 register-resident Split-K FlashDecoding directly over packed `KvQuant::Q8` `U32`
     /// K/V stores (`ExecMode::Fast`, `Tq <= 4`, `D in {64, 128, 256, 512}`).
     pub fn try_fast_flash_attention_q8(q: &Array, k_q8: &Array, v_q8: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
@@ -184,6 +231,7 @@ impl Array {
         if tq > 4 {
             return Err(invalid("fast Q8 flash decode requires Tq <= 4".into()));
         }
+        refuse_bidirectional_window("fast Q8 flash decode", mask)?;
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let (k, v) = match (hs(k_q8), hs(v_q8)) {
             (Some(a), Some(b)) if a == b && k_q8.strides() == v_q8.strides() => (k_q8.clone(), v_q8.clone()),
@@ -274,6 +322,18 @@ impl Array {
     }
 }
 
+/// The flash kernels implement only the causal (optionally windowed) mask: a symmetric
+/// bidirectional window would run as a causal one on the GPU while the CPU stream honours it,
+/// so it is refused on every device. Encoders use [`Array::try_attention`] for it.
+fn refuse_bidirectional_window(what: &str, mask: AttnMask) -> Result<()> {
+    match mask {
+        AttnMask::BidirectionalWindow { .. } => Err(Error::Unsupported(format!(
+            "{what} does not implement AttnMask::BidirectionalWindow (use the default attention)"
+        ))),
+        AttnMask::None | AttnMask::Causal { .. } => Ok(()),
+    }
+}
+
 fn rows_u32(p: &AttnParams) -> Result<u32> {
     [p.b, p.h, p.tq].iter().try_fold(1u32, |a, &x| a.checked_mul(x)).ok_or_else(|| Error::Unsupported("attention rows beyond 2^32-1".into()))
 }
@@ -289,6 +349,9 @@ pub(crate) fn encode_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
+    if p.masked > 1 {
+        return Err(Error::Internal("flash kernels got a non-causal mask (refused at op construction)".into()));
+    }
     encode_with(ce, p, None, node, inputs, ins, out, scratch)
 }
 
@@ -368,7 +431,7 @@ fn encode_with(
     if tq > DECODE_MAX_TQ {
         // the dtype K/V rows are read in (a quantised cache's: the activation dtype)
         let kv_dt = if quant.is_some() { dt } else { inputs[1].dtype() };
-        let (pname, r, nt) = (prefill_kernel(q8, dt, kv_dt, d), PREFILL_ROWS, prefill_threads(dt, kv_dt, d));
+        let (pname, r, nt) = (prefill_kernel(q8, dt, kv_dt, d), prefill_rows(d), prefill_threads(dt, kv_dt, d));
         let pipe = ctx.pipeline(&pname)?;
         if nt > pipe.max_total_threads_per_threadgroup() {
             return Err(Error::Unsupported(format!("{pname}: {nt} threads per threadgroup, pipeline max {}", pipe.max_total_threads_per_threadgroup())));
@@ -484,6 +547,9 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
                         let qa = offset as usize + i;
                         j <= qa && (window == 0 || j + window as usize > qa)
                     }
+                    AttnMask::BidirectionalWindow { half_window } => {
+                        i.abs_diff(j) <= half_window as usize
+                    }
                 };
                 if vis {
                     let dot: f32 = qr.iter().zip(&kb[j * d..(j + 1) * d]).map(|(a, b)| a * b).sum();
@@ -551,7 +617,7 @@ mod tests {
     }
 
     /// The prefill tile rule (16 rows; 128 threads for f32 over f32 K/V with D <= 128, else
-    /// 256, a 16-bit KV store under f32 included) and the kernel names it selects; any tile
+    /// 256, a 16-bit KV store under f32 included; 8 rows for D > 256) and the kernel names it selects; any tile
     /// gives the same bits (tests/flash_attention.rs, tests/kv_dtype.rs).
     #[test]
     fn prefill_tile_rule() {
@@ -568,6 +634,15 @@ mod tests {
             assert_eq!(names(dt), want);
         }
         assert_eq!((PREFILL_ROWS, kernels::FLASH_PREFILL_THREADS, kernels::FLASH_PREFILL_THREADS_F32), (16, 256, 128));
+        // head dims 257..=512: 8-row tiles of 256 threads, DC 4 (decode too)
+        for d in [257, 384, 400, 512] {
+            assert_eq!(prefill_kernel("", Dtype::F32, Dtype::F32, d), "flash_prefill_r8_t256_d4_f32");
+            assert_eq!(prefill_kernel("_q8", Dtype::BF16, Dtype::BF16, d), "flash_prefill_q8_r8_t256_d4_bf16");
+            assert_eq!(prefill_kernel("", Dtype::F32, Dtype::BF16, d), "flash_prefill_r8_t256_d4_f32_kvbf16");
+            assert_eq!(variant("decode", 8, d, "f16"), "flash_decode_r8_d4_f16");
+        }
+        assert_eq!(variant("decode", 4, 256, "f16"), "flash_decode_r4_d2_f16");
+        assert_eq!(kernels::FLASH_PREFILL_ROWS_WIDE, 8);
         assert_eq!(DECODE_MAX_TQ, 4);
     }
 }

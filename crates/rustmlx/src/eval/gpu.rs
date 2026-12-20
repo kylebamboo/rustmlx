@@ -460,6 +460,9 @@ pub(super) fn encode_gpu(
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {
             dispatches = crate::linear::encode_gpu((ctx, enc), prim, inputs, ins, out)?;
         }
+        Prim::Mamba2Scan => {
+            dispatches = crate::mamba2::encode_gpu((ctx, enc), inputs, ins, out)?;
+        }
         Prim::GdnPreT1 { hk, hv, dk, dv, kk } => {
             dispatches = crate::linear::fused_t1::encode_pre_gpu(
                 (ctx, enc), hk, hv, dk, dv, kk, inputs, ins, out,
@@ -515,7 +518,13 @@ pub(super) fn encode_gpu(
             dispatches = crate::inkling2::encode_rel_sink_gpu((ctx, enc), (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
         }
         Prim::FastRelSinkAttention { tk, offset, window, extent } => {
-            dispatches = super::fast_attn::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
+            dispatches = super::fast_rel_sink::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
+        }
+        Prim::FastFlashDecodeGated { scale_bits, mask } => {
+            dispatches = super::fast_attn::encode_flash_decode_gated(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch)?;
+        }
+        Prim::FastNormAddNorm { eps1_bits, eps2_bits } => {
+            dispatches = super::fast_norm::encode_norm_add_norm_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
         }
         Prim::FastShortConv { k, h_kv, scale_bits } => {
             dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;

@@ -1,8 +1,8 @@
-//! The model-name metadata `convert_hf_to_gguf.py` writes (`general.name`, `.basename`,
+//! The model-name metadata the reference converter writes (`general.name`, `.basename`,
 //! `.finetune`, `.version`, `.size_label`, `.organization`, the model-card keys), ported from
 //! gguf-py `metadata.py` (`Metadata.load`, `get_model_id_components`, `id_to_title`,
 //! `apply_metadata_heuristic`, `set_gguf_meta_model`) and `conversion/base.py`
-//! `prepare_metadata` at llama.cpp 1579b02.
+//! `prepare_metadata` at GGUF reference 1579b02.
 //!
 //! Sources, first set wins: the `README.md` model card's YAML front matter, then
 //! `_name_or_path` in `config.json` (when it has at most one `/`), then the directory name;
@@ -165,7 +165,7 @@ fn fill_from_id(m: &mut Meta, id: &str, total: u64) {
     m.size_label = m.size_label.take().or(c.size_label);
 }
 
-/// The `general.*` name and model-card keys `convert_hf_to_gguf.py` writes for the model
+/// The `general.*` name and model-card keys the reference converter writes for the model
 /// directory `dir` (as given on the command line), in its order. `name`: `--model-name`.
 /// `total_params`: the converted tensors' element count.
 pub(crate) fn name_metadata(dir: &Path, cfg: &Json, name: Option<&str>, total_params: u64) -> Result<Vec<(String, Value)>> {

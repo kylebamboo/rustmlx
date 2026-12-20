@@ -14,6 +14,9 @@ pub use crate::eval::timeline::CbRecord;
 #[doc(hidden)]
 pub use kernels::metal::sys::host_time;
 
+mod diag;
+pub use diag::*;
+
 /// Upper limit of the default cap on idle bytes kept in the free lists (4 GiB). Large prompts
 /// reuse per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at
 /// 1 GiB they were freed and reallocated every layer (about 0.7 s of host time at 8k).
@@ -208,10 +211,26 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
+/// The part of `LIVE_BYTES` that is weight-file mappings ([`Storage::from_mapped_file`]).
+static MAPPED_BYTES: AtomicIsize = AtomicIsize::new(0);
+static PEAK_OWNED_BYTES: AtomicIsize = AtomicIsize::new(0);
 
 fn count_bytes(delta: isize) {
     let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+    PEAK_OWNED_BYTES.fetch_max(live - MAPPED_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// Count a mapping in or out: `MAPPED_BYTES` moves first on the way in and last on the way
+/// out, so `live - mapped` never transiently includes it.
+fn count_mapped(delta: isize) {
+    if delta > 0 {
+        MAPPED_BYTES.fetch_add(delta, Ordering::Relaxed);
+        count_bytes(delta);
+    } else {
+        count_bytes(delta);
+        MAPPED_BYTES.fetch_add(delta, Ordering::Relaxed);
+    }
 }
 
 /// Every pool operation leaves it consistent (single push/pop plus its byte update under
@@ -234,6 +253,8 @@ pub(crate) fn clear_prefill_scratch() {
 enum StorageKind {
     Pooled,
     Unpooled,
+    /// A weight file's mapping (counted in [`mapped_bytes`]).
+    Mapped,
     PrefillScratch,
 }
 
@@ -297,6 +318,22 @@ impl Storage {
         Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled })
     }
 
+    /// Zero-copy wrap of a weight file's private mapping: like [`Storage::from_host_mem`], but
+    /// its bytes are counted in [`mapped_bytes`] (still part of [`live_bytes`]), not in
+    /// [`owned_bytes`].
+    pub(crate) fn from_mapped_file(mem: HostMem) -> Result<Storage> {
+        check_buffer_bytes(mem.len())?;
+        let buf = context()?.device.new_buffer_no_copy(mem)?;
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        count_mapped(isize::try_from(buf.len()).unwrap_or(isize::MAX));
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Mapped })
+    }
+
+    /// Whether this is a weight file's mapping ([`Storage::from_mapped_file`]).
+    pub(crate) fn is_mapped_file(&self) -> bool {
+        self.kind == StorageKind::Mapped
+    }
+
     pub(crate) fn buffer(&self) -> &Buffer {
         // Invariant: `buf` is Some for the whole life of a Storage (taken only in Drop).
         match &self.buf {
@@ -341,9 +378,14 @@ impl Drop for Storage {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         let Some(buf) = self.buf.take() else { return };
-        LIVE_BYTES.fetch_sub(isize::try_from(buf.len()).unwrap_or(isize::MAX), Ordering::Relaxed);
+        let len = isize::try_from(buf.len()).unwrap_or(isize::MAX);
+        if self.kind == StorageKind::Mapped {
+            count_mapped(-len);
+        } else {
+            LIVE_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
         match self.kind {
-            StorageKind::Unpooled => {}
+            StorageKind::Unpooled | StorageKind::Mapped => {}
             StorageKind::Pooled => {
                 let released = pool().put(buf, max_cached_bytes());
                 drop(released); // released to Metal outside the lock
@@ -372,101 +414,6 @@ impl Drop for Storage {
     }
 }
 
-/// GPU dispatches `eval` has encoded so far (process-wide diagnostics).
-pub fn dispatches() -> usize {
-    crate::eval::DISPATCHES.load(Ordering::Relaxed)
-}
-
-/// Memory barriers `eval` has encoded so far between dependent dispatches (process-wide
-/// diagnostics; dispatches without one may overlap the previous dispatch).
-pub fn barriers() -> usize {
-    crate::eval::BARRIERS.load(Ordering::Relaxed)
-}
-
-/// Command buffers `eval` has committed so far (process-wide diagnostics and tests).
-#[doc(hidden)]
-pub fn command_buffers() -> usize {
-    crate::eval::COMMAND_BUFFERS.load(Ordering::Relaxed)
-}
-
-/// GPU execution time of every command buffer `eval` has completed so far, in seconds.
-/// Process-wide: the difference of two readings times a workload only while no other
-/// thread is evaluating (concurrent evals add their own, possibly overlapping, time).
-pub fn gpu_seconds() -> f64 {
-    crate::eval::GPU_NANOS.load(Ordering::Relaxed) as f64 * 1e-9
-}
-
-/// Turn per-dispatch GPU profiling on or off (diagnostics). While on, `eval` runs every
-/// node or fused region in its own command buffer (slower, same bits) and attributes its
-/// GPU time to a kernel-class label; see [`kernel_profile`].
-pub fn set_kernel_profile(on: bool) {
-    crate::eval::profile::PROFILE.store(on, Ordering::Relaxed);
-}
-
-/// Take the profile collected so far: (kernel class, dispatching nodes, GPU seconds),
-/// largest time first. Clears the table.
-pub fn kernel_profile() -> Vec<(String, usize, f64)> {
-    let mut tab = std::mem::take(&mut *crate::eval::profile::PROFILE_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    tab.sort_by(|a, b| b.2.total_cmp(&a.2));
-    tab
-}
-
-/// Turn the per-dispatch trace of profile mode on or off (diagnostics). Off by default: the
-/// trace grows by a line per dispatch until [`kernel_trace`] drains it. Either way, clears it.
-pub fn set_kernel_trace(on: bool) {
-    crate::eval::profile::TRACE.store(on, Ordering::Relaxed);
-    crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-}
-
-/// Take the per-dispatch trace collected so far (profile mode with [`set_kernel_trace`] on):
-/// (node or region detail, GPU seconds) in dispatch order. Clears it.
-pub fn kernel_trace() -> Vec<(String, f64)> {
-    std::mem::take(&mut *crate::eval::profile::PROFILE_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-}
-
-/// Record a host/GPU timeline of evaluations (diagnostics): host-clock marks at eval's phase
-/// boundaries and every command buffer's commit, wait and GPU timestamps; see [`timeline`].
-/// Recording only reads clocks: the schedule is unchanged.
-#[doc(hidden)]
-pub fn set_timeline(on: bool) {
-    crate::eval::timeline::ON.store(on, Ordering::Relaxed);
-}
-
-/// Take the timeline recorded so far: (mark, host seconds) in order, and per command buffer
-/// its record. Clears it.
-#[doc(hidden)]
-pub fn timeline() -> (Vec<(&'static str, f64)>, Vec<CbRecord>) {
-    crate::eval::timeline::take()
-}
-
-/// Add a mark to the timeline (when recording), e.g. around a caller's own phases.
-#[doc(hidden)]
-pub fn timeline_mark(tag: &'static str) {
-    crate::eval::timeline::mark(tag);
-}
-
-/// Force the query rows per chunk of the prefill attention schedule (0 restores the
-/// default sizing). Diagnostics and tests: it changes the schedule only, never a bit.
-#[doc(hidden)]
-pub fn set_attention_chunk_rows(rows: usize) {
-    crate::eval::ATTN_CHUNK_ROWS.store(rows, Ordering::Relaxed);
-}
-
-/// Force the decode attention scratch cap in bytes (0 restores SCRATCH_CAP): head rows run in
-/// passes under it, and a row past it runs the scratch-free fused kernel (exact attention) or is
-/// refused (KV-cache attention). Tests: it changes the schedule only, never a bit.
-#[doc(hidden)]
-pub fn set_attention_scratch_cap(bytes: usize) {
-    crate::eval::SCRATCH_CAP_FORCE.store(bytes, Ordering::Relaxed);
-}
-
-/// Force the P·V tile of the prefill attention schedule: 0 the rule, 1 the 64x64 tile, 2 the
-/// 32x64 one. Tests: it changes the schedule only, never a bit.
-#[doc(hidden)]
-pub fn set_attention_pv_tile(tile: usize) {
-    crate::eval::PV_TILE_FORCE.store(tile, Ordering::Relaxed);
-}
-
 /// `InvalidArgument` if `bytes` exceeds the device's largest buffer (checked before any
 /// Metal call, which would otherwise return nil).
 pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {
@@ -475,11 +422,6 @@ pub(crate) fn check_buffer_bytes(bytes: usize) -> Result<()> {
         return Err(kernels::metal::Error::InvalidArgument(format!("{bytes} bytes exceed this device's maxBufferLength ({max} bytes)")));
     }
     Ok(())
-}
-
-/// `write_slice` evaluations so far that reused their destination's buffer in place.
-pub fn in_place_writes() -> usize {
-    crate::eval::IN_PLACE_WRITES.load(Ordering::Relaxed)
 }
 
 /// Storages currently owned by arrays (not counting free-list entries).
@@ -492,10 +434,38 @@ pub fn peak_buffers() -> isize {
     PEAK.load(Ordering::Relaxed)
 }
 
-/// Bytes of the buffers currently owned by arrays (page-rounded; includes mapped weight
-/// files; not counting free-list entries).
+/// Bytes of the buffers currently held by arrays (page-rounded; not counting free-list
+/// entries): [`owned_bytes`] plus [`mapped_bytes`]. A mapped weight file counts whole while any
+/// tensor of it is alive, although its clean file pages are not in the process's footprint.
 pub fn live_bytes() -> isize {
     LIVE_BYTES.load(Ordering::Relaxed)
+}
+
+static MAPPED_VIEW_BYTES: AtomicIsize = AtomicIsize::new(0);
+
+/// Registers the bytes of a weight viewed in place from a mapped weight file in [`mapped_view_bytes`] for as long as it
+/// lives (the weight and its clones and split views share one guard).
+#[derive(Debug)]
+pub(crate) struct MappedViewGuard(isize);
+
+impl MappedViewGuard {
+    pub(crate) fn new(bytes: usize) -> MappedViewGuard {
+        let b = isize::try_from(bytes).unwrap_or(isize::MAX);
+        MAPPED_VIEW_BYTES.fetch_add(b, Ordering::Relaxed);
+        MappedViewGuard(b)
+    }
+}
+
+impl Drop for MappedViewGuard {
+    fn drop(&mut self) {
+        MAPPED_VIEW_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Bytes of every quantised weight in this process that is viewed in place from a mapped weight file (all loaded
+/// models; not the whole files, and not the float tensors): what the page cache holds for them while they decode.
+pub fn mapped_view_bytes() -> isize {
+    MAPPED_VIEW_BYTES.load(Ordering::Relaxed)
 }
 
 /// Highest [`live_bytes`] since the last [`reset_peak`].
@@ -503,10 +473,28 @@ pub fn peak_bytes() -> isize {
     PEAK_BYTES.load(Ordering::Relaxed)
 }
 
-/// Reset [`peak_buffers`] and [`peak_bytes`] to the current live values.
+/// The part of [`live_bytes`] that is weight-file mappings (whole files viewed zero-copy by
+/// the safetensors and GGUF readers; page-rounded).
+pub fn mapped_bytes() -> isize {
+    MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Bytes of the buffers held by arrays that this process allocated: [`live_bytes`] minus
+/// [`mapped_bytes`] (repacked or copied weights, KV caches, activations).
+pub fn owned_bytes() -> isize {
+    live_bytes() - mapped_bytes()
+}
+
+/// Highest [`owned_bytes`] since the last [`reset_peak`].
+pub fn peak_owned_bytes() -> isize {
+    PEAK_OWNED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Reset [`peak_buffers`], [`peak_bytes`] and [`peak_owned_bytes`] to the current live values.
 pub fn reset_peak() {
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+    PEAK_OWNED_BYTES.store(owned_bytes(), Ordering::Relaxed);
 }
 
 /// Bytes sitting in the free lists (including the resident prefill attention scratch slot).

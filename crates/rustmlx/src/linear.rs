@@ -1,252 +1,9 @@
 //! Hybrid linear attention (`docs/FP_CONTRACT.md`): `Prim::GatedDeltaRule` (GDN scalar `alpha`
 //! or KDA channel-wise `alpha`) and the Gated DeltaNet layer of Qwen3.5 (`docs/LINEAR_ATTENTION.md`).
 
-use crate::alloc::Storage;
-use crate::array::{Array, Prim, invalid};
-use crate::layout::{Win, span};
-use crate::json::Json;
+use crate::array::{Array, invalid};
 use crate::nn::{Linear, Projections, Quantization, Weights};
 use crate::{BinaryOp, CompareOp, Device, Dtype, Error, Result};
-use kernels::GdrParams;
-use kernels::metal::MTLSize;
-use reference::linear_attention::{GdrDims, LANES, MAX_DK};
-use std::sync::Arc;
-
-/// Value columns per threadgroup (`RX_GDR_COLS`).
-const GDR_COLS: usize = 4;
-
-impl Array {
-    /// Row-major copy in its own buffer, even if already contiguous.
-    pub fn try_copy(&self) -> Result<Array> {
-        Array::op(Prim::Copy, self.dtype(), self.shape().to_vec(), self.device(), vec![self.clone()])
-    }
-
-    /// Gated delta rule over `T` tokens (f32): `q,k [B,T,Hk,Dk]`, `v [B,T,Hv,Dv]`, `alpha`
-    /// (`[B,T,Hv]` GDN or `[B,T,Hv,Dk]` KDA), `beta [B,T,Hv]`, `state [B,Hv,Dv,Dk]`.
-    /// Returns `(new_state, y)` viewing one new `[state | y]` buffer.
-    pub fn try_gated_delta_rule(q: &Array, k: &Array, v: &Array, alpha: &Array, beta: &Array, state: &Array) -> Result<(Array, Array)> {
-        let all = [q, k, v, alpha, beta, state];
-        if all.iter().any(|a| a.dtype() != Dtype::F32 || a.device() != q.device()) {
-            return Err(invalid("gated_delta_rule: every input must be F32 on one device".into()));
-        }
-        let is_kda = alpha.ndim() == 4;
-        let ok_rank = q.ndim() == 4 && k.ndim() == 4 && v.ndim() == 4 && (alpha.ndim() == 3 || is_kda) && beta.ndim() == 3 && state.ndim() == 4;
-        if !ok_rank {
-            return Err(invalid(format!("gated_delta_rule: ranks of q {:?}, v {:?}, alpha {:?}, state {:?}", q.shape(), v.shape(), alpha.shape(), state.shape())));
-        }
-        let (b, t, hk, dk) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
-        let (hv, dv) = (v.shape()[2], v.shape()[3]);
-        let alpha_ok = if is_kda { alpha.shape() == [b, t, hv, dk] } else { alpha.shape() == [b, t, hv] };
-        let fits = k.shape() == q.shape()
-            && v.shape()[..2] == [b, t]
-            && alpha_ok
-            && beta.shape() == [b, t, hv]
-            && state.shape() == [b, hv, dv, dk]
-            && hk > 0
-            && hv.is_multiple_of(hk)
-            && (1..=MAX_DK).contains(&dk)
-            && dv > 0
-            && t > 0;
-        if !fits {
-            return Err(invalid(format!(
-                "gated_delta_rule shapes q {:?} k {:?} v {:?} alpha {:?} beta {:?} state {:?}: need q, k [B, T, Hk, Dk], v [B, T, Hv, Dv], alpha, beta [B, T, Hv], state [B, Hv, Dv, Dk], Hv % Hk == 0, 1 <= Dk <= {MAX_DK}, T >= 1",
-                q.shape(),
-                k.shape(),
-                v.shape(),
-                alpha.shape(),
-                beta.shape(),
-                state.shape()
-            )));
-        }
-        let d = GdrDims { b, t, hk, hv, dk, dv };
-        let (sn, yn) = (d.state_len(), d.y_len());
-        let inputs = all.iter().map(|a| a.try_contiguous()).collect::<Result<Vec<_>>>()?;
-        let packed = Array::op(Prim::GatedDeltaRule, Dtype::F32, vec![sn + yn], q.device(), inputs)?;
-        let s1 = packed.try_slice(0, 0, sn)?.try_reshape(&[b, hv, dv, dk])?;
-        let y = packed.try_slice(0, sn, sn + yn)?.try_reshape(&[b, t, hv, dv])?;
-        Ok((s1, y))
-    }
-}
-
-fn dims_of(inputs: &[Array]) -> GdrDims {
-    let (q, v) = (&inputs[0], &inputs[2]);
-    GdrDims { b: q.shape()[0], t: q.shape()[1], hk: q.shape()[2], hv: v.shape()[2], dk: q.shape()[3], dv: v.shape()[3] }
-}
-
-fn u32_of(v: usize, what: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| Error::Unsupported(format!("gated_delta_rule {what} beyond 2^32-1")))
-}
-
-/// GPU stream of `Prim::GatedDeltaRule` and `Prim::GatedDeltaRuleVjp`: one dispatch into a new
-/// output buffer (the same grid: one simdgroup per value column).
-pub(crate) fn encode_gpu((ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), prim: Prim, inputs: &[Array], ins: &[Arc<Storage>], out: &Storage) -> Result<usize> {
-    let d = dims_of(inputs);
-    let ne = d.dk.div_ceil(LANES);
-    let name = if prim == Prim::GatedDeltaRuleVjp {
-        "gdr_vjp_f32"
-    } else if inputs[3].ndim() == 4 {
-        "gdr_kda_f32"
-    } else if d.t == 1 {
-        "gdr_t1_f32"
-    } else {
-        "gdr_f32"
-    };
-    enc.set_pipeline(&*ctx.pipeline(&format!("{name}_e{ne}"))?);
-    for (j, (a, s)) in inputs.iter().zip(ins).enumerate() {
-        enc.set_buffer(j, s.buffer(), a.offset() * 4);
-    }
-    enc.set_buffer(inputs.len(), out.buffer(), 0);
-    let u = |x| u32_of(x, "dimension");
-    let params = GdrParams { b: u(d.b)?, t: u(d.t)?, hk: u(d.hk)?, hv: u(d.hv)?, dk: u(d.dk)?, dv: u(d.dv)? };
-    enc.set_bytes(inputs.len() + 1, &params.to_bytes());
-    enc.dispatch_threadgroups(MTLSize::new(d.dv.div_ceil(GDR_COLS), d.hv, d.b), MTLSize::x(GDR_COLS * LANES));
-    Ok(1)
-}
-
-fn values(st: &Storage, a: &Array) -> Result<Vec<f32>> {
-    let (lo, hi) = span(a.shape(), a.strides(), a.offset());
-    let w = Win::new(st.read_bits_range(a.dtype(), lo, hi)?, lo);
-    Ok((0..a.size()).map(|i| f32::from_bits(w[a.offset() + i])).collect()) // row-major inputs
-}
-
-/// CPU stream (the spec, executed directly): stored bits of `[state | y]` (or of the VJP's output).
-pub(crate) fn run_cpu(prim: Prim, inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {
-    let d = dims_of(inputs);
-    let vals = inputs.iter().zip(ins).map(|(a, s)| values(s, a)).collect::<Result<Vec<_>>>()?;
-    if prim == Prim::GatedDeltaRuleVjp {
-        return grad::run_cpu(&d, &vals);
-    }
-    let [q, k, v, alpha, beta, state] = vals.as_slice() else { return Err(Error::Internal("gated_delta_rule takes six inputs".into())) };
-    let cols = d.b * d.hv * d.dv;
-    let is_kda = inputs[3].ndim() == 4;
-    let per_col: Vec<(Vec<f32>, Vec<f32>)> = crate::moe::par_map(cols, |c| {
-        let (b, h, j) = (c / (d.hv * d.dv), (c / d.dv) % d.hv, c % d.dv);
-        let mut s = state[c * d.dk..(c + 1) * d.dk].to_vec();
-        let y = if is_kda {
-            reference::linear_attention::kda_column(d, b, h, j, q, k, v, alpha, beta, &mut s)
-        } else {
-            reference::linear_attention::column(&d, q, k, v, alpha, beta, b, h, j, &mut s)
-        };
-        (s, y)
-    })?;
-    let f = Dtype::F32;
-    let mut out = vec![0u32; d.state_len() + d.y_len()];
-    let (so, yo) = out.split_at_mut(d.state_len());
-    for (c, (s, y)) in per_col.iter().enumerate() {
-        for (i, &x) in s.iter().enumerate() {
-            so[c * d.dk + i] = f.store(x);
-        }
-        let (b, h, j) = (c / (d.hv * d.dv), (c / d.dv) % d.hv, c % d.dv);
-        for (t, &x) in y.iter().enumerate() {
-            yo[((b * d.t + t) * d.hv + h) * d.dv + j] = f.store(x);
-        }
-    }
-    Ok(out)
-}
-
-// ---- the layer -------------------------------------------------------------------------------
-
-/// The token mixer of one decoder layer.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum LayerKind {
-    /// Softmax attention with the KV cache.
-    Full,
-    /// Gated DeltaNet (gated delta rule) with a recurrent state.
-    Linear,
-}
-
-/// Qwen3.5 hybrid decoder (docs/LINEAR_ATTENTION.md): which layers are linear, their
-/// hyper-parameters, and the full-attention layers' differences from Qwen3.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HybridConfig {
-    pub layer_types: Vec<LayerKind>,
-    pub linear: crate::linear::LinearAttnConfig,
-    /// Features rotated by RoPE: `head_dim * partial_rotary_factor` (the rest pass through).
-    pub rotary_dim: usize,
-    /// `q_proj` also yields a per-head output gate (`attn_output_gate`).
-    pub attn_output_gate: bool,
-    /// Decoder RMSNorm weights are stored zero-centred (applied as `1 + w`, in f32).
-    pub zero_centred_norms: bool,
-    /// Post-recurrence `ssm_norm` output gate is `sigmoid(z)` (`qwen4exp`) rather than `silu(z)` (`qwen35`).
-    pub sigmoid_gate: bool,
-}
-
-/// The hybrid part of a text config: `None` for a config without linear layers; errors for
-/// hybrids we do not support.
-pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has_moe: bool) -> Result<Option<HybridConfig>> {
-    let mt = t.get("model_type").and_then(Json::as_str).unwrap_or("");
-    if mt == "qwen3_next" {
-        return Err(Error::Unsupported(format!("model_type {mt:?}: qwen3_next hybrid linear attention is not supported (docs/LINEAR_ATTENTION.md)")));
-    }
-    let Some(lt) = t.get("layer_types").filter(|l| !l.is_null()) else {
-        if mt.starts_with("qwen3_5") {
-            return Err(crate::nn::cfg_err(format!("model_type {mt:?} without layer_types")));
-        }
-        return Ok(None);
-    };
-    if !mt.starts_with("qwen3_5") {
-        // transformers v5 writes layer_types for every model (e.g. all "full_attention"
-        // for Qwen3): only a linear layer makes a hybrid, which we support for Qwen3.5 only
-        if matches!(lt, Json::Array(a) if a.iter().any(|x| x.as_str() == Some("linear_attention"))) {
-            return Err(Error::Unsupported(format!("linear_attention layers in a {mt:?} config: only Qwen3.5 (qwen3_5_text / qwen3_5_moe_text) hybrids are supported")));
-        }
-        return Ok(None);
-    }
-    let is_moe_type = mt.starts_with("qwen3_5_moe");
-    if has_moe != is_moe_type {
-        return Err(crate::nn::cfg_err(format!(
-            "model_type {mt:?} disagrees with MoE expert keys (has_moe = {has_moe})"
-        )));
-    }
-    let arr = match lt {
-        Json::Array(a) => a,
-        _ => return Err(crate::nn::cfg_err("layer_types is not a list")),
-    };
-    let layer_types = arr
-        .iter()
-        .map(|x| match x.as_str() {
-            Some("linear_attention") => Ok(LayerKind::Linear),
-            Some("full_attention") => Ok(LayerKind::Full),
-            other => Err(Error::Unsupported(format!("layer type {other:?}"))),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if layer_types.len() != num_layers {
-        return Err(crate::nn::cfg_err(format!("{} layer_types for {num_layers} layers", layer_types.len())));
-    }
-    let int = |k: &str| t.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| crate::nn::cfg_err(format!("missing integer {k}")));
-    let linear = crate::linear::LinearAttnConfig {
-        num_k_heads: int("linear_num_key_heads")?,
-        num_v_heads: int("linear_num_value_heads")?,
-        k_head_dim: int("linear_key_head_dim")?,
-        v_head_dim: int("linear_value_head_dim")?,
-        conv_kernel: int("linear_conv_kernel_dim")?,
-    };
-    let l = &linear;
-    if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
-        return Err(Error::Unsupported(format!("linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
-    }
-    // the config's value (null = absent), else the table's for qwen3_5 (0.25); shared validator
-    let rotary_dim = crate::rope::rotary_dim(head_dim, crate::rope::resolve_partial_factor(t)?)?;
-    let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
-    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true, sigmoid_gate: false }))
-}
-
-/// Gated DeltaNet hyper-parameters (`linear_*` keys of a Qwen3.5 text config).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearAttnConfig {
-    pub num_k_heads: usize,
-    pub num_v_heads: usize,
-    pub k_head_dim: usize,
-    pub v_head_dim: usize,
-    pub conv_kernel: usize,
-}
-
-impl LinearAttnConfig {
-    /// Conv channels: q, k and v of every head (2·Hk·Dk + Hv·Dv).
-    pub fn conv_dim(&self) -> usize {
-        2 * self.num_k_heads * self.k_head_dim + self.num_v_heads * self.v_head_dim
-    }
-}
 
 /// Recurrent state of one linear-attention layer for one batch of sequences: the conv
 /// window (the last K-1 projected inputs, [B, K-1, C], activation dtype) and the delta-rule
@@ -284,7 +41,7 @@ pub struct GatedDeltaNet {
     pub out: Linear,
     pub cfg: LinearAttnConfig,
     pub eps: f32,
-    /// `Some(Hk)`: `out`'s input columns are in llama.cpp's tiled value-head order (a
+    /// `Some(Hk)`: `out`'s input columns are in the GGUF reference's tiled value-head order (a
     /// block-quantised GGUF `ssm_out`, whose columns cannot be moved), so the heads are put in
     /// that order before it (a bit copy). `None`: Hugging Face order.
     pub out_tiled: Option<usize>,
@@ -511,10 +268,11 @@ impl GatedDeltaNet {
         // Fused B=1, T<=8 GDN fast path (0-ULP T2): collapses 10-15 non-projection dispatches per
         // GDN layer into 3 (`gdn_pre_t1`, `gdr`, `gdn_post_norm_t1`) for cached decode (T=1) and
         // MTP verify (T<=8). Large prefill chunks (T>8) stay on the bulk prefill path so `conv_w`
-        // is not re-read T times across T*80 half-occupied threadgroups.
+        // is not re-read T times across T*80 half-occupied threadgroups. LoRA on the input
+        // projections is already in `qkv`/`z`/`bl`/`al`; with one on out_proj the kernel emits the
+        // Hugging Face head order and the adapted projection runs as on the unfused path.
         if (state.is_some() || mm == crate::MatmulImpl::Fast)
             && crate::eval::params::use_gdn_fused_decode(b, t)
-            && lora.iter().all(Option::is_none)
             && self.conv_w.dtype() == dt
             && st.conv.dtype() == dt
             && qkv.dtype() == dt
@@ -527,7 +285,10 @@ impl GatedDeltaNet {
             && dk <= 256
             && kk >= 1
         {
-            let out_tiled_hk = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0);
+            let out_tiled_hk = match lora[4] {
+                Some(_) => 0,
+                None => self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)).unwrap_or(0),
+            };
             let (post, conv_next, s1, steps, lazy_keep) = fused_t1::forward_t1_fused(
                 &st.conv,
                 qkv,
@@ -549,7 +310,10 @@ impl GatedDeltaNet {
                 self.eps,
                 capture_steps,
             )?;
-            let out = self.out.forward_with(&post, mm)?;
+            let out = match lora[4] {
+                Some(_) => self.out_adapted(&post, b, t, lora[4], mm)?,
+                None => self.out.forward_with(&post, mm)?,
+            };
             return Ok((out, LinearState { conv: conv_next, s: s1 }, steps, lazy_keep));
         }
         // conv over [previous window | new rows], then SiLU; the next window is the last K-1 rows
@@ -595,135 +359,34 @@ impl GatedDeltaNet {
         let zf = z.try_reshape(&[b, t, hv, dv])?.try_astype(Dtype::F32)?;
         let gate = if self.sigmoid_gate { sigmoid_f32(&zf)? } else { silu_f32(&zf)? };
         let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?;
-        let g_flat = crate::lora::scale_input(&g.try_reshape(&[b, t, nv])?, lora[4])?;
+        let out = self.out_adapted(&g.try_reshape(&[b, t, nv])?, b, t, lora[4], mm)?;
+        Ok((out, LinearState { conv: conv_next, s: s1 }, step_states, lazy_keep))
+    }
+
+    /// out_proj (with its adapter `lora`) on the gated output `g` [B, T, Hv * Dv] in the Hugging
+    /// Face head order: the base reads the file's (possibly tiled) order, the adapter the HF one.
+    fn out_adapted(&self, g: &Array, b: usize, t: usize, lora: Option<&crate::lora::LoraLayer>, mm: crate::MatmulImpl) -> Result<Array> {
+        let (hv, dv) = (self.cfg.num_v_heads, self.cfg.v_head_dim);
+        let g_flat = crate::lora::scale_input(g, lora)?;
         let g = g_flat.try_reshape(&[b, t, hv, dv])?;
         let mut gt = g.clone();
         if let Some(hk) = self.out_tiled.filter(|&k| k > 0 && hv.is_multiple_of(k)) {
             // grouped head g * R + r -> tiled position r * Hk + g
             gt = g.try_reshape(&[b, t, hk, hv / hk, dv])?.try_transpose(&[0, 1, 3, 2, 4])?.try_contiguous()?;
         }
-        let out = self.out.forward_with(&gt.try_reshape(&[b, t, nv])?, mm)?;
-        // out_proj's adapter reads the Hugging Face head order (the base reads the file's)
-        let [out] = crate::lora::adapt_all(vec![out], &g_flat, &lora[4..])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
-        Ok((out, LinearState { conv: conv_next, s: s1 }, step_states, lazy_keep))
+        let out = self.out.forward_with(&gt.try_reshape(&[b, t, hv * dv])?, mm)?;
+        let [out] = crate::lora::adapt_all(vec![out], &g_flat, &[lora])?.try_into().map_err(|_| Error::Internal("out_proj yields one output".into()))?;
+        Ok(out)
     }
 }
 
-impl crate::kvcache::KvEstimate {
-    /// Adds the linear-attention layers' recurrent states: `bytes` stored (constant in the
-    /// context), `checkpoint` (the pre-call states a chunked call holds for its rollback) and
-    /// `transient` (one multi-token call's state buffers), each to its field and to the peak.
-    pub fn with_linear_states(mut self, bytes: usize, checkpoint: usize, transient: usize) -> crate::kvcache::KvEstimate {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(checkpoint);
-        self.transient_bytes = self.transient_bytes.saturating_add(transient);
-        self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(checkpoint).saturating_add(transient);
-        self
-    }
-}
-
-/// Layer `i`'s mixer kind under `config` (a format error past the end of `layer_types`).
-pub(crate) fn layer_kind(config: &crate::nn::Config, i: usize) -> Result<LayerKind> {
-    match &config.hybrid {
-        Some(h) => h.layer_types.get(i).copied().ok_or_else(|| Error::Format(format!("{} layer_types for {} layers", h.layer_types.len(), config.num_layers))),
-        None => Ok(LayerKind::Full),
-    }
-}
-
-/// How `LlamaModel::forward_in` runs: as a call of its own, or as one chunk of a chunked call,
-/// which holds the call's checkpoint (the chunk is not atomic by itself) and passes the call's
-/// end as dynamic NTK RoPE's L.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Call {
-    Own,
-    Chunk { rope_end: u64 },
-}
-
-impl Call {
-    /// Dynamic NTK's L for `hidden` (`None`: offset + T).
-    pub(crate) fn rope_len(self) -> Option<u64> {
-        match self {
-            Call::Own => None,
-            Call::Chunk { rope_end } => Some(rope_end),
-        }
-    }
-}
-
-/// A hybrid's multi-token call of `t` tokens that runs as one chunk at the top level
-/// (`atomic = Some(t)`) builds and evaluates its logits with the new linear states inside
-/// `forward`, so it is atomic: a one-chunk checkpoint, rolled back on any error. Otherwise `run`
-/// just builds the lazy logits (decode steps; a chunked call's chunks, under its checkpoint).
-pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<usize>, run: impl FnOnce(&mut crate::kvcache::KvCache) -> Result<Array>) -> Result<Array> {
-    let Some(t) = atomic else { return run(cache) };
-    let ck = cache.checkpoint_chunk(t)?;
-    let out = run(cache).and_then(|y| eval_with_states(&y, cache).map(|()| y));
-    if out.is_err() {
-        cache.rollback(ck);
-    }
-    out
-}
-
-/// Evaluate `y` with every array `cache` holds (a multi-token call's new linear states are not
-/// inputs of its logits; left pending they would pin each layer's conv input and `[S | y]`).
-pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Result<()> {
-    let mut roots = cache.arrays();
-    if let Some(ref hc) = cache.qwen4_last_res_hc {
-        roots.push(hc);
-    }
-    roots.push(y);
-    crate::eval(&roots)
-}
-
-/// `LlamaModel::kv_estimate`: KV rows for the full-attention layers only (activations in the
-/// embedding's dtype), plus the linear layers' states ([`state_estimate`]).
-pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
-    let c = &m.config;
-    let layers = m.inkling2.as_ref().map_or_else(|| m.layers.iter().filter(|l| l.attn().is_some()).count(), |ink| ink.config.cache_slots());
-    let dt = m.activation_dtype();
-    let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
-    let mut est = crate::kvcache::estimate(&dims, prompt, context, config, usage);
-    if let Some(q4) = &m.qwen4 {
-        crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
-    }
-    if let Some(ink) = &m.inkling2 {
-        crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, m.device, prompt, context, config, usage);
-    }
-    if let Some(g4) = &m.gemma4 {
-        crate::gemma4::adjust_kv_estimate(&mut est, g4, c, dt, m.device, m.attn_impl, prompt, context, config, usage);
-    }
-    if let Some(ds) = &m.deepseek2 {
-        crate::deepseek2::adjust_kv_estimate(&mut est, ds, dt, context, config);
-    }
-    if let Some(l4) = &m.llama4
-        && l4.config.attn_chunk_size > 0
-        && context > l4.config.attn_chunk_size
-        && config.store_dt(dt) != dt
-    {
-        let span = l4.config.attn_chunk_size;
-        let widen = 2usize.saturating_mul(crate::alloc::bucket(c.num_kv_heads.saturating_mul(span).saturating_mul(c.head_dim).saturating_mul(dt.size())));
-        est.transient_bytes = est.transient_bytes.saturating_add(widen);
-        est.peak_bytes = est.peak_bytes.saturating_add(widen);
-    }
-    let Some((b, ck, tr)) = state_estimate(m, dt, prompt, context, config, usage) else { return est };
-    // a later unchunked multi-token call is atomic on a hybrid too: on the CPU stream in window
-    // mode its checkpoint holds the whole KV stores (at most what they store), not only a
-    // chunked call's
-    if usage == crate::kvcache::KvUse::MultiTurn && config.window.is_some() && m.device == crate::Device::Cpu {
-        let extra = est.bytes.saturating_sub(est.checkpoint_bytes);
-        est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(extra);
-        est.peak_bytes = est.peak_bytes.saturating_add(extra);
-    }
-    est.with_linear_states(b, ck, tr)
-}
-
-/// The activation dtype of a model whose embedding is `l` (the weights' dtype; f32 for GGUF).
-pub(crate) fn activation_dtype(l: &Linear) -> Dtype {
-    match l {
-        Linear::Dense { w, .. } => w.dtype(),
-        Linear::Quantized { scales, .. } => scales.dtype(),
-        Linear::Gguf { .. } => Dtype::F32,
-    }
-}
+mod config;
+mod hybrid;
+mod prim;
+pub use config::{HybridConfig, LayerKind, LinearAttnConfig};
+pub(crate) use config::{hybrid_from_json, layer_kind};
+pub(crate) use hybrid::{Call, activation_dtype, atomic_call, kv_estimate};
+pub(crate) use prim::{encode_gpu, run_cpu, values};
 
 pub(crate) mod batch_t1;
 pub(crate) mod fused_t1;

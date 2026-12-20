@@ -136,6 +136,13 @@ impl T1FlashDecodeParams {
     }
 }
 
+/// `Array::try_fast_flash_attention` refuses `AttnMask::BidirectionalWindow`: the T1 kernels
+/// and the T2 flash fallbacks implement only the causal mask, and the CPU stream is the flash
+/// definition, so no GPU schedule here may substitute another attention for it.
+fn bidirectional_refused() -> Error {
+    Error::Internal("FastFlashAttention got AttnMask::BidirectionalWindow (refused at op construction)".into())
+}
+
 /// 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
 /// and packed `KvQuant::Q8` (`U32`) across all `D in {64, 128, 256, 512}`, with zero `P_scores`
 /// global scratch buffer.
@@ -150,6 +157,7 @@ fn encode_flash_decode(
     ins: &[Arc<Storage>],
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
+    gated: bool,
 ) -> Result<usize> {
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
     let (qs, ks) = (q.shape(), k.shape());
@@ -161,11 +169,15 @@ fn encode_flash_decode(
         if is_q8 {
             return Err(Error::Internal("FastFlashAttention Q8 K/V not head-strided".into()));
         }
+        if gated {
+            return Err(Error::Internal("gated decode attention needs head-strided K/V (refused at op construction)".into()));
+        }
         return super::attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask);
     };
     let (causal, offset, window) = match mask {
         AttnMask::None => (0u32, 0u32, 0u32),
         AttnMask::Causal { offset, window } => (1u32, offset, window),
+        AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
     };
     let rows = b * h * tq;
     let vis_est = if window > 0 { tk.min(window as usize) } else { tk };
@@ -208,7 +220,7 @@ fn encode_flash_decode(
     let fp_bytes = fp.to_bytes();
 
     let dec_pso = ctx.pipeline(&dec_kname)?;
-    let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce_{}", node.dtype().name()))?;
+    let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce{}_{}", if gated { "_gated" } else { "" }, node.dtype().name()))?;
 
     enc.set_pipeline(&dec_pso);
     enc.set_buffer(0, ins[0].buffer(), 0);
@@ -222,6 +234,9 @@ fn encode_flash_decode(
     enc.set_buffer(0, partials.buffer(), 0);
     enc.set_buffer(1, out.buffer(), 0);
     enc.set_bytes(2, &fp_bytes);
+    if gated {
+        enc.set_buffer(3, ins[3].buffer(), inputs[3].offset() * inputs[3].dtype().size());
+    }
     enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(32), rows, 1), MTLSize::x(32));
 
     scratch.push(partials);
@@ -231,9 +246,10 @@ fn encode_flash_decode(
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
 /// - Decode (`Tq <= 4`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
-///   dense `Tk >= 256` or packed `KvQuant::Q8`):
+///   dense `Tk >= 1` or packed `KvQuant::Q8`):
 ///   2-dispatch register-resident `t1_attn_flash_decode` + `t1_attn_flash_decode_reduce`
-/// - Otherwise falls back cleanly to T2 `flash::encode_gpu` (`D <= 256`) or `attention::encode_decode`.
+/// - Otherwise falls back cleanly to T2 `flash::encode_gpu` (`D <= 512`, every D this node takes: the
+///   CPU stream's `flash::run_cpu` bits) or `attention::encode_decode`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
     ctx: &kernels::Context,
@@ -268,6 +284,7 @@ pub(crate) fn encode_gpu(
         let (causal, offset, window) = match mask {
             AttnMask::None => (0u32, 0u32, 0u32),
             AttnMask::Causal { offset, window } => (1u32, offset, window),
+            AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
         };
         let params = T1FlashAttnAsymParams {
             b: b as u32,
@@ -302,17 +319,17 @@ pub(crate) fn encode_gpu(
     let br = if d >= 256 { 16 } else { 32 };
     let prefill_tgs = tq.div_ceil(br).saturating_mul(b).saturating_mul(h);
     let small_tq_decode = (1..=T1_FLASH_MIN_TQ).contains(&tq)
-        && (is_q8 || tk >= super::params::T1_DECODE_SPLITK_MIN_TK)
+        && (is_q8 || tk > 0)
         && prefill_tgs < 64;
     if (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
         && matches!(d, 64 | 128 | 256 | 512)
         && (is_q8 || ctx.caps.simdgroup_f16_f32)
     {
-        return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch);
+        return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, false);
     }
 
     if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 128 | 256 | 512) {
-        if d <= 256 {
+        if d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
             return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
         }
@@ -326,7 +343,7 @@ pub(crate) fn encode_gpu(
             ks as u64
         }
         _ => {
-            if d <= 256 {
+            if d <= crate::flash::MAX_D {
                 let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
                 return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
             }
@@ -336,6 +353,7 @@ pub(crate) fn encode_gpu(
     let (causal, offset, window) = match mask {
         AttnMask::None => (0u32, 0u32, 0u32),
         AttnMask::Causal { offset, window } => (1u32, offset, window),
+        AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
     };
     let params = T1FlashAttnParams {
         b: b as u32,
@@ -512,119 +530,6 @@ pub(crate) fn encode_qsa_gpu(
     Ok(2)
 }
 
-struct T1RelSinkParams {
-    b: u32,
-    h: u32,
-    hkv: u32,
-    tq: u32,
-    tk: u32,
-    d: u32,
-    offset: u32,
-    window: u32,
-    extent: u32,
-    scale: f32,
-    kv_hs: u64,
-    k_off: u64,
-    v_off: u64,
-    rt_off: u64,
-}
-
-impl T1RelSinkParams {
-    fn to_bytes(&self) -> [u8; 80] {
-        let mut out = [0u8; 80];
-        out[0..4].copy_from_slice(&self.b.to_ne_bytes());
-        out[4..8].copy_from_slice(&self.h.to_ne_bytes());
-        out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
-        out[12..16].copy_from_slice(&self.tq.to_ne_bytes());
-        out[16..20].copy_from_slice(&self.tk.to_ne_bytes());
-        out[20..24].copy_from_slice(&self.d.to_ne_bytes());
-        out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
-        out[28..32].copy_from_slice(&self.window.to_ne_bytes());
-        out[32..36].copy_from_slice(&self.extent.to_ne_bytes());
-        // 36..40: _pad0
-        out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
-        // 44..48: _pad1
-        out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
-        out[56..64].copy_from_slice(&self.k_off.to_ne_bytes());
-        out[64..72].copy_from_slice(&self.v_off.to_ne_bytes());
-        out[72..80].copy_from_slice(&self.rt_off.to_ne_bytes());
-        out
-    }
-}
-
-/// Encode `Prim::FastRelSinkAttention` on GPU via `t1_attn_rel_sink_prefill_d{64,128,256}_{dt}`
-/// when `Tq >= 16` and `D in {64, 128, 256}`, falling back to T2 `inkling2::encode_rel_sink_gpu`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_rel_sink_gpu(
-    ctx: &kernels::Context,
-    enc: &NodeEncoder<'_>,
-    (tk, offset, window, extent): (u32, u32, u32, u32),
-    node: &Array,
-    inputs: &[Array],
-    ins: &[Arc<Storage>],
-    out: &Storage,
-    scratch: &mut Vec<Arc<Storage>>,
-) -> Result<usize> {
-    let (q, k, v, rt) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3]);
-    let &[b, h, tq, d] = q.shape() else {
-        return Err(Error::Internal("FastRelSinkAttention Q is not 4-D".into()));
-    };
-    let &[_, hkv, _, _] = k.shape() else {
-        return Err(Error::Internal("FastRelSinkAttention K is not 4-D".into()));
-    };
-
-    let kv_hs = match (kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())) {
-        (Some(ks), Some(vs))
-            if ks == vs
-                && ctx.caps.simdgroup_f16_f32
-                && tq >= T1_FLASH_MIN_TQ
-                && matches!(d, 64 | 128 | 256) =>
-        {
-            ks as u64
-        }
-        _ => {
-            return crate::inkling2::encode_rel_sink_gpu(
-                (ctx, enc),
-                (tk, offset, window, extent),
-                node,
-                inputs,
-                ins,
-                out,
-                scratch,
-            );
-        }
-    };
-
-    let params = T1RelSinkParams {
-        b: b as u32,
-        h: h as u32,
-        hkv: hkv as u32,
-        tq: tq as u32,
-        tk,
-        d: d as u32,
-        offset,
-        window,
-        extent,
-        scale: reference::ops::rsqrt(d as f32),
-        kv_hs,
-        k_off: k.offset() as u64,
-        v_off: v.offset() as u64,
-        rt_off: rt.offset() as u64,
-    };
-    let dtag = crate::kvcache::kernel_dt(q.dtype(), k.dtype());
-    let pso = ctx.pipeline(&format!("t1_attn_rel_sink_prefill_d{d}_{dtag}"))?;
-    enc.set_pipeline(&pso);
-    enc.set_buffer(0, ins[0].buffer(), q.offset() * q.dtype().size());
-    enc.set_buffer(1, ins[1].buffer(), 0);
-    enc.set_buffer(2, ins[2].buffer(), 0);
-    enc.set_buffer(3, ins[3].buffer(), 0);
-    enc.set_buffer(4, out.buffer(), 0);
-    enc.set_bytes(5, &params.to_bytes());
-    let grid = MTLSize::new(tq.div_ceil(32), b * h, 1);
-    enc.dispatch_threadgroups(grid, MTLSize::x(128));
-    Ok(1)
-}
-
 #[repr(C)]
 struct T1ShortConvParams {
     b: u32,
@@ -687,4 +592,24 @@ pub(crate) fn encode_shortconv_gpu(
     }
     enc.dispatch_threadgroups(MTLSize::x(total.div_ceil(256)), MTLSize::x(256));
     Ok(1)
+}
+
+/// Encode `Prim::FastFlashDecodeGated`: the split-K decode of `encode_flash_decode` with the gate folded into the reduce.
+/// Anything the decode kernels cannot take is an error, never an ungated result (the op is built only for shapes they take).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_flash_decode_gated(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    scale_bits: u32,
+    mask: AttnMask,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<usize> {
+    if !ctx.caps.simdgroup_f16_f32 || inputs.len() != 4 || inputs[0].shape()[2] != 1 || !matches!(inputs[0].shape()[3], 64 | 128 | 256 | 512) || inputs[1].dtype() == crate::Dtype::U32 {
+        return Err(Error::Unsupported("gated decode attention needs simdgroup_f16_f32, one query row, D in {64, 128, 256, 512} and dense K/V".into()));
+    }
+    encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, true)
 }

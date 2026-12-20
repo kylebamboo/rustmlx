@@ -11,8 +11,14 @@ use kernels::metal::MTLSize;
 use kernels::{MlaAttnParams, THREADGROUP};
 use std::sync::Arc;
 
+mod decode_mm;
+
 /// Maximum score scratch buffer per chunk (32 MiB) so long-context prefill stays bounded.
 const MLA_SCRATCH_CAP_BYTES: usize = 32 << 20;
+/// Decode split-K: fewest keys per split, split-count ceiling, and threadgroups to aim for.
+const MLA_MIN_KEYS_PER_SPLIT: usize = 64;
+const MLA_MAX_SPLITS: usize = 128;
+const MLA_TARGET_TGS: usize = 1024;
 
 impl Array {
     /// Tier T2 exact Multi-head Latent Attention over a single-head compressed latent KV cache.
@@ -297,11 +303,18 @@ pub(crate) fn encode_fast_mla_gpu(
         return Ok(1);
     }
 
+    // `simdgroup_matrix` decode (heads as the M dimension): one threadgroup per 8 heads and key split.
+    let shape = decode_mm::Shape { b, h, tk, dk, dv: dv as usize };
+    let words = decode_mm::Words { tq: tq32, tk: tk32, dk: dk32, dv, offset, causal, scale_bits, q_off: base_q_off, kv_off: base_kv_off };
+    if let Some(n) = decode_mm::encode((ctx, enc), (shape, words), (q_dt, kv_dt), (ptag, qtag), (ins, out, scratch))? {
+        return Ok(n);
+    }
+
     let rows = b
         .checked_mul(h)
         .and_then(|v| v.checked_mul(tq))
         .ok_or_else(|| Error::Unsupported("FastMlaAttention row count overflow".into()))?;
-    let splits = (tk / 64).clamp(1, 256usize.div_ceil(rows.max(1)).clamp(1, 32));
+    let splits = (tk / MLA_MIN_KEYS_PER_SPLIT).clamp(1, MLA_TARGET_TGS.div_ceil(rows.max(1)).clamp(1, MLA_MAX_SPLITS));
     let part_stride = (dv as usize) + 2;
     let bytes_per_row = splits
         .checked_mul(part_stride)
@@ -349,7 +362,7 @@ pub(crate) fn encode_fast_mla_gpu(
         enc.set_buffer(0, partials.buffer(), 0);
         enc.set_buffer(1, out.buffer(), o_byte_off);
         enc.set_bytes(2, &pb);
-        enc.dispatch_threadgroups(MTLSize::new((dv as usize).div_ceil(32), chunk_rows, 1), MTLSize::x(32));
+        enc.dispatch_threadgroups(MTLSize::new((dv as usize).div_ceil(32), chunk_rows, 1), MTLSize::x(256));
         Ok(())
     };
 
@@ -504,7 +517,9 @@ impl crate::kvcache::KvCache {
         };
         let off = self.len();
         let end = off + t;
-        let target = next_mla_cap(0, end);
+        // the reserve hint ([`KvCache::reserve`]) sizes the latent store like the K/V stores
+        let want = end.max(self.reserve_hint());
+        let target = next_mla_cap(0, want);
         let existing = self.mla_kv[layer].as_ref();
         let updated = match existing {
             // `Prim::WriteSlice` is CoW-safe at eval time (`eval.rs` checks `donatable(2, 2)`
@@ -515,7 +530,7 @@ impl crate::kvcache::KvCache {
                 Array::try_write_slice(buf, &z, 2, off)?
             }
             Some(buf) => {
-                let cap = next_mla_cap(buf.shape()[2], end);
+                let cap = next_mla_cap(buf.shape()[2], want);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);
                 if off > 0 {
                     parts.push(buf.try_slice(2, 0, off)?);
@@ -528,7 +543,7 @@ impl crate::kvcache::KvCache {
                 Array::try_concatenate(&refs, 2)?
             }
             None => {
-                let cap = next_mla_cap(0, end);
+                let cap = next_mla_cap(0, want);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);
                 if off > 0 {
                     parts.push(zeros_4d(&[b, 1, off, dk], store_dt, z.device())?);

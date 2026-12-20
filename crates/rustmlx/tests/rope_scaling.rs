@@ -22,6 +22,7 @@ fn oracle_inv(d: usize, base: f64, s: &Scaling, l: u64) -> Vec<f64> {
     let ej = e(base);
     match s {
         Scaling::None => ej,
+        Scaling::FreqDivisors { divisors } => ej.into_iter().zip(divisors).map(|(x, &q)| x / f64::from(q)).collect(),
         Scaling::Linear { factor } => ej.into_iter().map(|x| x / factor).collect(),
         Scaling::Dynamic { factor: f, max_position_embeddings: m } => {
             if (l as f64) <= *m {
@@ -130,6 +131,25 @@ fn scaled_tables_gpu_cpu_and_oracle_agree() {
                 assert_eq!(bits(&c.0, &c.1), want, "{name} dims={dims} base={base} offset={offset} CPU");
             }
         }
+    }
+    // GGUF rope_freqs divisors (Llama 3.1 style: 1, the factor, and non-dyadic smoothed values)
+    for (dims, base) in [(128usize, 500_000.0), (96, 10_000.0), (6, 10_000.0)] {
+        let divisors: Vec<f32> = (0..dims / 2).map(|j| [1.0, 8.0, 2.694_53, 3.0, 1.000_1][j % 5]).collect();
+        let sc = Scaling::FreqDivisors { divisors };
+        for (offset, t) in [(0u32, 33usize), (131_072, 5)] {
+            let g = rope::scaled_tables(offset, t, dims, base, &sc, 0, Device::Gpu).unwrap();
+            let c = rope::scaled_tables(offset, t, dims, base, &sc, 0, Device::Cpu).unwrap();
+            let inv = oracle_inv(dims, base, &sc, 0);
+            let got: Vec<u64> = reference::rope::inv_freq(dims, base, &sc, 0).iter().map(|x| x.to_bits()).collect();
+            assert_eq!(got, inv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "divisors dims={dims} inv_freq");
+            let want = oracle_tables(offset, t, &inv, 1.0);
+            assert_eq!(bits(&g.0, &g.1), want, "divisors dims={dims} offset={offset} GPU");
+            assert_eq!(bits(&c.0, &c.1), want, "divisors dims={dims} offset={offset} CPU");
+        }
+    }
+    // the wrong length, a zero or a non-finite divisor are refused
+    for bad in [vec![1.0f32; 3], vec![1.0, 0.0, 1.0, 1.0], vec![1.0, f32::INFINITY, 1.0, 1.0], vec![1.0, -2.0, 1.0, 1.0]] {
+        assert!(rope::scaled_tables(0, 4, 8, 10_000.0, &Scaling::FreqDivisors { divisors: bad.clone() }, 0, Device::Cpu).is_err(), "{bad:?}");
     }
     // the identity scaling reproduces the unscaled tables exactly (attention factor 1)
     let (a, b) = rustmlx::rope_tables(77, 9, 64, 1e6, 1.0, Device::Gpu).unwrap();

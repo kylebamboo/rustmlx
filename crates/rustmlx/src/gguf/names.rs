@@ -1,7 +1,38 @@
 //! GGUF-to-HuggingFace tensor name mapping and Llama Q/K row un-permutation.
 
-use super::model::Arch;
+use super::config::{Arch, ModelConfig, RopeScaling};
 use crate::{Array, Error, Result};
+
+/// Resolve GGUF YaRN RoPE scaling metadata into [`crate::rope::Scaling`].
+pub(super) fn resolve_rope_scaling(arch: Arch, rs: &RopeScaling, context_length: Option<u64>) -> crate::rope::Scaling {
+    if rs.kind.as_deref() == Some("yarn")
+        && let Some(factor) = rs.factor.filter(|&f| f.is_finite() && f > 1.0)
+    {
+        // a missing original length is the training context, as in the GGUF reference
+        let orig = rs.original_context_length.filter(|&n| n > 0).or(context_length.filter(|&n| n > 0)).unwrap_or(4096) as f64;
+        let beta_fast = rs.yarn_beta_fast.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(32.0);
+        let beta_slow = rs.yarn_beta_slow.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(1.0);
+        let attention_factor = if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) {
+            1.0
+        } else {
+            let base_af = match rs.yarn_log_mul.filter(|&v| v.is_finite() && v > 0.0) {
+                Some(m) => reference::rope::yarn_mscale(factor, 1.0) / reference::rope::yarn_mscale(factor, m),
+                None => reference::rope::yarn_mscale(factor, 1.0),
+            };
+            base_af * rs.attn_factor.filter(|&v| v.is_finite() && v > 0.0).unwrap_or(1.0)
+        };
+        crate::rope::Scaling::Yarn {
+            factor,
+            original_max_position_embeddings: orig,
+            beta_fast,
+            beta_slow,
+            truncate: true,
+            attention_factor,
+        }
+    } else {
+        crate::rope::Scaling::default()
+    }
+}
 
 /// (layer, part) of a tensor name: `blk.3.attn_q.weight` -> (Some(3), "attn_q"); top-level
 /// tensors -> (None, "").
@@ -44,9 +75,9 @@ pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
         return hf_name(gguf, layers);
     };
     let (base, suffix) = p.split_once('.').map_or((p, None), |(b, s)| (b, Some(s)));
-    let moe_mod = || super::moe::hf_module(base).filter(|_| suffix == Some("weight")).map(|m| format!("{m}.weight"));
+    let moe_mod = || super::moe::hf_module(base).filter(|_| suffix == Some("weight") || (base == "exp_probs_b" && suffix == Some("bias"))).map(|m| format!("{m}.{}", suffix.unwrap_or("weight")));
     let module = match arch {
-        Arch::Llama | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 => moe_mod(),
+        Arch::Llama | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Llama4 | Arch::MiniCpm5Moe => moe_mod(),
         Arch::Qwen35 => super::hybrid::hf_module(base, suffix),
         Arch::Qwen35Moe | Arch::Qwen4Exp => moe_mod().or_else(|| super::hybrid::hf_module(base, suffix)),
         Arch::Phi3 => super::moe::phi3_hf_module(base, suffix),
@@ -61,7 +92,7 @@ pub fn hf_name_for(arch: Arch, gguf: &str, layers: usize) -> Option<String> {
     }
 }
 
-/// The Hugging Face name of a llama.cpp tensor name, for layers `0..layers`.
+/// The Hugging Face name of a GGUF reference tensor name, for layers `0..layers`.
 pub fn hf_name(gguf: &str, layers: usize) -> Option<String> {
     let (base, suffix) = gguf.rsplit_once('.')?;
     if suffix != "weight" && suffix != "bias" {
@@ -96,7 +127,7 @@ pub fn hf_name(gguf: &str, layers: usize) -> Option<String> {
     Some(format!("model.layers.{i}.{module}.{suffix}"))
 }
 
-/// Undo llama.cpp's Q/K permutation for `heads` heads of `head_dim` rows: stored row
+/// Undo the GGUF reference's Q/K permutation for `heads` heads of `head_dim` rows: stored row
 /// `h*hd + 2i + j` is Hugging Face row `h*hd + j*hd/2 + i`. `a` is [heads*hd, ...] (a
 /// weight) or [heads*hd] (a bias). A pure reordering, so exact.
 pub fn unpermute_rows(a: &Array, heads: usize, head_dim: usize) -> Result<Array> {
@@ -110,4 +141,27 @@ pub fn unpermute_rows(a: &Array, heads: usize, head_dim: usize) -> Result<Array>
     let mut perm = vec![0, 2, 1];
     perm.extend(3..split.len());
     a.try_reshape(&split)?.try_transpose(&perm)?.try_reshape(a.shape())
+}
+
+/// A plain `llama` file's global `rope_freqs.weight` (the converters' Llama 3.1 factors, F32
+/// `[head_dim / 2]`), when it is the only RoPE scaling: llama.cpp divides each inverse
+/// frequency by it. `None` otherwise (per-layer or long/short factors stay refused).
+pub(super) fn llama_rope_divisors(g: &super::Gguf, mc: &ModelConfig) -> Result<Option<Vec<f32>>> {
+    let rs = &mc.rope_scaling;
+    if mc.arch != Arch::Llama || !rs.freq_factors || g.info("rope_freqs.weight").is_none() {
+        return Ok(None);
+    }
+    let others = ["rope_factors_long.weight", "rope_factors_short.weight"].iter().any(|n| g.info(n).is_some())
+        || g.tensors().iter().any(|t| t.name.starts_with("blk.") && t.name.contains(".rope_f"));
+    if others || mc.config.rope_scaling != crate::rope::Scaling::None || !(RopeScaling { freq_factors: false, ..rs.clone() }).is_identity() {
+        return Ok(None);
+    }
+    let half = mc.config.head_dim / 2;
+    let rt = g.need("rope_freqs.weight")?;
+    if rt.ty != super::GgmlType::F32 || rt.shape() != [half] {
+        return Err(Error::Format(format!("rope_freqs.weight must be F32 [{half}], got {:?} {}", rt.shape(), rt.ty.name())));
+    }
+    let v: Vec<f32> = g.array("rope_freqs.weight")?.to_vec()?;
+    crate::rope::check_dims(&crate::rope::Scaling::FreqDivisors { divisors: v.clone() }, mc.config.head_dim)?;
+    Ok(Some(v))
 }

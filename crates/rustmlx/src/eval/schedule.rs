@@ -31,7 +31,7 @@ pub(crate) static SCRATCH_CAP_FORCE: std::sync::atomic::AtomicUsize = std::sync:
 
 /// Dispatches after which the open command buffer is committed without waiting (host/GPU
 /// overlap). Only the schedule changes: dispatches run in the same order with the same
-/// inputs. See docs/ROADMAP.md, "Performance analysis", for the measurement.
+/// inputs. See docs/PERFORMANCE.md, "Performance analysis", for the measurement.
 pub(super) const SUBMIT_DISPATCHES: usize = 64;
 
 /// An open command buffer and its encoder. RAII sequencing is explicit, not left to field
@@ -447,14 +447,15 @@ mod tests {
     }
 
     /// Host/GPU overlap: a long graph is committed in chunks of SUBMIT_DISPATCHES without
-    /// waiting, and waited for once. Each step reads the previous one's output (1 Mi
-    /// elements, so the GPU is still busy when the host finishes encoding): results read
+    /// waiting, and waited for once. Each step reads the previous one's output (256 Ki
+    /// elements: 197 MiB of outputs in all, under the 256 MiB byte limit, which would add
+    /// submissions of its own; `tests/flush_pipeline.rs` covers that): results read
     /// before their command buffer completed, or inputs released early, would show here.
     #[test]
     fn long_graphs_are_committed_in_chunks() {
         use crate::{Array, Device};
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let n = 1 << 20;
+        let n = 1 << 18;
         let one = Array::from_slice(&vec![1.0; n], &[n], Device::Gpu).unwrap();
         let steps = 3 * SUBMIT_DISPATCHES + 5;
         let mut x = Array::from_slice(&vec![0.0; n], &[n], Device::Gpu).unwrap();
@@ -465,6 +466,36 @@ mod tests {
         eval_with(&[&x], EvalOptions { fuse: false }).unwrap(); // one dispatch per step
         assert_eq!(LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - before, steps.div_ceil(SUBMIT_DISPATCHES));
         assert!(x.to_vec().unwrap().iter().all(|&v| v == steps as f32));
+    }
+
+    /// The same long graph with 4 MiB outputs (788 MiB in all): the 256 MiB byte limit is passed
+    /// three times, and each time the host waits for the oldest command buffer only while a
+    /// newer one is queued (never draining the GPU). Submissions: the four of the
+    /// SUBMIT_DISPATCHES limit, plus two where the open buffer joins the queue at a quarter of the byte
+    /// limit (64 MiB, 16 steps) once the limit is passed.
+    /// Values read afterwards check that no input was released before its consumer finished.
+    #[test]
+    fn long_graphs_with_large_outputs_pass_the_byte_limit() {
+        use crate::{Array, Device};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = 1 << 20;
+        let one = Array::from_slice(&vec![1.0; n], &[n], Device::Gpu).unwrap();
+        let steps = 3 * SUBMIT_DISPATCHES + 5;
+        let mut x = Array::from_slice(&vec![0.0; n], &[n], Device::Gpu).unwrap();
+        let mut mid = None;
+        for i in 0..steps {
+            x = &x + &one;
+            if i == 100 {
+                mid = Some(x.clone());
+            }
+        }
+        assert!(steps * n * 4 > 3 * BATCH_MAX_BYTES);
+        let before = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
+        eval_with(&[&x], EvalOptions { fuse: false }).unwrap();
+        let used = LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - before;
+        assert_eq!(used, steps.div_ceil(SUBMIT_DISPATCHES) + 2, "the four dispatch-limit submissions plus two byte-limit ones");
+        assert!(x.to_vec().unwrap().iter().all(|&v| v == steps as f32));
+        assert!(mid.unwrap().to_vec().unwrap().iter().all(|&v| v == 101.0));
     }
 
     /// Review finding: the batch cap counted nodes, not dispatches; a concatenate issues one

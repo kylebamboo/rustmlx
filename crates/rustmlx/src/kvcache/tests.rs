@@ -20,7 +20,7 @@ fn window_prefill_scores_are_split_within_the_scratch_budget() {
 
 #[test]
 fn rows_before_growth_follows_the_growth_steps() {
-    for (rows, from) in [(256, 0), (300, 256), (512, 256), (32_768, 16_384), (33_284, 32_768), (65_536, 32_768), (98_304, 65_536)] {
+    for (rows, from) in [(256, 0), (300, 256), (512, 256), (4096, 2048), (8192, 4096), (12_288, 8192), (32_768, 28_672), (36_864, 32_768), (65_536, 61_440)] {
         assert_eq!(rows_before_growth(rows), from, "{rows}");
     }
 }
@@ -45,7 +45,7 @@ fn window_estimate_counts_the_real_score_block() {
     // at the 4B scale: 63 rows of 33283 keys per block (just under 128 MiB)
     let m4 = KvDims { layers: 36, ..m };
     let est = estimate(&m4, 1 << 20, 1 << 20, &KvCacheConfig { sinks: 4, ..win(32_768) }, U);
-    assert_eq!(est.transient_bytes, 2 * (dense(33_283) + 2 * 63 * (32 * 33_283 * 2)));
+    assert_eq!(est.transient_bytes, 3 * (dense(33_283) + 2 * 63 * (32 * 33_283 * 2)));
 }
 
 // ---- rollback under a deterministic eval failure --------------------------------------------
@@ -96,6 +96,8 @@ fn model(dev: Device) -> LlamaModel {
         hybrid: None,
         language_model_prefix: false,
         layer_attn: None,
+        attn_temp_scale: None,
+        sliding_window: None,
     };
     LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
@@ -262,25 +264,28 @@ fn kv_attention_never_writes_past_its_rows() {
 
 /// 256-aligned (`Exact`) and 128-aligned (`Flash`) zero-copy SWA window views in
 /// `KvCache::attend_window`: cached prefill + 1-by-1 decode past 512 tokens (`w0 = 256`, `512`)
-/// matches full `[0..need]` causal-window attention bit-for-bit on both `Exact` and `Flash`, and
-/// `D = 512` runs natively on `Exact` (even when `Flash` is requested).
+/// matches full `[0..need]` causal-window attention bit-for-bit on both `Exact` and `Flash`, at
+/// `D = 64` and `D = 512` (flash's widest head dim: a 128-aligned view, not a fallback to `Exact`).
 #[test]
 fn attend_window_aligned_slicing_and_d512_match_full_history() {
     let mut rng = reference::rng::Rng::new(7788);
     let mut vals = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform(-1.2, 1.2)).collect() };
     let (h, hkv, total, win) = (4usize, 2usize, 560usize, 40u32);
-    for (d, attn) in [(64usize, crate::AttnImpl::Exact), (64, crate::AttnImpl::Flash), (512, crate::AttnImpl::Flash)] {
-        let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
+    let mut d512 = vec![];
+    for (d, attn) in [(64usize, crate::AttnImpl::Exact), (64, crate::AttnImpl::Flash), (512, crate::AttnImpl::Exact), (512, crate::AttnImpl::Flash)] {
         let (q_all, k_all, v_all) = (vals(h * total * d), vals(hkv * total * d), vals(hkv * total * d));
         let q_full = Array::from_slice(&q_all, &[1, h, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
         let k_full = Array::from_slice(&k_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
         let v_full = Array::from_slice(&v_all, &[1, hkv, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
-        let want_out = eff
+        let want_out = attn
             .attend(&q_full, &k_full, &v_full, 0.125, AttnMask::Causal { offset: 0, window: win })
             .unwrap();
         let want_all = crate::eval::eval_with(&[&want_out], crate::eval::EvalOptions { fuse: false })
             .and_then(|()| want_out.to_bits())
             .unwrap();
+        if d == 512 {
+            d512.push(want_all.clone());
+        }
 
         let mut cache = KvCache::new(1, KvCacheConfig { store_dtype: Some(Dtype::BF16), ..Default::default() });
         let pre = 520usize;
@@ -313,4 +318,189 @@ fn attend_window_aligned_slicing_and_d512_match_full_history() {
             }
         }
     }
+    // the D = 512 `Flash` runs are flash, not `Exact` (the two give different bits here)
+    assert_ne!(d512[0], d512[1], "D 512: Flash == Exact");
+}
+
+/// `KvCache::attend_window_mode` in the Fast tier: 1-by-1 decode from an empty cache takes the T1
+/// split-K kernel at every key count (1, 63, 64, ... up to 200 keys; the T2 flash decode before
+/// December 2026 below 256) and matches full-history exact attention within the T1 tolerance, at
+/// every T1 head dim and on a windowed layer whose 128-aligned view starts at 128 (`w0`).
+#[test]
+fn fast_decode_from_one_key_matches_full_history_across_head_dims_and_windows() {
+    let mut rng = reference::rng::Rng::new(4242);
+    let mut vals = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform(-1.0, 1.0)).collect() };
+    let (h, hkv, total) = (4usize, 2usize, 200usize);
+    for d in [64usize, 128, 256, 512] {
+        for win in [0u32, 40] {
+            let (q_all, k_all, v_all) = (vals(h * total * d), vals(hkv * total * d), vals(hkv * total * d));
+            let to = |x: &[f32], heads: usize| Array::from_slice(x, &[1, heads, total, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+            let (q_full, k_full, v_full) = (to(&q_all, h), to(&k_all, hkv), to(&v_all, hkv));
+            let scale = (d as f32).recip().sqrt();
+            let want = crate::AttnImpl::Exact
+                .attend(&q_full, &k_full, &v_full, scale, AttnMask::Causal { offset: 0, window: win })
+                .unwrap()
+                .astype(Dtype::F32)
+                .to_vec()
+                .unwrap();
+            let mut cache = KvCache::new(1, KvCacheConfig { store_dtype: Some(Dtype::BF16), ..Default::default() });
+            for pos in 0..total {
+                let sl = |a: &Array| a.slice(2, pos, pos + 1);
+                let (o, kv) = cache
+                    .attend_window_mode(0, &sl(&q_full), &sl(&k_full), &sl(&v_full), scale, win, crate::AttnImpl::Flash, true)
+                    .unwrap();
+                cache.commit(vec![Some(kv)], vec![None], 1);
+                let got = o.astype(Dtype::F32).to_vec().unwrap();
+                for hh in 0..h {
+                    for i in 0..d {
+                        let (g, w) = (got[hh * d + i], want[(hh * total + pos) * d + i]);
+                        assert!((g - w).abs() <= 2e-2 + 2e-2 * w.abs(), "d={d} win={win} pos={pos} h={hh} i={i}: {g} vs {w}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A model-wide sliding window (Mistral / Mixtral v0.1) refuses context shift and every cache
+/// mode that would show keys beyond it; `--kv-window N <= W` without sinks is accepted.
+#[test]
+fn model_sliding_window_refuses_context_shift_and_wider_cache_windows() {
+    let mut m = model(Device::Cpu);
+    assert!(context_shift_unsupported(&m, &KvCacheConfig::default()).is_none());
+    let fp = |m: &LlamaModel| crate::serve::slot_store::model_fingerprint(m, &KvCacheConfig::default(), "id").unwrap();
+    let before = fp(&m);
+    m.config.sliding_window = Some(64);
+    assert_ne!(fp(&m), before, "saved KV of a full-attention run would restore under the window");
+    assert!(context_shift_unsupported(&m, &KvCacheConfig::default()).is_some_and(|why| why.contains("sliding-window")));
+    let win = |w, s| KvCacheConfig { window: Some(w), sinks: s, ..Default::default() };
+    for bad in [win(65, 0), win(64, 4), KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() }] {
+        assert!(matches!(m.new_cache_with(bad), Err(Error::Unsupported(_))), "{bad:?}");
+    }
+    for ok in [KvCacheConfig::default(), win(64, 0), win(8, 0), KvCacheConfig { quant: Some(KvQuant::Q8), ..win(32, 0) }] {
+        assert!(m.new_cache_with(ok).is_ok(), "{ok:?}");
+    }
+}
+
+/// `--low-mem` picks flash for head dims up to flash's 512 (T2 and T1), not beyond (it was 256).
+#[test]
+fn low_mem_flash_covers_head_dims_up_to_512() {
+    let mut m = model(Device::Cpu);
+    for (hd, want) in [(64, true), (256, true), (384, true), (512, true), (513, false), (576, false)] {
+        m.config.head_dim = hd;
+        assert_eq!(m.low_mem_flash(), want, "head_dim {hd}");
+    }
+}
+
+/// A gpt-oss model is named in the persisted-KV fingerprint (not labelled a generic model) and
+/// refuses context shift (its window is in the gpt-oss extra, not `config.sliding_window`).
+#[test]
+fn gpt_oss_is_fingerprinted_and_refuses_context_shift() {
+    let mut m = model(Device::Cpu);
+    let fp = |m: &LlamaModel| crate::serve::slot_store::model_fingerprint(m, &KvCacheConfig::default(), "id").unwrap();
+    assert!(fp(&m).contains("arch=dense;"), "{}", fp(&m));
+    let n = m.layers.len();
+    let config = crate::gpt_oss::GptOssConfig { sliding_window: 4, is_swa: vec![true; n], num_experts: 1, num_experts_per_tok: 1, expert_intermediate_size: 1 };
+    m.gpt_oss = Some(Box::new(crate::gpt_oss::GptOssExtra { config, layers: vec![] }));
+    assert!(fp(&m).contains("arch=gpt-oss;"), "{}", fp(&m));
+    assert!(context_shift_unsupported(&m, &KvCacheConfig::default()).is_some_and(|why| why.contains("gpt-oss")));
+}
+
+/// Rewinding below a cache's first image row makes it a text cache again (plain RoPE, persistable).
+#[test]
+fn rewinding_past_the_image_rows_forgets_the_image_positions() {
+    let mut c = KvCache::new(1, KvCacheConfig::default());
+    c.mm_record(&[[0; 3], [1; 3]]);
+    assert!(!c.has_mm_positions(), "text rows record nothing");
+    c.len = 2;
+    c.mm_record(&[[2, 2, 2], [2, 2, 3], [4; 3]]);
+    c.len = 5;
+    assert!(c.has_mm_positions());
+    let snap = c.mm_prefix(2);
+    assert!(snap.is_empty(), "a text-only prefix snapshot carries no positions");
+    c.truncate_stateless(4).unwrap_or(());
+    assert!(c.has_mm_positions() && c.mm_pos.len() == 4);
+    c.truncate_stateless(2).unwrap_or(());
+    assert!(!c.has_mm_positions(), "rows 0..2 are text: the cache is a text cache again");
+}
+
+/// Emptying a cache without evaluating it leaves nothing of a failed forward behind: a poisoned
+/// cache with a captured residual forwards again from row 0, like a fresh cache.
+#[test]
+fn forgetting_a_poisoned_cache_makes_it_fresh() {
+    let m = model(Device::Cpu);
+    let toks = tokens(6, 3);
+    let mut fresh = m.new_cache_with(KvCacheConfig::default()).unwrap();
+    let want = m.forward(&toks, &mut fresh, true).unwrap().to_vec().unwrap();
+    let mut c = m.new_cache_with(KvCacheConfig::default()).unwrap();
+    m.forward(&tokens(4, 9), &mut c, true).unwrap();
+    c.poisoned = true;
+    c.qwen4_capture_res_hc = true;
+    c.qwen4_last_res_hc = Some(Array::from_slice(&[0f32], &[1], Device::Cpu).unwrap());
+    assert!(m.forward(&toks, &mut c, true).is_err(), "a poisoned cache refuses forwards");
+    c.forget_stateless().unwrap();
+    assert!(!c.poisoned && !c.qwen4_capture_res_hc && c.qwen4_last_res_hc.is_none() && c.is_empty());
+    assert_eq!(m.forward(&toks, &mut c, true).unwrap().to_vec().unwrap(), want);
+}
+
+/// A reserve hint ([`KvCache::reserve`]) allocates the stores for the final length at the first append, so decoding
+/// across the capacity boundary (256 rows) never reallocates them, and the logits equal an unreserved cache's (which
+/// grows at the boundary) bit for bit, in full, quantised and window modes, on both streams. The hint is per
+/// request: a later call replaces it, forgetting the cache clears it, and the reserved estimate has no growth overlap.
+#[test]
+fn reserved_capacity_never_grows_and_keeps_the_logits_bit_identical() {
+    let m = KvDims { layers: 2, heads: 4, kv_heads: 2, head_dim: 64, dt: Dtype::BF16, device: Device::Gpu, attn: crate::AttnImpl::Exact };
+    let cfg0 = KvCacheConfig::default();
+    let grown = estimate(&m, 250, 300, &cfg0, KvUse::PromptThenDecode);
+    let kept = estimate_reserved(&m, 250, 300, 300, &cfg0, KvUse::PromptThenDecode);
+    assert!(grown.growth_bytes > 0 && kept.growth_bytes == 0 && kept.bytes == grown.bytes);
+    assert_eq!(kept.peak_bytes, grown.peak_bytes - grown.growth_bytes);
+    // a reserve below the context still grows once, from the reserved rows
+    assert_eq!(estimate_reserved(&m, 250, 5000, 300, &cfg0, KvUse::PromptThenDecode).rows, cfg0.rows_at(5000));
+    assert_eq!(estimate_reserved(&m, 250, 300, 0, &cfg0, KvUse::PromptThenDecode), grown);
+    let win = KvCacheConfig { window: Some(16), prefill_chunk: Some(8), ..Default::default() };
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = model(dev);
+        for cfg in [KvCacheConfig::default(), KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() }, win] {
+            let toks = tokens(280, 3);
+            let (mut plain, mut res) = (m.new_cache_with(cfg).unwrap(), m.new_cache_with(cfg).unwrap());
+            res.reserve(10);
+            res.reserve(280); // replaces the last hint
+            m.forward(&toks[..250], &mut plain, true).unwrap().to_bits().unwrap();
+            m.forward(&toks[..250], &mut res, true).unwrap().to_bits().unwrap();
+            let cap = cfg.rows_at(280);
+            assert_eq!((res.capacity(), plain.capacity()), (cap, cfg.rows_at(250)), "{dev:?} {cfg:?}");
+            for &t in &toks[250..] {
+                let x = m.forward(&[t], &mut plain, true).unwrap().to_bits().unwrap();
+                let y = m.forward(&[t], &mut res, true).unwrap().to_bits().unwrap();
+                assert_eq!(x, y, "{dev:?} {cfg:?}: logits at {}", res.len());
+                assert_eq!(res.capacity(), cap, "{dev:?} {cfg:?}: the reserved cache grew");
+            }
+            assert_eq!(visible_rows(&plain), visible_rows(&res));
+        }
+    }
+}
+
+/// The hint belongs to one request: forgetting the cache (and a zero-length rewind, restore or import) clears it, so
+/// the next request's stores are sized by its own prompt, and a smaller hint replaces a larger one.
+#[test]
+fn the_reserve_hint_is_per_request() {
+    let m = model(Device::Gpu);
+    let toks = tokens(10, 5);
+    let mut c = m.new_cache();
+    c.reserve(5000);
+    m.forward(&toks, &mut c, true).unwrap().to_bits().unwrap();
+    assert_eq!(c.capacity(), KvCacheConfig::default().rows_at(5000));
+    c.forget_stateless().unwrap();
+    m.forward(&toks, &mut c, true).unwrap().to_bits().unwrap();
+    assert_eq!(c.capacity(), 256, "a forgotten cache keeps no hint");
+    let mut d = m.new_cache();
+    d.reserve(5000);
+    d.reserve(300); // the next request's hint replaces the last one
+    m.forward(&toks, &mut d, true).unwrap().to_bits().unwrap();
+    assert_eq!(d.capacity(), 512);
+    d.truncate_stateless(0).unwrap();
+    d.forget_stateless().unwrap();
+    m.forward(&toks, &mut d, true).unwrap().to_bits().unwrap();
+    assert_eq!(d.capacity(), 256);
 }

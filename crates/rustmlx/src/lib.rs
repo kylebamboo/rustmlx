@@ -20,19 +20,23 @@ pub mod bert;
 pub mod deepseek2;
 pub mod dpo;
 pub mod embed;
+pub mod encoder;
 mod eval;
 mod filemap;
 pub mod finetune;
 mod flash;
 mod fuse;
 pub mod gemma4;
+pub mod gemma_embed;
 pub mod gguf;
 mod gguf_quant;
 pub mod gguf_quantize;
 pub mod gguf_write;
 pub mod glm5;
+pub mod gpt_oss;
 pub mod grad;
 pub mod grammar;
+pub mod image;
 pub mod hf_to_gguf;
 pub mod imatrix;
 pub mod inkling2;
@@ -41,9 +45,13 @@ pub mod kvcache;
 pub mod linear;
 pub mod llama4;
 pub mod lora;
+pub mod mamba2;
 pub mod mla;
 pub mod moe;
+pub mod mtp;
 pub mod muse;
+pub mod nanbeige;
+pub mod nemotron_h;
 pub mod nn;
 mod nn_config_checks;
 pub mod optim;
@@ -56,10 +64,24 @@ pub mod serve;
 mod sha256;
 pub mod spec;
 pub mod steer;
+pub mod t5;
 pub mod tokenizer;
+pub mod vision;
+/// The tests' temp-file guard (shared with the integration tests).
+#[cfg(test)]
+#[path = "../tests/support/tmp_path.rs"]
+mod tmp_path;
 
 pub use array::{Array, AttnMask, Device, Dtype, ExecMode, MatmulImpl, live_nodes};
 pub use flash::AttnImpl;
+
+/// Test hook: make the Fast tier build its decode ops as on a device without the capabilities the fused norm pair and
+/// the gated decode attention need (they then compose the unfused ops).
+#[doc(hidden)]
+pub fn force_no_fast_fusion(off: bool) {
+    eval::fast_norm::force_no_fast_fusion(off);
+}
+pub use filemap::{map_weight_files, set_map_weight_files, set_prefetch_weight_files};
 pub use gguf_quant::{GgufFormat, GgufWeight};
 pub use eval::{plan_cache_stats, plan_cache_thread_stats, EvalOptions, eval, eval_with, graph_stats};
 pub use kernels::metal::{Error, Result};

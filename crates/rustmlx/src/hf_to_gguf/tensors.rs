@@ -34,6 +34,9 @@ impl Conversion {
             return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
         }
         let raw_cfg = read_json(&dir.join("config.json"))?;
+        if super::mistral4::is_mistral4(&raw_cfg) {
+            return super::mistral4::plan(dir, opts, &raw_cfg);
+        }
         let (arch, extra, cfg) = prepare_config(&raw_cfg)?;
         if arch == HfArch::Qwen3 {
             let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default().to_lowercase();
@@ -50,7 +53,14 @@ impl Conversion {
         for p in shard_paths(dir)? {
             shards.push(SafeTensors::open(&p, Device::Cpu)?);
         }
-        let (tensors, sources, shared_ff) = plan_all_tensors(&shards, arch, hp.layers, &extra, opts.outtype)?;
+        let (mut tensors, mut sources, shared_ff) = plan_all_tensors(&shards, arch, hp.layers, &extra, opts.outtype)?;
+        if let Some(p) = &hp.llama3 {
+            // `generate_extra_tensors` comes first in the reference's tensor order
+            let values = super::rope_freqs::llama3_rope_freqs(p, hp.rope_theta, hp.head_dim.unwrap_or(hp.hidden / hp.heads))?;
+            let name = "rope_freqs.weight".to_string();
+            tensors.insert(0, PlannedTensor { hf_name: name.clone(), name, dims: vec![values.len()], src_dtype: "F32".into(), ty: GgmlType::F32 });
+            sources.insert(0, TensorSource::Generated { values });
+        }
         if let Some(dup) = tensors.iter().enumerate().find(|(i, t)| tensors[..*i].iter().any(|u| u.name == t.name)) {
             return Err(ferr(format!("tensor {:?} appears twice", dup.1.hf_name)));
         }
@@ -105,6 +115,17 @@ impl Conversion {
         }
         let linear = extra.hybrid.map(|h| h.linear);
         Ok(Conversion { arch, metadata: md, tensors, shards, sources, heads: hp.heads, kv_heads: hp.kv_heads, linear })
+    }
+
+    /// A conversion planned by an architecture's own planner.
+    pub(super) fn from_parts(
+        arch: HfArch,
+        metadata: Vec<(String, Value)>,
+        tensors: Vec<PlannedTensor>,
+        shards: Vec<SafeTensors>,
+        sources: Vec<TensorSource>,
+    ) -> Conversion {
+        Conversion { arch, metadata, tensors, shards, sources, heads: 0, kv_heads: 0, linear: None }
     }
 
     /// The GGUF bytes of tensor `i`: converted to its type, transformed/permuted per architecture.
@@ -188,6 +209,9 @@ fn decode_checked_f32(shards: &[SafeTensors], shard: usize, hf_name: &str) -> Re
         .ok_or_else(|| ferr(format!("missing tensor {hf_name:?}")))?;
     let dtype = info.dtype.clone();
     let raw = st.raw_bytes(hf_name)?;
+    // one tensor at a time: the copy is all that is needed, so the resident set does not grow
+    // with the model
+    st.release_tensor_bytes(hf_name);
     let x: Vec<f32> = match dtype.as_str() {
         "F32" => raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
         "F16" => raw.as_chunks::<2>().0.iter().map(|b| reference::fp::f16_to_f32(u16::from_le_bytes(*b))).collect(),
@@ -237,6 +261,7 @@ fn materialize_tensor(
     source: &TensorSource,
 ) -> Result<Vec<u8>> {
     match source {
+        TensorSource::Generated { values } => encode_dense(values, GgmlType::F32, &planned.name),
         TensorSource::Direct { shard, hf_name } => {
             let (x, dt, raw) = decode_checked_f32(shards, *shard, hf_name)?;
             let mut out = if same_dtype(&dt, planned.ty) { raw } else { encode_dense(&x, planned.ty, hf_name)? };
@@ -313,6 +338,26 @@ fn materialize_tensor(
             stacked.extend_from_slice(&ta);
             stacked.extend_from_slice(&tb);
             encode_dense(&stacked, planned.ty, &planned.name)
+        }
+        TensorSource::KvB { shard, hf_name, heads, nope, v, c, value } => {
+            let (x, _, _) = decode_checked_f32(shards, *shard, hf_name)?;
+            let per = nope + v;
+            if x.len() != heads * per * c {
+                return Err(ferr(format!("tensor {hf_name:?}: unexpected element count {}", x.len())));
+            }
+            let mut out = Vec::with_capacity(x.len() / per * if *value { *v } else { *nope });
+            for h in 0..*heads {
+                let base = h * per * c;
+                if *value {
+                    out.extend_from_slice(&x[base + nope * c..base + per * c]);
+                } else {
+                    // [nope, c] -> [c, nope]
+                    for j in 0..*c {
+                        out.extend((0..*nope).map(|r| x[base + r * c + j]));
+                    }
+                }
+            }
+            encode_dense(&out, planned.ty, hf_name)
         }
         TensorSource::ExpertStack2D { experts, rows, cols } => {
             let plane_elems = rows * cols;

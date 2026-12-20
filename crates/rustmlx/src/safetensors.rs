@@ -101,7 +101,7 @@ impl SafeTensors {
     /// (tests the per-tensor path without a huge file).
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<SafeTensors> {
-        let (image, (tensors, metadata)) = FileImage::open(path.as_ref(), max, |file| {
+        let (image, (tensors, metadata)) = FileImage::open(path.as_ref(), max, false, |file, _| {
             let (data_start, tensors, metadata) = parse_header(file)?;
             Ok((data_start, (tensors, metadata)))
         })?;
@@ -148,6 +148,14 @@ impl SafeTensors {
     pub fn raw_bytes(&self, name: &str) -> Result<Vec<u8>> {
         let t = self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
         self.image.bytes(t.begin, t.end)
+    }
+
+    /// Drop the process's resident file pages of `name`'s bytes once they have been copied (see
+    /// `ReadOnlyMap::release`): the bytes stay readable, arrays viewing the file are unaffected.
+    pub(crate) fn release_tensor_bytes(&self, name: &str) {
+        if let Some(t) = self.info(name) {
+            self.image.release(t.begin, t.end);
+        }
     }
 
     /// Whether [`SafeTensors::get`] shares the file's storage for `name` (no per-tensor

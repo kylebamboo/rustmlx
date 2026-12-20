@@ -27,26 +27,33 @@ use crate::{AttnMask, Dtype, Error, Result};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 
 mod checkpoint;
+mod commit;
 mod encode;
 pub(crate) use encode::encode_gpu;
 pub use checkpoint::checkpoints_taken;
-pub(crate) use checkpoint::{KvPrefixSnapshot, KvSharedPrefix};
+pub(crate) use checkpoint::{KvPrefixSnapshot, KvSharedPrefix, KvSpecSteps};
 mod estimate;
+mod mm;
 mod ops;
+pub(crate) mod persist;
+mod shift;
+pub(crate) use shift::context_shift_unsupported;
 pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, SeqBlocks};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok};
 pub use store::{parse_kv_dtype, parse_kv_quant};
-pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate};
+pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate, estimate_reserved};
 
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;
 
-/// Rows from which the cache grows by this many rows instead of doubling (a doubled 128k cache
-/// would reserve 256k rows).
-pub const KV_GROWTH_STEP: usize = 32768;
+/// Rows from which the cache grows by this many rows instead of doubling. A growth copies every layer's
+/// K and V once, so its stall is proportional to the cache; with 4096-row steps a 32k cache copies about
+/// 40 ms of rows once per 4096 tokens (a doubling copied the whole cache into a zero-filled twice-as-large
+/// one: 0.8 s at 32k, 2x the memory transiently), and a 128k cache no longer reserves 256k rows.
+pub const KV_GROWTH_STEP: usize = 4096;
 
 /// Tokens per forward call in window mode when no `prefill_chunk` is given.
 pub const DEFAULT_WINDOW_CHUNK: usize = 512;
@@ -254,6 +261,13 @@ pub struct KvCache {
     pub(crate) capture_spec_steps: bool,
     pub(crate) spec_steps: Option<checkpoint::KvSpecSteps>,
     pub(crate) len: usize,
+    /// Tokens the cache is expected to reach ([`KvCache::reserve`]); 0: no hint. Stores are allocated for
+    /// `max(needed, reserve)` tokens' rows, so a known final length never grows them.
+    reserve: usize,
+    /// Multi-axis RoPE positions `(t, h, w)` of rows `0 .. len` once an image entered this cache
+    /// (docs/VISION.md §5.2); empty while every row is text at position = row. Entries at or past
+    /// `len` are stale (left by a rollback) and are overwritten by the next commit.
+    pub(crate) mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
     pub(crate) poisoned: bool,
@@ -295,12 +309,60 @@ impl KvCache {
             capture_spec_steps: false,
             spec_steps: None,
             len: 0,
+            reserve: 0,
+            mm_pos: Default::default(),
             poisoned: false,
         }
     }
 
     pub fn config(&self) -> &KvCacheConfig {
         &self.config
+    }
+
+    /// Enable or disable capturing the post-block hidden residual for MTP drafting.
+    #[inline]
+    pub fn set_mtp_capture(&mut self, enable: bool) {
+        self.qwen4_capture_res_hc = enable;
+    }
+
+    /// Whether post-block hidden residual capture is currently enabled for MTP drafting.
+    #[inline]
+    pub fn mtp_capture_enabled(&self) -> bool {
+        self.qwen4_capture_res_hc
+    }
+
+    /// Stash the captured post-block hidden residual for MTP drafting.
+    #[inline]
+    pub(crate) fn set_mtp_hidden(&mut self, hidden: Array) {
+        self.qwen4_last_res_hc = Some(hidden);
+    }
+
+    /// Take the captured post-block hidden residual (if any) from the last forward pass.
+    #[inline]
+    pub fn take_mtp_hidden(&mut self) -> Option<Array> {
+        self.qwen4_last_res_hc.take()
+    }
+
+    /// Hint that the cache will hold `tokens` tokens (prompt plus the tokens to generate): the K/V stores (and MLA
+    /// latent stores) are allocated for that many rows (window mode: up to its ring) on the next append instead of
+    /// growing step by step, so the first decode step after a prompt that fills the capacity no longer reallocates
+    /// and copies the whole cache. The hint is per request: each call replaces the last (0 clears it), and
+    /// forgetting the cache, rewinding it to 0, restoring a zero-length prefix or importing a shared prefix clear it.
+    /// It changes no stored value (rows past the length are never read). Stores that size themselves (Qwen4's QSA
+    /// indexer and MTP caches) ignore it ([`crate::nn::LlamaModel::reserve_kv`]). Memory:
+    /// [`crate::kvcache::estimate_reserved`].
+    pub fn reserve(&mut self, tokens: usize) {
+        self.reserve = tokens;
+    }
+
+    pub(crate) fn reserve_hint(&self) -> usize {
+        self.reserve
+    }
+
+    /// Storage rows per layer for a cache that must hold `need` tokens: [`KvCacheConfig::rows_at`] of the
+    /// larger of `need` and the [`KvCache::reserve`] hint.
+    pub(crate) fn rows_at(&self, need: usize) -> usize {
+        self.config.rows_at(need.max(self.reserve))
     }
 
     /// Tokens cached (positions written so far, including evicted ones).
@@ -364,185 +426,10 @@ impl KvCache {
         self.layers.get(layer)?.as_ref().map(|(k, v)| (k, v))
     }
 
-    pub(crate) fn commit(&mut self, new: NewKv, linear: NewLinear, t: usize) {
-        self.commit_spec(new, linear, t, Vec::new());
-    }
-
-    pub(crate) fn commit_spec(
-        &mut self,
-        new: NewKv,
-        linear: NewLinear,
-        t: usize,
-        spec_lin: Vec<NewLinear>,
-    ) {
-        let base_len = self.len;
-        self.layers = new;
-        self.linear = linear;
-        self.spec_steps = if !spec_lin.is_empty() {
-            Some(checkpoint::KvSpecSteps {
-                base_len,
-                linear: spec_lin,
-                lazy_keep: Vec::new(),
-                qwen4_ple_conv: Vec::new(),
-                qwen4_prev_tokens: Vec::new(),
-            })
-        } else {
-            None
-        };
-        self.len += t;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_qwen4(
-        &mut self,
-        new: NewKv,
-        linear: NewLinear,
-        idx_k: Vec<Option<Array>>,
-        idx_pool: Vec<Option<Array>>,
-        ple_conv: Vec<Option<Array>>,
-        tokens: &[u32],
-        ngram_hist: usize,
-        spec_lin: Vec<NewLinear>,
-        spec_ple: Vec<Vec<Option<Array>>>,
-    ) {
-        let base_len = self.len;
-        let mut spec_prev_toks = Vec::new();
-        if !spec_lin.is_empty() {
-            spec_prev_toks.reserve(spec_lin.len());
-            for p in 1..=spec_lin.len() {
-                if ngram_hist > 0 {
-                    let mut v = Vec::with_capacity(self.qwen4_prev_tokens.len() + p);
-                    v.extend_from_slice(&self.qwen4_prev_tokens);
-                    v.extend_from_slice(&tokens[..p]);
-                    if v.len() > ngram_hist {
-                        v.drain(..v.len() - ngram_hist);
-                    }
-                    spec_prev_toks.push(v);
-                } else {
-                    spec_prev_toks.push(Vec::new());
-                }
-            }
-        }
-        self.layers = new;
-        self.linear = linear;
-        self.qwen4_idx_k = idx_k;
-        self.qwen4_idx_pool = idx_pool;
-        self.qwen4_ple_conv = ple_conv;
-        if ngram_hist > 0 {
-            self.qwen4_prev_tokens.extend_from_slice(tokens);
-            if self.qwen4_prev_tokens.len() > ngram_hist {
-                let drop_n = self.qwen4_prev_tokens.len() - ngram_hist;
-                self.qwen4_prev_tokens.drain(..drop_n);
-            }
-        }
-        self.spec_steps = if !spec_lin.is_empty() {
-            Some(checkpoint::KvSpecSteps {
-                base_len,
-                linear: spec_lin,
-                lazy_keep: Vec::new(),
-                qwen4_ple_conv: spec_ple,
-                qwen4_prev_tokens: spec_prev_toks,
-            })
-        } else {
-            None
-        };
-        self.len += tokens.len();
-    }
-
-    pub(crate) fn set_spec_lazy_keep(&mut self, keep: Vec<Array>) {
-        if let Some(sp) = self.spec_steps.as_mut() {
-            sp.lazy_keep = keep;
-        }
-    }
-
-    pub(crate) fn commit_inkling2(&mut self, new: NewKv, conv: Vec<Option<Array>>, t: usize) {
-        self.layers = new;
-        self.inkling2_conv = conv;
-        self.spec_steps = None;
-        self.len += t;
-    }
-
-    /// Lightweight pre-graph-construction snapshot so a lazy `forward` / `forward_tapped` whose
-    /// `logits_from_hidden` fails after `hidden` committed can restore `self` before returning `Err`.
-    /// Dropped before `forward` returns `Ok`, so no extra `Arc` reference survives into `eval`.
-    pub(crate) fn graph_undo(&self) -> KvGraphUndo {
-        KvGraphUndo {
-            layers: self.layers.clone(),
-            linear: self.linear.clone(),
-            qwen4_idx_k: self.qwen4_idx_k.clone(),
-            qwen4_idx_pool: self.qwen4_idx_pool.clone(),
-            qwen4_ple_conv: self.qwen4_ple_conv.clone(),
-            qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
-            inkling2_conv: self.inkling2_conv.clone(),
-            mla_kv: self.mla_kv.clone(),
-            spec_steps: self.spec_steps.clone(),
-            len: self.len,
-        }
-    }
-
-    pub(crate) fn restore_graph_undo(&mut self, undo: KvGraphUndo) {
-        self.layers = undo.layers;
-        self.linear = undo.linear;
-        self.qwen4_idx_k = undo.qwen4_idx_k;
-        self.qwen4_idx_pool = undo.qwen4_idx_pool;
-        self.qwen4_ple_conv = undo.qwen4_ple_conv;
-        self.qwen4_prev_tokens = undo.qwen4_prev_tokens;
-        self.inkling2_conv = undo.inkling2_conv;
-        self.mla_kv = undo.mla_kv;
-        self.spec_steps = undo.spec_steps;
-        self.len = undo.len;
-    }
-
-    /// Deep-copy all evaluated stores and states into independent single-owner buffers so fault-sweep
-    /// tests can prefill a long prefix once and still test in-place buffer donation (`donatable(2, 2)`).
-    #[cfg(test)]
-    pub(crate) fn deep_clone_for_tests(&self) -> Result<KvCache> {
-        let cp_opt = |x: &Option<Array>| -> Result<Option<Array>> { x.as_ref().map(Array::try_copy).transpose() };
-        let layers = self
-            .layers
-            .iter()
-            .map(|l| match l {
-                Some((k, v)) => Ok(Some((k.try_copy()?, v.try_copy()?))),
-                None => Ok(None),
-            })
-            .collect::<Result<_>>()?;
-        let linear = self
-            .linear
-            .iter()
-            .map(|st| match st {
-                Some(s) => Ok(Some(crate::linear::LinearState { conv: s.conv.try_copy()?, s: s.s.try_copy()? })),
-                None => Ok(None),
-            })
-            .collect::<Result<_>>()?;
-        let qwen4_idx_k = self.qwen4_idx_k.iter().map(cp_opt).collect::<Result<_>>()?;
-        let qwen4_idx_pool = self.qwen4_idx_pool.iter().map(cp_opt).collect::<Result<_>>()?;
-        let qwen4_ple_conv = self.qwen4_ple_conv.iter().map(cp_opt).collect::<Result<_>>()?;
-        let inkling2_conv = self.inkling2_conv.iter().map(cp_opt).collect::<Result<_>>()?;
-        let mla_kv = self.mla_kv.iter().map(cp_opt).collect::<Result<_>>()?;
-        let out = KvCache {
-            config: self.config,
-            layers,
-            linear,
-            qwen4_idx_k,
-            qwen4_idx_pool,
-            qwen4_ple_conv,
-            qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
-            inkling2_conv,
-            mla_kv,
-            qwen4_capture_res_hc: self.qwen4_capture_res_hc,
-            qwen4_last_res_hc: cp_opt(&self.qwen4_last_res_hc)?,
-            capture_spec_steps: false,
-            spec_steps: None,
-            len: self.len,
-            poisoned: self.poisoned,
-        };
-        crate::eval(&out.arrays())?;
-        Ok(out)
-    }
-
     /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions
     /// `len .. len + T` and attend `q` [1, H, T, D] over the cache. Returns the attention output
     /// [1, H, T, D] and the layer's new stores (to commit).
+    #[cfg(test)]
     pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
         self.attend_window_mode(i, q, k, v, scale, 0, attn, false)
     }
@@ -568,7 +455,7 @@ impl KvCache {
             Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
             None => (self.store_rows(k)?, self.store_rows(v)?),
         };
-        let target = cfg.rows_at(need);
+        let target = self.rows_at(need);
         let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
             let mut store = match buf {
                 Some(b) if b.shape()[2] >= target && (layout.ring > 0 || b.shape()[2] == target || !b.is_shared_storage()) => b.clone(),
@@ -614,6 +501,36 @@ impl KvCache {
         Ok((append(pk, &kn)?, append(pv, &vn)?))
     }
 
+    /// A decode-size call (`t <= 4` rows) no longer needs the prefill scratch: free it before attending.
+    fn release_prefill_scratch(t: usize) {
+        if t <= 4 {
+            crate::alloc::clear_prefill_scratch();
+        }
+    }
+
+    /// [`KvCache::attend_window_mode`] for one decode row in the Fast tier with the attention gate folded in: the
+    /// gated output `[B, 1, H * D]` (see `Array::try_fast_flash_decode_gated`) and the new cache, or `None`
+    /// (nothing appended) when the call is not a full-precision single-row decode, so the caller takes the ungated path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_gated_decode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, gate: &Array) -> Result<Option<(Array, (Array, Array))>> {
+        let cfg = &self.config;
+        let (offset, t, d) = (self.len, k.shape()[2], k.shape()[3]);
+        if t != 1 || q.shape()[0] != 1 || cfg.window.is_some() || cfg.quant.is_some() || self.poisoned || q.device() != crate::Device::Gpu || !matches!(d, 64 | 128 | 256 | 512) {
+            return Ok(None);
+        }
+        Self::release_prefill_scratch(t);
+        let need = offset + t;
+        let (kb, vb) = self.append_kv_raw(i, k, v)?;
+        let w0 = match (layer_window as usize, attn) {
+            (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
+            (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
+            _ => 0,
+        };
+        let mask = AttnMask::Causal { offset: u32_of(offset - w0, "context")?, window: layer_window };
+        let o = Array::try_fast_flash_decode_gated(q, &kb.try_slice(2, w0, need)?, &vb.try_slice(2, w0, need)?, gate, scale, mask)?;
+        Ok(Some((o, (kb, vb))))
+    }
+
     /// As [`KvCache::attend`], with an optional intrinsic per-layer sliding-window width `layer_window`
     /// (`0`: full causal history; `> 0`: `AttnMask::Causal { offset, window: layer_window }` when the
     /// cache itself is in full unquantised mode) and `fast_attn` for T1 `simdgroup_matrix` prefill.
@@ -630,9 +547,7 @@ impl KvCache {
             crate::flash::kv_supported(cfg.window.is_some(), cfg.quant)?;
         }
         let (offset, t) = (self.len, k.shape()[2]);
-        if t <= 4 {
-            crate::alloc::clear_prefill_scratch();
-        }
+        Self::release_prefill_scratch(t);
         let (need, hkv, d, layout) = (offset + t, k.shape()[1], k.shape()[3], cfg.layout());
         if let Some(c) = cfg.chunk()
             && cfg.window.is_some()
@@ -644,16 +559,10 @@ impl KvCache {
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
             (None, None) => {
-                let eff = if d > 256 { crate::AttnImpl::Exact } else { attn };
-                let tk_eff = need - match (layer_window as usize, eff) {
-                    (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
-                    (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
-                    _ => 0,
-                };
                 let use_t1_prefill = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512);
-                let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && matches!(d, 64 | 128 | 256 | 512) && tk_eff >= 256;
+                let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && matches!(d, 64 | 128 | 256 | 512);
                 let use_t1 = use_t1_prefill || use_t1_decode_splitk;
-                let w0 = match (layer_window as usize, eff) {
+                let w0 = match (layer_window as usize, attn) {
                     (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
                     (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
                     _ => 0,
@@ -665,7 +574,7 @@ impl KvCache {
                 if use_t1 {
                     Array::try_fast_flash_attention(q, &ks, &vs, scale, mask)?
                 } else {
-                    eff.attend(q, &ks, &vs, scale, mask)?
+                    attn.attend(q, &ks, &vs, scale, mask)?
                 }
             }
             // T1 FlashDecoding directly over packed KvQuant::Q8 rows (GPU only, zero dequant copy)

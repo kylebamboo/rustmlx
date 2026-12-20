@@ -7,7 +7,7 @@ static inline uint t1_iq2_grid_byte(ulong entry, uint j) {
     return (w >> (8u * (j & 3u))) & 0xffu;
 }
 
-// llama.cpp iq2xxs_grid[256]: 8 x uint8 magnitudes {8, 25, 43} per ulong
+// GGUF reference iq2xxs_grid[256]: 8 x uint8 magnitudes {8, 25, 43} per ulong
 constant ulong T1_IQ2XXS_GRID[256] = {
     0x0808080808080808ul, 0x080808080808082bul, 0x0808080808081919ul, 0x0808080808082b08ul,
     0x0808080808082b2bul, 0x0808080808190819ul, 0x0808080808191908ul, 0x08080808082b0808ul,
@@ -75,7 +75,7 @@ constant ulong T1_IQ2XXS_GRID[256] = {
     0x2b2b082b08080808ul, 0x2b2b190808192b08ul, 0x2b2b2b0819190808ul, 0x2b2b2b1908081908ul,
 };
 
-// llama.cpp iq2xs_grid[512]: 8 x uint8 magnitudes {8, 25, 43} per ulong
+// GGUF reference iq2xs_grid[512]: 8 x uint8 magnitudes {8, 25, 43} per ulong
 constant ulong T1_IQ2XS_GRID[512] = {
     0x0808080808080808ul, 0x080808080808082bul, 0x0808080808081919ul, 0x0808080808082b08ul,
     0x0808080808082b2bul, 0x0808080808190819ul, 0x0808080808191908ul, 0x080808080819192bul,

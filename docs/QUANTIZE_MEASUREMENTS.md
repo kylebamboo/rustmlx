@@ -4,11 +4,17 @@ How closely the quantiser matches llama.cpp, and the tests and mutation checks b
 algorithms and their derivation are in [QUANTIZE.md](QUANTIZE.md); the safetensors converter's
 measurements are in [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md).
 
+These measurements cover the first types (Q8_0, Q4_K, Q6_K, Q5_0, Q5_K and the Q4_K_M mix, dense
+models) and were taken before the other types and mixes were added; they still hold for those
+types. The evidence for the later encoders, mixes and the 3-D imatrix is in
+[FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) and
+[FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
+
 ## Measurements
 
 ### Encoder against the library
 
-The ignored test `reference/tests/gguf_quant_llama.rs` drives `scripts/ggml_quant_harness.c`
+The ignored test `reference/tests/gguf_quant_reference.rs` drives `scripts/ggml_quant_harness.c`
 linked to the installed `libggml-base`. The corpus has 2880 super-blocks from 12 distributions:
 Gaussian-like, uniform, heavy-tailed, one-signed, sparse, constant, f16- and bf16-valued, offset
 and spiky, at scales from 3e-5 to 37.
@@ -27,6 +33,11 @@ Those bytes are pinned as hashes in the always-on test `encoder_bytes_are_pinned
 
 ### Whole model against `llama-quantize`
 
+These whole-model runs were measured on Homebrew llama.cpp 1.1.1 / ggml 1.2.0 (historical). The
+reference is now pinned to 1.2.0 (build 13368, `7b923e60a`) / ggml 1.3.0. That version writes
+4-dimension tensor infos padded with 1s, and the synthetic opt-in parity tests
+(`RUSTMLX_REF_QUANTIZE`) are whole-file identical to it ([QUANTIZE.md](QUANTIZE.md), Reference pin).
+
 The ignored test `rustmlx/tests/gguf_quantize.rs::agrees_with_llama_quantize` used this setup:
 
 - **Input:** `llama-quantize --allow-requantize Qwen3-Embedding-0.6B-Q8_0.gguf f16.gguf F16`, which
@@ -43,9 +54,14 @@ The Q4_K_M mix includes Q6_K `token_embd` (tied) and the use_more_bits `attn_v`/
 Because the bytes match, there were no differing blocks and no reconstruction-error differences to
 report.
 
-**Speed.** Ours is slower: 2.2 s for Q8_0, 7.9 s for Q6_K and 16 s for Q4_K_M on all cores,
-against llama-quantize's 0.6 s, 1.1 s and 1.5 s. The encoder is the scalar reference; nothing is
-vectorised. Speeding it up is deferred (ROADMAP.md, "Quantiser"): quantising is an offline step.
+**Speed** (Dec 2026, M3 Ultra, 28 cores, shared machine). The encoder now uses plain IEEE f32
+(`reference::ops::ieee`) instead of the flushing GPU-semantics ops. The Qwen3-Embedding-0.6B F16
+copy now quantises to Q8_0 in 0.84 s, Q6_K in 1.67 s and Q4_K_M in 2.08 s. That is 0.70 s, 1.2 s
+and 1.63 s for `llama-quantize` 1.2.0, whole files identical. With the flushing ops it took 2.2 s,
+7.9 s and 16 s. Single-threaded on 256 x 4096 random rows the encoders went from 1.9 to 23.9 Mw/s
+(Q4_K), 4.7 to 45.5 (Q6_K) and 2.4 to 31.9 (Q2_K). With an imatrix they went from 1.2 to 14.1
+(Q4_K) and 4.7 to 43.1 (Q4_0), and IQ4_XS from 3.1 to 9.6, all with the same bytes. Nothing is
+vectorised. Rows are split over `--threads N` (byte-identical for any count); speeding up the per-row encoder is optional polish ([ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities)): quantising is an offline step.
 
 ### Loading our files
 
@@ -212,19 +228,19 @@ Every model has 40 or 80 Q5_0 `ffn_down` tensors (Q4_K fallback) and, under Q4_K
 ```sh
 # encoder against the installed ggml-base
 cc -O2 -o /tmp/qh scripts/ggml_quant_harness.c -L"$(brew --prefix ggml)/lib" -lggml-base -Wl,-rpath,"$(brew --prefix ggml)/lib"
-RUSTMLX_GGML_QUANT_HARNESS=/tmp/qh cargo test --release -p reference --test gguf_quant_llama -- --ignored --nocapture
+RUSTMLX_GGML_QUANT_HARNESS=/tmp/qh cargo test --release -p reference --test gguf_quant_reference -- --ignored --nocapture
 # whole model
 llama-quantize --allow-requantize model-Q8_0.gguf /tmp/f16.gguf F16
 for t in Q8_0 Q6_K Q4_K_M; do llama-quantize /tmp/f16.gguf /tmp/llama_$t.gguf $t; done
-RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_QUANT_LLAMA_Q8_0=/tmp/llama_Q8_0.gguf RUSTMLX_QUANT_LLAMA_Q6_K=/tmp/llama_Q6_K.gguf \
-  RUSTMLX_QUANT_LLAMA_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustmlx --test gguf_quantize -- --ignored --nocapture
+RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_QUANT_REF_Q8_0=/tmp/llama_Q8_0.gguf RUSTMLX_QUANT_REF_Q6_K=/tmp/llama_Q6_K.gguf \
+  RUSTMLX_QUANT_REF_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustmlx --test gguf_quantize -- --ignored --nocapture
 # with an imatrix
 llama-imatrix -m /tmp/f16.gguf -f calib.txt -o /tmp/imatrix.gguf -c 256 --no-ppl
 for t in Q8_0 Q6_K Q4_K_M; do llama-quantize --imatrix /tmp/imatrix.gguf /tmp/f16.gguf /tmp/im_$t.gguf $t; done
-RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_IMATRIX=/tmp/imatrix.gguf RUSTMLX_QUANT_LLAMA_IM_Q4_K_M=/tmp/im_Q4_K_M.gguf \
+RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_IMATRIX=/tmp/imatrix.gguf RUSTMLX_QUANT_REF_IM_Q4_K_M=/tmp/im_Q4_K_M.gguf \
   cargo test --release -p rustmlx --test gguf_quantize agrees_with_llama_quantize_imatrix -- --ignored --nocapture
 # 70B rule and Q5_0 fallback (synthetic 80-layer models)
-RUSTMLX_LLAMA_QUANTIZE=$(which llama-quantize) cargo test --release -p rustmlx --test gguf_quantize rule_70b -- --ignored --nocapture
+RUSTMLX_REF_QUANTIZE=$(which llama-quantize) cargo test --release -p rustmlx --test gguf_quantize rule_70b -- --ignored --nocapture
 # safetensors: convert_hf_to_gguf.py in a throwaway venv (transformers 4.57.6, torch, llama.cpp's gguf-py)
 python convert_hf_to_gguf.py <dir> --outtype f16 --outfile /tmp/theirs.gguf
 RUSTMLX_HF_DIR=<dir> RUSTMLX_HF_GGUF_F16=/tmp/theirs.gguf cargo test --release -p rustmlx --test hf_to_gguf -- --ignored --nocapture

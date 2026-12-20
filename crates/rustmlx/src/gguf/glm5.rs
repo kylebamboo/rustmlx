@@ -1,17 +1,20 @@
 //! GLM-5.3 / `Glm5Next` (`general.architecture = "glm5next"` / `"glm5-next"`) GGUF metadata
 //! parser and hybrid 3:1 KDA + DSA + 4-stream mHC model loader.
 
-use super::model::{GgufLoadOptions, ModelConfig, md_err};
-use super::{ArrayValue, Gguf, SUPPORTED_QUANT, Value};
+use super::config::{GgufLoadOptions, ModelConfig, md_err};
+use super::tensor_load::TensorLoader;
+use super::{ArrayValue, Gguf, Value};
 use crate::deepseek2::MlaQueryProj;
 use crate::glm5::model::{
     Glm5Config, Glm5DsaBlock, Glm5DsaIndexer, Glm5Extra, Glm5KdaBlock, Glm5Layer, Glm5LayerKind,
-    Glm5MhcWeights, Glm5Mixer,
+    Glm5MhcWeights, Glm5Mixer, KdaQkv,
 };
-use crate::glm5::{GLM5_DEFAULT_INDEX_KPOOL, MHC_DEFAULT_SINKHORN_ITERS};
-use crate::moe::{Experts, SharedExpert, SparseMoe};
+use crate::glm5::{
+    GLM5_DEFAULT_INDEX_KPOOL, Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm, MHC_DEFAULT_SINKHORN_ITERS,
+};
+use crate::moe::{SharedExpert, SparseMoe};
 use crate::nn::{Embedding, FeedForward, Linear, LlamaModel, Mlp, Projections, RmsNorm};
-use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
+use crate::{Dtype, Error, Result};
 
 fn is_known_glm5_tensor(gguf: &str, layers: usize, mtp_layers: usize) -> bool {
     if matches!(gguf, "token_embd.weight" | "output_norm.weight" | "output.weight") {
@@ -160,7 +163,7 @@ impl Gguf {
         num_layers: usize,
         num_heads: usize,
         head_dim: usize,
-        rs: &super::model::RopeScaling,
+        rs: &super::config::RopeScaling,
     ) -> Result<Glm5Config> {
         let mla = self.deepseek2_config(name, num_heads, head_dim, rs)?;
         let k = |s: &str| format!("{name}.{s}");
@@ -256,6 +259,7 @@ impl Gguf {
             kda_head_k_dim,
             kda_head_v_dim,
             kda_conv_kernel,
+            mla_nope: false,
         })
     }
 
@@ -276,69 +280,16 @@ impl Gguf {
             embd_info.ty.dtype().unwrap_or(Dtype::F32)
         };
         let dev = self.device();
-        let detach = |a: Array| -> Result<Array> {
-            let cp = a.try_copy()?;
-            crate::eval(&[&cp])?;
-            Ok(cp)
-        };
-        let load_linear = |name: &str| -> Result<Linear> {
-            let info = self.need(name)?;
-            if info.ty.dtype().is_none() {
-                let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
-                    Error::Unsupported(format!(
-                        "GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}",
-                        info.ty.name()
-                    ))
-                })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
-                return Ok(Linear::Gguf { w, bias: None });
-            }
-            let w = self.array(name)?;
-            let w = if w.dtype() != act { w.try_astype(act)? } else { w };
-            Ok(Linear::Dense { w: detach(w)?, bias: None })
-        };
+        let tl = TensorLoader { gguf: self, act, eps: c.rms_norm_eps };
+        let detach = TensorLoader::detach;
+        let load_linear = |name: &str| tl.linear(name);
         let load_linear_any = |a: &str, b: &str| -> Result<Linear> {
             if self.info(a).is_some() { load_linear(a) } else { load_linear(b) }
         };
-        let load_norm = |name: &str| -> Result<RmsNorm> {
-            let w = self.array(name)?;
-            let w = if w.dtype() != act && w.dtype() != Dtype::F32 { w.try_astype(act)? } else { w };
-            Ok(RmsNorm { weight: detach(w)?, eps: c.rms_norm_eps, zc_raw: None })
-        };
-        let load_f32 = |name: &str| -> Result<Array> {
-            let a = self.array(name)?;
-            let a = if a.dtype() != Dtype::F32 { a.try_astype(Dtype::F32)? } else { a };
-            detach(a)
-        };
-        let load_dense_3d = |name: &str| -> Result<Array> {
-            let info = self.need(name)?;
-            if info.ty.dtype().is_none() {
-                let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
-                    Error::Unsupported(format!("GGUF tensor {name:?} is {}", info.ty.name()))
-                })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
-                return w.try_dequantize(act);
-            }
-            let a = self.array(name)?;
-            let a = if a.dtype() != act { a.try_astype(act)? } else { a };
-            detach(a)
-        };
-        let load_experts = |name: &str| -> Result<Experts> {
-            let info = self.need(name)?;
-            if info.ty.dtype().is_none() {
-                let fmt = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
-                    Error::Unsupported(format!("GGUF tensor {name:?} is {}", info.ty.name()))
-                })?;
-                let raw = self.tensor_slice(name, info.offset, info.offset + info.nbytes)?;
-                let w = GgufWeight::from_blocks(raw, fmt, &info.shape(), dev)?;
-                return Ok(Experts::Gguf { w });
-            }
-            let w = self.array(name)?;
-            let w = if w.dtype() != act { w.try_astype(act)? } else { w };
-            Ok(Experts::Dense { w: detach(w)? })
-        };
+        let load_norm = |name: &str| tl.norm(name);
+        let load_f32 = |name: &str| tl.f32(name);
+        let load_dense_3d = |name: &str| tl.dense_3d(name);
+        let load_experts = |name: &str| tl.experts(name);
         let load_mhc = |prefix: &str| -> Result<Option<Glm5MhcWeights>> {
             if g5_cfg.hc_mult <= 1 {
                 return Ok(None);
@@ -400,11 +351,12 @@ impl Gguf {
                         format!("{p}.ssm_norm.weight")
                     };
                     Glm5Mixer::Kda(Box::new(Glm5KdaBlock {
-                        qkv: load_linear_any(&format!("{p}.kda_qkv.weight"), &format!("{p}.ssm_in.weight"))?,
+                        qkv: KdaQkv::Fused(load_linear_any(&format!("{p}.kda_qkv.weight"), &format!("{p}.ssm_in.weight"))?),
                         conv_weight: load_f32(&conv_n)?,
                         f_a: load_linear(&format!("{p}.kda_f_a.weight"))?,
                         f_b: load_linear(&format!("{p}.kda_f_b.weight"))?,
                         a_log: load_f32(&a_n)?,
+                        a_negated: false,
                         dt_bias,
                         beta_proj: load_linear_any(&format!("{p}.kda_beta.weight"), &format!("{p}.ssm_beta.weight"))?,
                         g_a: load_linear(&format!("{p}.kda_g_a.weight"))?,
@@ -546,6 +498,158 @@ impl Gguf {
             layers.push(Glm5Layer { input_norm, mixer, attn_mhc, post_attn_norm, mlp, ffn_mhc });
         }
 
+        // Load optional `Glm5Next` MTP blocks (`blk.{L + m}.nextn.*` + DSA/MLA + FFN).
+        let mut mtp_blocks = Vec::new();
+        let mtp_layers = if opts.skip_mtp { 0 } else { mc.mtp_layers };
+        for m in 0..mtp_layers {
+            let im = c.num_layers + m;
+            let eh_name = format!("blk.{im}.nextn.eh_proj.weight");
+            if self.info(&eh_name).is_none() {
+                break;
+            }
+            let p = format!("blk.{im}");
+            let enorm = load_norm(&format!("{p}.nextn.enorm.weight"))?;
+            let hnorm_name = format!("{p}.nextn.hnorm.weight");
+            let hnorm_arr = load_f32(&hnorm_name)?;
+            let hnorm = if hnorm_arr.ndim() == 2 {
+                Glm5MtpHnorm::MultiStream { weight: hnorm_arr, eps: c.rms_norm_eps }
+            } else {
+                let w = if hnorm_arr.dtype() != act && hnorm_arr.dtype() != Dtype::F32 {
+                    hnorm_arr.try_astype(act)?
+                } else {
+                    hnorm_arr
+                };
+                Glm5MtpHnorm::Single(RmsNorm { weight: detach(w)?, eps: c.rms_norm_eps, zc_raw: None })
+            };
+            let eh_proj = load_linear(&eh_name)?;
+            let input_norm = load_norm(&format!("{p}.attn_norm.weight"))?;
+            let post_attn_norm = load_norm(&format!("{p}.ffn_norm.weight"))?;
+
+            let q_proj = if dc.q_lora_rank.is_some() {
+                MlaQueryProj::LowRank {
+                    q_a: load_linear(&format!("{p}.attn_q_a.weight"))?,
+                    q_a_norm: load_norm(&format!("{p}.attn_q_a_norm.weight"))?,
+                    q_b: load_linear(&format!("{p}.attn_q_b.weight"))?,
+                }
+            } else {
+                MlaQueryProj::Direct(load_linear(&format!("{p}.attn_q.weight"))?)
+            };
+            let kv_a = load_linear(&format!("{p}.attn_kv_a_mqa.weight"))?;
+            let kv_a_norm = load_norm(&format!("{p}.attn_kv_a_norm.weight"))?;
+            let (h, d_c, d_nope, d_v) = (dc.num_heads, dc.kv_lora_rank, dc.qk_nope_head_dim, dc.v_head_dim);
+            let (w_uk, w_uv) = if self.info(&format!("{p}.attn_k_b.weight")).is_some() {
+                let kb = load_dense_3d(&format!("{p}.attn_k_b.weight"))?;
+                let vb = load_dense_3d(&format!("{p}.attn_v_b.weight"))?;
+                let uk = kb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                let uv = vb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                crate::eval(&[&uk, &uv])?;
+                (uk, uv)
+            } else {
+                let kvb_raw = load_dense_3d(&format!("{p}.attn_kv_b.weight"))?;
+                let kvb = kvb_raw.try_reshape(&[h, d_nope + d_v, d_c])?;
+                let uk = kvb.try_slice(1, 0, d_nope)?.try_contiguous()?;
+                let uv = kvb.try_slice(1, d_nope, d_nope + d_v)?.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+                crate::eval(&[&uk, &uv])?;
+                (uk, uv)
+            };
+            let o_proj = load_linear(&format!("{p}.attn_output.weight"))?;
+            let indexer = if g5_cfg.index_num_heads > 0 && self.info(&format!("{p}.indexer_q.weight")).is_some() {
+                let k_norm = if self.info(&format!("{p}.indexer_k_norm.weight")).is_some() {
+                    Some(load_norm(&format!("{p}.indexer_k_norm.weight"))?)
+                } else {
+                    None
+                };
+                Some(Glm5DsaIndexer {
+                    q_proj: load_linear(&format!("{p}.indexer_q.weight"))?,
+                    k_proj: load_linear(&format!("{p}.indexer_k.weight"))?,
+                    k_norm,
+                    head_weights: load_linear(&format!("{p}.indexer_weights.weight"))?,
+                    num_heads: g5_cfg.index_num_heads,
+                    head_dim: g5_cfg.index_head_dim,
+                    topk: g5_cfg.index_topk,
+                    kpool: g5_cfg.index_kpool,
+                    always_select_tail: g5_cfg.index_kpool_always_select_tail,
+                })
+            } else {
+                None
+            };
+            let dsa = Glm5DsaBlock {
+                q_proj,
+                kv_a,
+                kv_a_norm,
+                w_uk,
+                w_uv,
+                o_proj,
+                indexer,
+                share_group: Some(0),
+            };
+            let mlp = if self.info(&format!("{p}.ffn_gate_inp.weight")).is_some()
+                && let Some(moe_cfg) = &c.moe
+            {
+                let router = load_linear(&format!("{p}.ffn_gate_inp.weight"))?;
+                let gate = load_experts(&format!("{p}.ffn_gate_exps.weight"))?;
+                let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
+                let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
+                let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
+                    Some(load_f32(&format!("{p}.exp_probs_b.bias"))?)
+                } else {
+                    None
+                };
+                let shared = if self.info(&format!("{p}.ffn_gate_shexp.weight")).is_some() {
+                    let sg = load_linear(&format!("{p}.ffn_gate_shexp.weight"))?;
+                    let su = load_linear(&format!("{p}.ffn_up_shexp.weight"))?;
+                    let sd = load_linear(&format!("{p}.ffn_down_shexp.weight"))?;
+                    Some(SharedExpert {
+                        mlp: Mlp { gate_up: Projections::new(vec![sg, su])?, down: sd },
+                        gate: None,
+                    })
+                } else {
+                    None
+                };
+                FeedForward::Moe(Box::new(SparseMoe {
+                    router,
+                    gate,
+                    up,
+                    down,
+                    top_k: moe_cfg.num_experts_per_tok,
+                    norm_topk_prob: moe_cfg.norm_topk_prob,
+                    sigmoid_pre_input: moe_cfg.sigmoid_pre_input,
+                    v3_routing: moe_cfg.v3_routing.clone(),
+                    exp_probs_b,
+                    shared,
+                }))
+            } else {
+                let g = load_linear(&format!("{p}.ffn_gate.weight"))?;
+                let u = load_linear(&format!("{p}.ffn_up.weight"))?;
+                let d = load_linear(&format!("{p}.ffn_down.weight"))?;
+                FeedForward::Dense(Mlp { gate_up: Projections::new(vec![g, u])?, down: d })
+            };
+            let head_norm = if self.info(&format!("{p}.nextn.shared_head_norm.weight")).is_some() {
+                Some(load_norm(&format!("{p}.nextn.shared_head_norm.weight"))?)
+            } else if self.info(&format!("{p}.nextn.shared_head.norm.weight")).is_some() {
+                Some(load_norm(&format!("{p}.nextn.shared_head.norm.weight"))?)
+            } else {
+                None
+            };
+            let head_proj = if self.info(&format!("{p}.nextn.shared_head.weight")).is_some() {
+                Some(load_linear(&format!("{p}.nextn.shared_head.weight"))?)
+            } else {
+                None
+            };
+            mtp_blocks.push(Glm5MtpBlock {
+                enorm,
+                hnorm,
+                eh_proj,
+                input_norm,
+                dsa,
+                post_attn_norm,
+                mlp,
+                head_norm,
+                head_proj,
+            });
+        }
+        let mtp = (!mtp_blocks.is_empty()).then(|| Box::new(Glm5MtpHead { blocks: mtp_blocks }));
+
         Ok(LlamaModel {
             config: c.clone(),
             embed,
@@ -557,6 +661,7 @@ impl Gguf {
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,
+            install_in_progress: false,
             steer: None,
             decoder_prefix: String::from("model."),
             lm_head_prefix: String::from("lm_head"),
@@ -566,7 +671,11 @@ impl Gguf {
             muse: None,
             gemma4: None,
             deepseek2: None,
-            glm5: Some(Box::new(Glm5Extra { config: g5_cfg, layers })),
+            glm5: Some(Box::new(Glm5Extra { config: g5_cfg, layers, mtp })),
+            gpt_oss: None,
+            nanbeige: None,
+            nemotron_h: None,
+            media: None,
             f32_residual: opts.f32_residual,
         })
     }

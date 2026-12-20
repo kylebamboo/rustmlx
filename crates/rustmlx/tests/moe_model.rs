@@ -428,3 +428,19 @@ fn moe_config_defaults_and_limits() {
     let many = rustmlx::json::parse(r#"{"num_experts": 8192, "num_experts_per_tok": 2, "moe_intermediate_size": 64}"#).unwrap();
     assert!(matches!(MoeConfig::from_json(&many), Err(rustmlx::Error::Unsupported(_))));
 }
+
+/// `lora::base_arrays` (the frozen-weights set training checks and `weight_bytes` counts) walks a
+/// sparse MoE layer's `exp_probs_b` selection bias, as it does on DeepSeek2 / GLM layers.
+#[test]
+fn base_arrays_include_the_moe_selection_bias() {
+    let _g = serial();
+    let dir = write(&synth(Spec::qwen3(false), 731), "probs-b");
+    let mut m = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    let n0 = rustmlx::lora::base_arrays(&m).len();
+    let bias = Array::from_slice(&(0..E).map(|e| 0.25 + e as f32).collect::<Vec<_>>(), &[E], Device::Gpu).unwrap();
+    let FeedForward::Moe(moe) = &mut m.layers[1].mlp else { panic!("layer 1 is not MoE") };
+    moe.exp_probs_b = Some(bias.clone());
+    let arrays = rustmlx::lora::base_arrays(&m);
+    assert_eq!(arrays.len(), n0 + 1);
+    assert!(arrays.iter().any(|a| a.shape() == [E] && a.to_bits().unwrap() == bias.to_bits().unwrap()), "exp_probs_b missing from base_arrays");
+}

@@ -18,7 +18,7 @@
 // barrier after consumers finish reading tile t (preventing fast producer simdgroups from
 // overwriting buffer `h` on step t+2 before slow consumer simdgroup 0 finishes step t).
 //
-// Measured on M3 Ultra (bf16, decode shapes; docs/ROADMAP.md "Performance analysis"): staging
+// Measured on M3 Ultra (bf16, decode shapes; docs/PERFORMANCE.md "Performance analysis"): staging
 // coalesced tiles and dedicated producers mattered (with every thread both loading and
 // chaining, the consumers waited on their own loads each tile: 1.25-1.5x the time). Neutral or
 // slower: register prefetch 2-4 tiles ahead, 8 to 64 columns per threadgroup, 32 to 512
@@ -26,7 +26,7 @@
 // threadgroup reads in the chain, lanes loading their own columns. In a chain of dependent
 // dispatches (as decode runs them) N = 4096 layers stream at 640-680 GB/s and the head at 790;
 // the chains are not the limit there: with the chains removed the staging alone takes the same
-// time (ROADMAP, "Dense matrix-vector round"). M = 1 chains one row (R = 1); R = 4 costs 1.2-1.5x.
+// time (PERFORMANCE.md, "Dense matrix-vector round"). M = 1 chains one row (R = 1); R = 4 costs 1.2-1.5x.
 
 template <typename T, uint C_, uint KB_, uint NP_, uint R_>
 struct RxMvCfg {

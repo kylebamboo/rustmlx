@@ -177,6 +177,20 @@ pub const PRESET_MISTRAL_V3: &str = "\
 {%- endif -%}
 {%- endfor -%}";
 
+/// Mistral v7-tekken (Mistral Small 3.x / `mistral3`): a `[SYSTEM_PROMPT]` block and no spaces
+/// around the control tokens.
+pub const PRESET_MISTRAL_V7_TEKKEN: &str = "\
+{{- bos_token -}}
+{%- for message in messages -%}
+{%- if message.role in ('system', 'developer') -%}
+[SYSTEM_PROMPT]{{ message.content }}[/SYSTEM_PROMPT]\
+{%- elif message.role == 'user' -%}
+[INST]{{ message.content }}[/INST]\
+{%- elif message.role == 'assistant' -%}
+{{ message.content }}{{ eos_token }}\
+{%- endif -%}
+{%- endfor -%}";
+
 pub const PRESET_PHI3: &str = "\
 {%- for message in messages -%}
 <|{{ message.role }}|>\n{{ message.content }}<|end|>\n\
@@ -200,25 +214,34 @@ pub fn is_jinja_source(s: &str) -> bool {
     s.contains("{{") || s.contains("{%") || s.contains("{#")
 }
 
+/// Named presets as `(names, template)`; the first name is the canonical one ([`preset_names`]).
+const PRESETS: &[(&[&str], &str)] = &[
+    (&["chatml"], PRESET_CHATML),
+    (&["qwen3", "qwen", "qwen2", "qwen2.5", "qwen3.5"], PRESET_QWEN3),
+    (&["qwen4"], PRESET_QWEN4),
+    (&["llama3", "llama-3", "llama-v3"], PRESET_LLAMA3),
+    (&["llama4", "llama-4"], PRESET_LLAMA4),
+    (&["gemma", "gemma2", "gemma-2", "gemma3", "gemma-3"], PRESET_GEMMA),
+    (&["gemma4", "gemma-4"], PRESET_GEMMA4),
+    (&["deepseek-r1", "deepseek", "deepseek3", "deepseek-v3"], PRESET_DEEPSEEK_R1),
+    (&["inkling2", "inkling-2"], PRESET_INKLING2),
+    (&["muse", "muse-glimmer", "atem"], PRESET_MUSE),
+    (&["mistral-v3", "mistral", "mistral-v3-tekken"], PRESET_MISTRAL_V3),
+    (&["mistral-v7-tekken", "mistral3", "ministral3"], PRESET_MISTRAL_V7_TEKKEN),
+    (&["phi3", "phi-3"], PRESET_PHI3),
+    (&["phi4", "phi-4"], PRESET_PHI4),
+    (&["zephyr"], PRESET_ZEPHYR),
+];
+
 /// Resolve a named preset (`--chat-template <name>` or a short `tokenizer.chat_template` value).
 pub fn resolve_preset(name: &str) -> Option<&'static str> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "chatml" => Some(PRESET_CHATML),
-        "qwen" | "qwen2" | "qwen2.5" | "qwen3" | "qwen3.5" => Some(PRESET_QWEN3),
-        "qwen4" => Some(PRESET_QWEN4),
-        "llama3" | "llama-3" | "llama-v3" => Some(PRESET_LLAMA3),
-        "llama4" | "llama-4" => Some(PRESET_LLAMA4),
-        "gemma" | "gemma2" | "gemma-2" | "gemma3" | "gemma-3" => Some(PRESET_GEMMA),
-        "gemma4" | "gemma-4" => Some(PRESET_GEMMA4),
-        "deepseek" | "deepseek3" | "deepseek-v3" | "deepseek-r1" => Some(PRESET_DEEPSEEK_R1),
-        "inkling2" | "inkling-2" => Some(PRESET_INKLING2),
-        "muse" | "muse-glimmer" | "atem" => Some(PRESET_MUSE),
-        "mistral" | "mistral-v3" | "mistral-v3-tekken" | "mistral-v7-tekken" | "mistral3" | "ministral3" => Some(PRESET_MISTRAL_V3),
-        "phi3" | "phi-3" => Some(PRESET_PHI3),
-        "phi4" | "phi-4" => Some(PRESET_PHI4),
-        "zephyr" => Some(PRESET_ZEPHYR),
-        _ => None,
-    }
+    let name = name.trim().to_ascii_lowercase();
+    PRESETS.iter().find(|(names, _)| names.contains(&name.as_str())).map(|&(_, t)| t)
+}
+
+/// Canonical preset names, comma-separated (for error messages and help text).
+pub fn preset_names() -> String {
+    PRESETS.iter().filter_map(|(names, _)| names.first().copied()).collect::<Vec<_>>().join(", ")
 }
 
 /// Infer a Jinja2 preset from `tok`'s special-token vocabulary when no `chat_template` metadata
@@ -254,8 +277,36 @@ pub fn detect_fallback_preset(tok: &Tokenizer, is_qwen4: bool) -> Option<&'stati
     } else if tok.token_to_id("<|user|>").is_some() && tok.token_to_id("<|end|>").is_some() {
         Some(PRESET_PHI3)
     } else if tok.token_to_id("[INST]").is_some() && tok.token_to_id("[/INST]").is_some() {
-        Some(PRESET_MISTRAL_V3)
+        if tok.token_to_id("[SYSTEM_PROMPT]").is_some() { Some(PRESET_MISTRAL_V7_TEKKEN) } else { Some(PRESET_MISTRAL_V3) }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::jinja::{Value, render_template};
+    use std::collections::HashMap;
+
+    fn msg(role: &str, content: &str) -> Value {
+        Value::from_json(&crate::json::parse(&format!(r#"{{"role":"{role}","content":"{content}"}}"#)).unwrap())
+    }
+
+    /// Mistral v7-tekken: a `[SYSTEM_PROMPT]` block and no spaces around the control tokens
+    /// (v3 folds the system text into the first `[INST]`).
+    #[test]
+    fn mistral_v7_tekken_differs_from_v3() {
+        let render = |name: &str| {
+            let mut ctx = HashMap::new();
+            ctx.insert("bos_token".to_string(), Value::from_json(&crate::json::parse(r#""<s>""#).unwrap()));
+            ctx.insert("eos_token".to_string(), Value::from_json(&crate::json::parse(r#""</s>""#).unwrap()));
+            ctx.insert("messages".to_string(), Value::List(vec![msg("system", "sys"), msg("user", "hi"), msg("assistant", "yo"), msg("user", "more")]));
+            render_template(resolve_preset(name).unwrap(), ctx).unwrap()
+        };
+        for name in ["mistral-v7-tekken", "mistral3", "ministral3"] {
+            assert_eq!(render(name), "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][INST]hi[/INST]yo</s>[INST]more[/INST]", "{name}");
+        }
+        assert!(render("mistral-v3").starts_with("<s>[INST] sys\n\nhi[/INST]"));
     }
 }

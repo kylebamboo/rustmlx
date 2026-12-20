@@ -1,9 +1,9 @@
 //! Pinned E8-lattice grids for GGUF `IQ2_XXS` (256 entries, 2.0625 bpw) and `IQ2_XS`
-//! (512 entries, 2.3125 bpw), verbatim from llama.cpp `ggml/src/ggml-common.h`
+//! (512 entries, 2.3125 bpw), verbatim from GGUF reference `ggml/src/ggml-common.h`
 //! (`iq2xxs_grid`, `iq2xs_grid`). Each `u64` packs eight unsigned 8-bit magnitudes from
 //! `{8, 25, 43}` in little-endian byte order (`(entry >> (8 * j)) & 0xff` for `j in 0..8`).
 
-/// llama.cpp `iq2xxs_grid[256]`: 8 x uint8 magnitudes `{8, 25, 43}` per `u64`.
+/// GGUF reference `iq2xxs_grid[256]`: 8 x uint8 magnitudes `{8, 25, 43}` per `u64`.
 pub const IQ2XXS_GRID: [u64; 256] = [
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
@@ -71,7 +71,7 @@ pub const IQ2XXS_GRID: [u64; 256] = [
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 ];
 
-/// llama.cpp `iq2xs_grid[512]`: 8 x uint8 magnitudes `{8, 25, 43}` per `u64`.
+/// GGUF reference `iq2xs_grid[512]`: 8 x uint8 magnitudes `{8, 25, 43}` per `u64`.
 pub const IQ2XS_GRID: [u64; 512] = [
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,

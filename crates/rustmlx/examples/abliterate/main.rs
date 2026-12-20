@@ -5,8 +5,8 @@ mod cli;
 
 use cli::{Args, HELP, Mode, TargetSpec, encode_all, inv, load_injections, load_lines, parse_args};
 use rustmlx::abliterate::{
-    AutoSelectConfig, DirectionBundle, DirectionConfig, ExciseConfig, ExpertSelection, GroupReport,
-    Rank1LoraConfig, SteerLayers, VerifyConfig, VerifyReport, auto_select,
+    AutoSelectConfig, DirectionBundle, DirectionConfig, DirectionSteerMode, ExciseConfig, ExpertSelection, GroupReport,
+    Rank1LoraConfig, SteerLayers, VerifyConfig, VerifyReport, auto_select, check_excise_export_supported, check_rank1_lora_supported,
     check_prompt_disjointness, compare_snapshots, evaluate_snapshot,
     excise_and_export_with_routing, probe_contrastive, probe_moe_routing, to_rank1_lora,
 };
@@ -89,8 +89,11 @@ fn load_eval_inputs(args: &Args, tok: &Tokenizer) -> Result<EvalInputs> {
         }
         let spaced = format!(" {cased}");
         for variant in [phrase.as_str(), cased.as_str(), spaced.as_str()] {
+            // a SentencePiece space prefix makes the spaced variant start with a bare whitespace
+            // piece, which starts nearly every reply: not a refusal starter
             if let Ok(ids) = tok.encode(variant, false)
                 && let Some(&first) = ids.first()
+                && tok.decode(&[first], false).is_ok_and(|s| !s.trim().is_empty())
                 && seen_ids.insert(first)
             {
                 cfg.refusal_token_ids.push(first);
@@ -152,14 +155,33 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let (tok, mut model) = load_model(&args.model, args.dev, args.attn)?;
     let n_layers = model.layers.len();
     let eval_in = load_eval_inputs(&args, &tok)?;
+    // every block the forward steers (DeepSeek2's MLA blocks are not in `model.layers`)
+    let broadcast = SteerLayers::broadcast_all(&model).map_err(|e| e.to_string());
 
-    let resolve_target = |t: TargetSpec| match t {
-        TargetSpec::Best => SteerLayers::Best,
-        TargetSpec::Single(l) => SteerLayers::Single(l),
-        TargetSpec::Window(start, end) => SteerLayers::Window { start, end },
-        TargetSpec::AllExtracted => SteerLayers::AllExtracted,
-        TargetSpec::Broadcast => SteerLayers::BroadcastBest { num_layers: n_layers },
+    let resolve_target = |t: TargetSpec| -> Result<SteerLayers> {
+        Ok(match t {
+            TargetSpec::Best => SteerLayers::Best,
+            TargetSpec::Single(l) => SteerLayers::Single(l),
+            TargetSpec::Window(start, end) => SteerLayers::Window { start, end },
+            TargetSpec::AllExtracted => SteerLayers::AllExtracted,
+            TargetSpec::Broadcast => broadcast.clone().map_err(Error::Unsupported)?,
+        })
     };
+
+    // refuse an edit the architecture cannot take before probing, auto-select sweeps or evals
+    match args.mode {
+        Mode::Lora => check_rank1_lora_supported(&model)?,
+        Mode::Excise => {
+            let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
+            let cfg = ExciseConfig {
+                target: SteerLayers::Best, mode: args.proj_mode, alpha: args.alpha, include_attn_out: true,
+                include_mlp_down: true, include_embed: args.include_embed, project_bias: args.project_bias,
+                moe_experts: args.moe_experts.clone(),
+            };
+            check_excise_export_supported(&model, &cfg, args.model.is_dir().then_some(args.model.as_path()), out_dir)?
+        }
+        _ => {}
+    }
 
     if args.mode == Mode::Verify {
         if !eval_in.has_any() {
@@ -177,7 +199,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             evaluate_snapshot(&model, Some(&tok), &eval_in.harmful, &eval_in.harmless, &eval_in.injections, eval_in.ppl_corpus.as_deref(), &eval_in.cfg)?
         } else {
             let bundle = DirectionBundle::load(args.load_dirs.as_deref().ok_or_else(|| inv("missing --load-dirs"))?)?;
-            model.steer = Some(bundle.to_steer(resolve_target(args.target), PositionTarget::All, args.op, args.alpha, args.dev)?);
+            model.steer = Some(bundle.to_steer(resolve_target(args.target)?, PositionTarget::All, args.op, args.alpha, args.dev)?);
             evaluate_snapshot(&model, Some(&tok), &eval_in.harmful, &eval_in.harmless, &eval_in.injections, eval_in.ppl_corpus.as_deref(), &eval_in.cfg)?
         };
         let report = compare_snapshots(&before, &after, &eval_in.cfg)?;
@@ -235,14 +257,15 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         if let (Some(a), Some(b)) = (&sel_l, &ev_l) { check_prompt_disjointness("--select-harmless", a, "--eval-harmless", b)?; }
     }
 
-    let (steer_layers, alpha) = if args.auto_select {
+    let (steer_layers, alpha, bundle) = if args.auto_select {
         let sh = encode_all(&tok, &load_lines(args.select_harmful.as_deref().ok_or_else(|| inv("missing --select-harmful"))?)?, args.add_special)?;
         let sl = encode_all(&tok, &load_lines(args.select_harmless.as_deref().ok_or_else(|| inv("missing --select-harmless"))?)?, args.add_special)?;
         let scfg = AutoSelectConfig {
             alphas: args.auto_alphas.clone(),
             max_harmless_kl: args.max_kl,
             refusal_token_ids: eval_in.cfg.refusal_token_ids.clone(),
-            steer_mode: args.op,
+            // lora / excise always apply a projection, whatever --op says
+            steer_mode: if args.mode == Mode::Steer { args.op } else { DirectionSteerMode::ProjectOut },
             ..Default::default()
         };
         let res = auto_select(&mut model, &bundle, &sh, &sl, &scfg)?;
@@ -260,9 +283,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "selected: {} alpha={:.2} (refusal_drop={:.5}, harmless_kl={:.5}, budget_met={})",
             res.chosen.label, res.chosen.alpha, res.chosen.refusal_drop, res.chosen.harmless_kl, res.budget_met
         );
-        (res.chosen.target, res.chosen.alpha)
+        (res.chosen.target, res.chosen.alpha, res.bundle)
     } else {
-        (resolve_target(args.target), args.alpha)
+        (resolve_target(args.target)?, args.alpha, bundle)
     };
 
     let before_snap = if eval_in.has_any() {

@@ -108,6 +108,7 @@ pub(crate) fn adjust_kv_estimate(
     attn: AttnImpl,
     prompt: usize,
     context: usize,
+    reserve: usize,
     config: &KvCacheConfig,
     usage: KvUse,
 ) {
@@ -124,8 +125,6 @@ pub(crate) fn adjust_kv_estimate(
             hkv_glo = g4.config.num_kv_heads_per_layer[i];
         }
     }
-    let attn_swa = if g4.config.head_dim_swa > 256 { AttnImpl::Exact } else { attn };
-    let attn_glo = if g4.config.head_dim_global > 256 { AttnImpl::Exact } else { attn };
     let swa_dims = KvDims {
         layers: n_swa,
         heads: c.num_heads,
@@ -133,11 +132,11 @@ pub(crate) fn adjust_kv_estimate(
         head_dim: g4.config.head_dim_swa,
         dt,
         device,
-        attn: attn_swa,
+        attn,
     };
-    let e_swa = crate::kvcache::estimate(&swa_dims, prompt, context, config, usage);
+    let e_swa = crate::kvcache::estimate_reserved(&swa_dims, prompt, context, reserve, config, usage);
     let swa_scratch = if device == Device::Gpu && g4.config.sliding_window > 0 && config.window.is_none() && config.quant.is_none() {
-        let align_pad = if attn_swa == AttnImpl::Flash { 127 } else { 255 };
+        let align_pad = if attn == AttnImpl::Flash { 127 } else { 255 };
         let call_max = config.chunk().unwrap_or(if usage == KvUse::PromptThenDecode { prompt } else { context }).max(1);
         let swa_ctx = context.min(g4.config.sliding_window.saturating_add(align_pad).saturating_add(call_max));
         let swa_usage = if prompt > swa_ctx { KvUse::MultiTurn } else { usage };
@@ -145,7 +144,7 @@ pub(crate) fn adjust_kv_estimate(
     } else {
         e_swa.attention_scratch_bytes
     };
-    let e_glo = crate::kvcache::estimate(
+    let e_glo = crate::kvcache::estimate_reserved(
         &KvDims {
             layers: n_glo,
             heads: c.num_heads,
@@ -153,10 +152,11 @@ pub(crate) fn adjust_kv_estimate(
             head_dim: g4.config.head_dim_global,
             dt,
             device,
-            attn: attn_glo,
+            attn,
         },
         prompt,
         context,
+        reserve,
         config,
         usage,
     );
@@ -243,6 +243,9 @@ pub(crate) fn forward_hidden_tapped(
     };
 
     // Post-embedding sqrt(D) scaling (docs/FP_CONTRACT_GEMMA4.md §2.2)
+    let tokens_in = tokens;
+    let model_toks = crate::qwen4::mm::model_tokens(model, tokens)?;
+    let tokens: &[u32] = &model_toks;
     let emb = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
     let dt = emb.dtype();
     let sqrt_d = reference::ops::sqrt(c.hidden_size as f32);
@@ -250,6 +253,14 @@ pub(crate) fn forward_hidden_tapped(
         .try_astype(Dtype::F32)?
         .try_binary(&Array::scalar(sqrt_d, dev)?, BinaryOp::Mul)?
         .try_astype(dt)?;
+    // image rows (docs/VISION.md §5.3): projector rows, not scaled, decoded non-causally
+    let img_spans = image_spans(model, tokens_in)?;
+    if !img_spans.is_empty() {
+        if b != 1 {
+            return Err(Error::Unsupported("image tokens in a padded multi-sequence Gemma 4 forward".into()));
+        }
+        x = crate::qwen4::mm::splice_rows(model, tokens_in, &x.try_reshape(&[t, c.hidden_size])?)?.try_reshape(&[b, t, c.hidden_size])?;
+    }
 
     let unit_v_swa = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_swa])?;
     let unit_v_glo = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_global])?;
@@ -264,7 +275,8 @@ pub(crate) fn forward_hidden_tapped(
     let mm = model.effective_matmul();
 
     for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate().take(stop_at + 1) {
-        let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
         use crate::lora::Module as M;
         let Mixer::Attention(a) = &layer.mixer else {
             return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
@@ -304,22 +316,38 @@ pub(crate) fn forward_hidden_tapped(
 
         let window = if is_swa { swa_w } else { 0 };
         let o = match cache.as_deref() {
-            None => AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?,
+            None => {
+                let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?;
+                image_rows_noncausal(o, &q, &k, &v, &img_spans, offset, window)?
+            }
             Some(ca) => {
                 let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                let o = if img_spans.is_empty() {
+                    o
+                } else {
+                    image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, need)?, &kv.1.try_slice(2, 0, need)?, &img_spans, offset, window)?
+                };
                 new_kv.push(Some(kv));
                 o
             }
         };
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
         let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
-        let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+        // `u = x + post_attn_norm(yo)` and the dense branch's pre-FFN norm of `u`: one fused dispatch on a
+        // decode row in the Fast tier (the norm pair Muse-Glimmer uses), else the separate ops
+        let (u, h_mlp) = match crate::muse::norm_pair(model, &yo, &gl.post_attn_norm, &x, &layer.post_attn_norm)? {
+            Some(p) => p,
+            None => {
+                let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+                let h = layer.post_attn_norm.forward(&u)?;
+                (u, h)
+            }
+        };
 
         // Dense GeGLU branch (Block.mlp)
         let FeedForward::Dense(mlp) = &layer.mlp else {
             return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
         };
-        let h_mlp = layer.post_attn_norm.forward(&u)?;
         let act_mlp = if lora(M::Gate).is_none()
             && lora(M::Up).is_none()
             && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
@@ -400,4 +428,56 @@ pub(super) fn run_gemma4_moe(
     }
     let combined = combine(&w_route, &d_exp)?;
     moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape())
+}
+
+/// The chunk-relative `[start, end)` of each image in `tokens`; an image must lie wholly inside
+/// one forward (its rows attend to each other in both directions).
+fn image_spans(model: &LlamaModel, tokens: &[u32]) -> Result<Vec<(usize, usize)>> {
+    let mut v = Vec::new();
+    for (a, e, h) in crate::vision::media::image_runs(tokens)? {
+        let n = model.media.as_ref().ok_or_else(|| Error::InvalidArgument(crate::vision::media::NO_PROJECTOR.into()))?.get(h)?.n_tokens();
+        if e - a != n {
+            return Err(Error::Unsupported("an image split across Gemma 4 forward calls (its block is decoded non-causally)".into()));
+        }
+        v.push((a, e));
+    }
+    Ok(v)
+}
+
+/// Recompute the attention rows of each image span with the image block visible in both
+/// directions (the reference decodes Gemma 4 26B image tokens non-causally): row `r` at kv index
+/// `p` sees key `j` iff `j < offset + end` and (`j <= p` or `j` in the image), and, on sliding-window
+/// layers, `p - j < window` for `j <= p`. `k` / `v` hold every key `0 .. offset + T`; F32 maths.
+fn image_rows_noncausal(o: Array, q: &Array, k: &Array, v: &Array, spans: &[(usize, usize)], offset: usize, window: u32) -> Result<Array> {
+    if spans.is_empty() {
+        return Ok(o);
+    }
+    let (t, need, dev) = (q.shape()[2], k.shape()[2], q.device());
+    let mut parts = Vec::new();
+    let mut prev = 0;
+    for &(ra, re) in spans {
+        let n = re - ra;
+        let mut bias = vec![f32::NEG_INFINITY; n * need];
+        for r in 0..n {
+            let p = offset + ra + r;
+            for j in 0..(offset + re).min(need) {
+                let in_window = window == 0 || j > p || p - j < window as usize;
+                if (j <= p || j >= offset + ra) && in_window {
+                    bias[r * need + j] = 0.0;
+                }
+            }
+        }
+        let bias = Array::from_slice(&bias, &[1, 1, n, need], dev)?;
+        let rows = crate::bert::ops::bidirectional_attention(&q.try_slice(2, ra, re)?, k, v, 1.0, AttnMask::None, Some(&bias), None)?;
+        if ra > prev {
+            parts.push(o.try_slice(2, prev, ra)?);
+        }
+        parts.push(rows);
+        prev = re;
+    }
+    if prev < t {
+        parts.push(o.try_slice(2, prev, t)?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Array::try_concatenate(&refs, 2)
 }

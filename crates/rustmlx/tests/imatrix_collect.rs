@@ -8,6 +8,10 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::gguf::{GgmlType, Gguf, Value};
 use rustmlx::gguf_quantize::{QuantImatrix, QuantType, QuantizeOptions, quantize_gguf};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -16,7 +20,6 @@ use rustmlx::json;
 use rustmlx::nn::{Config, LlamaModel, Weights};
 use rustmlx::{Array, Device};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 struct Rng(u64);
 impl Rng {
@@ -35,10 +38,8 @@ impl Rng {
     }
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-im-collect-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+fn tmp(name: &str) -> TmpPath {
+    TmpPath::new("rustmlx-im-collect", name)
 }
 
 fn assert_imatrix_bit_eq(a: &Imatrix, b: &Imatrix) {
@@ -374,7 +375,7 @@ fn moe_collect_gpu_eq_cpu_and_feeds_3d_gguf_quantize() {
             &src,
             &q_out,
             qt,
-            &QuantizeOptions { threads: 2, imatrix: Some(qim.clone()) },
+            &QuantizeOptions { threads: 2, imatrix: Some(qim.clone()), ..Default::default() },
         )
         .unwrap();
         for ex_name in [

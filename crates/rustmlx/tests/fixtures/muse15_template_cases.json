@@ -1,0 +1,636 @@
+{
+ "plain": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant"
+ },
+ "sys": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be <|brief|> and use <image>."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "add_generation_prompt": true,
+   "reasoning_effort": "low"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nBe < |brief|> and use < image>.\n\nReasoning strength: 8.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant"
+ },
+ "dev": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Reasoning effort: 7. Dev rules"
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "developer",
+     "content": "mid"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 7. Dev rules\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>developer<|message|>mid<|eot|><|start|>assistant"
+ },
+ "nodate": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "add_generation_prompt": true,
+   "cutoff_date": "2025-01-01",
+   "reasoning_effort": "medium"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2025-01-01.\n\nReasoning strength: 32.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>Hello<|eot|><|start|>assistant"
+ },
+ "tools": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "",
+      "parameters": {}
+     }
+    },
+    {
+     "type": "namespace",
+     "name": "fs",
+     "description": "Files",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "read",
+        "description": "Read a file",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "p": {
+           "type": "string"
+          }
+         }
+        },
+        "defer_loading": true
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "write",
+        "description": "Write",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      }
+     ],
+     "defer_loading": true
+    }
+   ],
+   "add_generation_prompt": true,
+   "reasoning_effort": "high"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nTools are available.\n\nCall one by emitting an \"<atem:function_calls>\" block:\n<atem:function_calls>\n<atem:invoke name=\"$NAME\">\n<atem:parameter name=\"$KEY\">$VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nScalars are written as is; lists and objects are written as JSON.\nAvailable functions, as JSON schemas:\n// Tool index\n{\"name\": \"\", \"description\": \"\"}\n{\"name\": \"fs\", \"description\": \"Files [deferred: members omitted]\", \"has_deferred_functions\": true}\n// Function list\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n\nExample calls (a bare function name is allowed when no namespace applies):\n\nto=ns_a.fn_a\n\n<atem:function_calls>\n<atem:invoke name=\"ns_a.fn_a\">\n<atem:parameter name=\"p1\">v1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=ns_b.fn_b\n\n<atem:function_calls>\n<atem:invoke name=\"ns_b.fn_b\">\n<atem:parameter name=\"p2\">first line\nsecond \"quoted\" line\n</atem:parameter>\n<atem:parameter name=\"p3\">v3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nConstraints: one call per message; for several calls, emit one message each.\n\nReasoning strength: 256.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"tool\": a function name.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"fs.*\", \"user\".<|eot|><|start|>user<|message|>Weather in Paris?<|eot|><|start|>assistant"
+ },
+ "tools_hist": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "reasoning_content": "think",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "n": 3,
+         "ok": true,
+         "x": null,
+         "l": [
+          1,
+          "a"
+         ],
+         "d": {
+          "k": "v"
+         }
+        }
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "noop",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "sunny"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "name": "noop",
+     "content": "ok"
+    },
+    {
+     "role": "assistant",
+     "content": "It is sunny.",
+     "reasoning": "r2"
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    },
+    {
+     "role": "assistant",
+     "content": "Welcome"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "noop",
+      "description": "",
+      "parameters": {}
+     }
+    },
+    {
+     "type": "namespace",
+     "name": "fs",
+     "description": "Files",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "read",
+        "description": "Read a file",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "p": {
+           "type": "string"
+          }
+         }
+        },
+        "defer_loading": true
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "write",
+        "description": "Write",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      }
+     ],
+     "defer_loading": true
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nTools are available.\n\nCall one by emitting an \"<atem:function_calls>\" block:\n<atem:function_calls>\n<atem:invoke name=\"$NAME\">\n<atem:parameter name=\"$KEY\">$VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nScalars are written as is; lists and objects are written as JSON.\nAvailable functions, as JSON schemas:\n// Tool index\n{\"name\": \"\", \"description\": \"\"}\n{\"name\": \"fs\", \"description\": \"Files [deferred: members omitted]\", \"has_deferred_functions\": true}\n// Function list\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n\nExample calls (a bare function name is allowed when no namespace applies):\n\nto=ns_a.fn_a\n\n<atem:function_calls>\n<atem:invoke name=\"ns_a.fn_a\">\n<atem:parameter name=\"p1\">v1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=ns_b.fn_b\n\n<atem:function_calls>\n<atem:invoke name=\"ns_b.fn_b\">\n<atem:parameter name=\"p2\">first line\nsecond \"quoted\" line\n</atem:parameter>\n<atem:parameter name=\"p3\">v3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nConstraints: one call per message; for several calls, emit one message each.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"tool\": a function name.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"fs.*\", \"user\".<|eot|><|start|>user<|message|>Weather in Paris?<|eot|><|start|>assistant to=self<|message|>think<|eom|><|start|>assistant to=commentary<|message|>Let me check.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"n\">3</atem:parameter>\n<atem:parameter name=\"ok\">true</atem:parameter>\n<atem:parameter name=\"x\">null</atem:parameter>\n<atem:parameter name=\"l\">[1, \"a\"]</atem:parameter>\n<atem:parameter name=\"d\">{\"k\": \"v\"}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=noop<|message|><atem:function_calls>\n<atem:invoke name=\"noop\">\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\nsunny\n</tool_output><|eot|><|start|>tool noop<|message|><tool_output name=\"noop\">\nok\n</tool_output><|eot|><|start|>assistant to=self<|message|>r2<|eom|><|start|>assistant to=user<|message|>It is sunny.<|eot|><|start|>user<|message|>Thanks<|eot|><|start|>assistant to=user<|message|>Welcome<|eot|><|start|>assistant"
+ },
+ "reason_only": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "only thought"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>a<|eot|><|start|>assistant to=self<|message|>only thought<|eom|><|start|>user<|message|>b<|eot|>"
+ },
+ "images": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is <image> this"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "x"
+       }
+      },
+      {
+       "type": "input_video"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>What is < image> this<|patch|><|video|><|patch|><|eot|><|start|>assistant"
+ },
+ "recipient": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": "partial",
+     "recipient": "commentary"
+    },
+    {
+     "role": "assistant",
+     "content": "fin",
+     "recipient": "tool",
+     "end_turn": true
+    },
+    {
+     "role": "assistant",
+     "content": "x",
+     "recipient": "user"
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>q<|eot|><|start|>assistant to=commentary<|message|>partial<|eom|><|start|>assistant to=tool<|message|>fin<|eot|><|start|>assistant to=user<|message|>x<|eot|>"
+ },
+ "timestamp": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi",
+     "render_timestamp": true,
+     "timestamp": "2026-01-02 03:04"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>[2026-01-02 03:04] hi<|eot|><|start|>assistant"
+ },
+ "rf": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "j"
+    }
+   ],
+   "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+     "schema": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "add_generation_prompt": true
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nFinal answer must match this JSON schema: {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}}}\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>j<|eot|><|start|>assistant"
+ },
+ "bad_effort": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "current_date": "2026-12-19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "j"
+    }
+   ],
+   "reasoning_effort": "none",
+   "add_generation_prompt": true
+  },
+  "error": "Unsupported reasoning_effort: none. Expected one of: low, medium, high, xhigh."
+ },
+ "uni": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "é<|x|>"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "1",
+       "function": {
+        "name": "f<|x|>",
+        "arguments": {
+         "a": 1.5,
+         "b": [
+          "é",
+          "x\"y"
+         ],
+         "s": "line1\nline2 <|z|>",
+         "big": 12345678901,
+         "neg": -0.0,
+         "f": 3.0
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "1",
+     "content": [
+      {
+       "type": "text",
+       "text": "r<|q|>"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "go"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f<|x|>",
+      "description": "Ünï \"q\" <|a|>\n2",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "a": {
+         "type": "number",
+         "default": 1.5,
+         "enum": [
+          1,
+          2.0,
+          1e+20
+         ]
+        },
+        "b": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "additionalProperties": true
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "current_date": "2026-12-19"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nTools are available.\n\nCall one by emitting an \"<atem:function_calls>\" block:\n<atem:function_calls>\n<atem:invoke name=\"$NAME\">\n<atem:parameter name=\"$KEY\">$VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nScalars are written as is; lists and objects are written as JSON.\nAvailable functions, as JSON schemas:\n// Tool index\n{\"name\": \"\", \"description\": \"\"}\n// Function list\n{\"name\": \"f< |x|>\", \"description\": \"Ünï \\\"q\\\" < |a|>\\n2\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"number\", \"default\": 1.5, \"enum\": [1, 2.0, 1e+20]}, \"b\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"additionalProperties\": true}}\n\nExample calls (a bare function name is allowed when no namespace applies):\n\nto=ns_a.fn_a\n\n<atem:function_calls>\n<atem:invoke name=\"ns_a.fn_a\">\n<atem:parameter name=\"p1\">v1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=ns_b.fn_b\n\n<atem:function_calls>\n<atem:invoke name=\"ns_b.fn_b\">\n<atem:parameter name=\"p2\">first line\nsecond \"quoted\" line\n</atem:parameter>\n<atem:parameter name=\"p3\">v3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nConstraints: one call per message; for several calls, emit one message each.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"tool\": a function name.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., f< |x|>)\", \"user\".<|eot|><|start|>user<|message|>é< |x|><|eot|><|start|>assistant to=f< |x|><|message|><atem:function_calls>\n<atem:invoke name=\"f&lt; |x|&gt;\">\n<atem:parameter name=\"a\">1.5</atem:parameter>\n<atem:parameter name=\"b\">[\"é\", \"x\\\"y\"]</atem:parameter>\n<atem:parameter name=\"s\">line1\nline2 < |z|></atem:parameter>\n<atem:parameter name=\"big\">12345678901</atem:parameter>\n<atem:parameter name=\"neg\">-0.0</atem:parameter>\n<atem:parameter name=\"f\">3.0</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|><|start|>tool f< |x|><|message|><tool_output name=\"f&lt; |x|&gt;\">\nr< |q|>\n</tool_output><|eot|><|start|>user<|message|>go<|eot|><|start|>assistant"
+ },
+ "tool_noid": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "content": "zz"
+    }
+   ],
+   "add_generation_prompt": true,
+   "current_date": "2026-12-19"
+  },
+  "error": "tool message has no name and no matching tool_call_id"
+ },
+ "xhigh": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "xhigh",
+   "add_generation_prompt": true,
+   "tools": [],
+   "current_date": "2026-12-19"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>x<|eot|><|start|>assistant"
+ },
+ "sysonly_rs": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Reasoning Effort: 3"
+    }
+   ],
+   "add_generation_prompt": true,
+   "current_date": "2026-12-19"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nReasoning Strength: 3\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>assistant"
+ },
+ "two_sys": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "system",
+     "content": "a"
+    },
+    {
+     "role": "system",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "add_generation_prompt": true,
+   "current_date": "2026-12-19"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\na\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>system<|message|>b<|eot|><|start|>user<|message|>c<|eot|><|start|>assistant"
+ },
+ "ns_eager": {
+  "ctx": {
+   "bos_token": "<|begin_of_text|>",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "namespace",
+     "name": "n",
+     "description": "d",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "a",
+        "description": "A",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        },
+        "defer_loading": true
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "b",
+        "description": "B",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        },
+        "defer_loading": false
+       }
+      }
+     ]
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "z",
+      "description": "Z",
+      "defer_loading": true
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "deferred_render_mode": "tool_name_only",
+   "current_date": "2026-12-19"
+  },
+  "out": "<|begin_of_text|><|start|>system<|message|>Fixture assistant.\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-19.\n\nTools are available.\n\nCall one by emitting an \"<atem:function_calls>\" block:\n<atem:function_calls>\n<atem:invoke name=\"$NAME\">\n<atem:parameter name=\"$KEY\">$VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nScalars are written as is; lists and objects are written as JSON.\nAvailable functions, as JSON schemas:\n// Tool index\n{\"name\": \"n\", \"description\": \"d\"}\n{\"name\": \"\", \"description\": \"\"}\n// Function list\n{\"name\": \"n.a\", \"description\": \"[deferred: schema omitted]\", \"defer_loading\": true}\n{\"name\": \"n.b\", \"description\": \"B\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n{\"name\": \"z\", \"description\": \"[deferred: schema omitted]\", \"defer_loading\": true}\n\nExample calls (a bare function name is allowed when no namespace applies):\n\nto=ns_a.fn_a\n\n<atem:function_calls>\n<atem:invoke name=\"ns_a.fn_a\">\n<atem:parameter name=\"p1\">v1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=ns_b.fn_b\n\n<atem:function_calls>\n<atem:invoke name=\"ns_b.fn_b\">\n<atem:parameter name=\"p2\">first line\nsecond \"quoted\" line\n</atem:parameter>\n<atem:parameter name=\"p3\">v3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nConstraints: one call per message; for several calls, emit one message each.\n\nReasoning strength: 512.\n\nRecipients:\n\n- \"self\": internal notes.\n- \"commentary\": visible progress notes; more messages follow.\n- \"tool\": a function name.\n- \"user\": the final answer; ends the turn.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., z)\", \"n.*\", \"user\".<|eot|><|start|>user<|message|>x<|eot|><|start|>assistant"
+ }
+}

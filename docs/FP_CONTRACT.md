@@ -9,9 +9,15 @@ guarantees are void until this document has been re-checked.
 
 | Tier | Guarantee | Status |
 |---|---|---|
-| T0 | Same input, chip and OS → same bits on every run | required for every kernel |
+| T0 | Same input, chip and OS → same bits on every run. Host-only code with no kernel (the GGUF quantiser, the `f64` Procrustes and refusal-direction fits) is **T0 across machines**: it uses only `reference::ops` primitives, plain IEEE `f64` `+ − · /` and owned transcendentals (no FMA, no libm), so its bits are the same on every machine | required for every kernel and host fit; host fits pin 64-bit hex goldens |
 | T1 | Same bits across Apple GPU generations and macOS updates | verified on M3 Ultra & M4 Pro (`docs/fp-baselines/`); re-run `fpcheck --full` on each new chip/OS |
 | **T2** | GPU output == `reference` crate output, bit for bit | **the contract for every T2 kernel, library API, and training entry point** |
+| T3 | Agreement within a stated tolerance with an independent approximation: every autodiff rule against central finite differences, and statistical checks of samplers | the suite's only tolerance-based tests; always alongside T2, never instead of it |
+
+Naming note: the fast execution path below (`ExecMode::Fast`, `crates/kernels/src/msl/fast/`,
+`*_t1.metal`, `CompileOptions::fast_t1()`) is called "T1" in code and file names. It is outside T2
+and is not a cross-generation guarantee in the sense of the T1 row above: it is deterministic for
+a given chip and OS (T0) and characterised empirically.
 
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 
@@ -22,8 +28,37 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
 
 - **Default boundary:** Library APIs (`Array`, `LlamaModel::load`, `Gguf::load_model`,
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
-  `full-train`, `imatrix`), autodiff (`grad::value_and_grad`), and the entire T2 test suite
-  stay strictly on **`ExecMode::Exact` (T2)** by default. Autodiff and training refuse `ExecMode::Fast`.
+  `full-train`, `imatrix`), the `steer` and `abliterate` CLIs, autodiff (`grad::value_and_grad`),
+  and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
+  always runs exact. Autodiff and training refuse `ExecMode::Fast`.
+- **What Fast changes:** dense / GGUF / MoE matmuls and flash attention on `simdgroup_matrix`
+  (several with `half` operand tiles), plus split-K decode kernels (MLA, QSA, flash decode,
+  `decode_pv_splitk_t1.metal`) and a one-row decode matvec (`dense_mv_t1.metal`: f16 / bf16 / f32 operands, N-contiguous B
+  such as the absorbed MLA `W_uk` / `W_uv`, or narrow (N <= 640) K-contiguous B such as MoE routers; K is
+  reduced across simdgroups and lanes in a fixed but reordered split reduction, so results differ from Exact in
+  the last bits, instead of the sequential K chain). T2 has no split-K except the pinned-segment definitions (quantised
+  matmuls, and dense matmuls under the opt-in `--matmul split-k`), and no floating-point atomics.
+  Fast prefill GEMMs that fill few 64 x 64 tiles (M = 33..1024, fewer than 64 tiles, K >= 4096 for GGUF and 1024
+  for dense: Qwen4's hyper-connection mixers, router and shared-expert gate) also use the split-K `mm16_sk` kernels with
+  f32 partials and a fixed-order reduction (same f32 accumulation and operand staging as the tile kernels, partial sums
+  of K slices): the K order differs from Exact, GPU against CPU is not bit-equal there, and a model that amplifies
+  reordering (Qwen4: 12-chunk KLD 0.01 from Exact either way) moves within that noise. Measured in
+  [PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md#qwen4-prefill-qwen35-35b-a3b-style-hybrid-december-2026).
+  The MLA decode on `tq == 1` (`mla_decode_mm_t1.metal`, December 2026) is a `simdgroup_matrix` kernel with 8 heads per
+  threadgroup: the query stays float, the staged latent rows keep the latent's own type (half for an f16 latent, bfloat for a
+  bf16 latent, which needs Apple9+; nothing is narrowed, so values outside the half range stay finite), scores and the output accumulate in float,
+  scores are summed across simdgroups in a fixed order and keys are consumed in 32-key blocks, so its bits differ
+  from the scalar split-K kernel and from Exact (deterministic: fixed order, no atomics). Tolerance tests against the
+  Exact tier: `tests/mla_decode_splitk.rs`. It needs a f16 / bf16 latent, `dk`, `dv` multiples of 64 and at least 4096 visible keys, so a decode changes
+  kernel (and last bits) when the visible keys reach 4096, and a `tq` of 2 to 16 (speculative / MTP verify, short chunks)
+  always runs the scalar split-K kernel: a verify row is therefore not bit-equal to the same token decoded alone, which is
+  already true of every Fast kernel (the matmul tile shapes differ with `tq`). Speculative acceptance compares the target's
+  verify logits with the draft (`spec.rs`, `serve`), never against a separate decode, and the logprob paths read the
+  logits of the pass that produced the token, so nothing assumes verify == decode. `RUSTMLX_MLA_SCALAR=1` (debugging /
+  A-B switch) forces the scalar kernel; both knobs are read once per process.
+  The flash decode applies from the first key: until December 2026 a Fast-mode decode of up to 4 rows over
+  fewer than 256 keys ran the T2 flash decode, so every Fast-mode model with head dim 64, 128, 256 or 512
+  changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`),
@@ -151,15 +186,15 @@ Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; windo
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
-Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-right across all MLX affine, GGUF, and MoE gathered matmul kernels: [fp-contract/quant.md](fp-contract/quant.md).
+Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-right across all MLX affine, GGUF, and MoE gathered matmul kernels: [fp-contract/quant.md](fp-contract/quant.md); their transposed input-gradient (`dx`) kernels for QLoRA: [FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md).
 
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)
 
 MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quantize`: [fp-contract/quant.md](fp-contract/quant.md).
 
-## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`, `gguf_iq2.metal`, `gguf_iq2s.metal`, `gguf_iq3.metal`)
+## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`, `gguf_iq1.metal`, `gguf_iq2.metal`, `gguf_iq2s.metal`, `gguf_iq3.metal`, `gguf_fp4.metal`)
 
-Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, and `IQ2_S`: [fp-contract/quant.md](fp-contract/quant.md).
+Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`, and `MXFP4`: [fp-contract/quant.md](fp-contract/quant.md).
 
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
@@ -179,7 +214,7 @@ Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains,
 
 ## LoRA (`rustmlx::lora`)
 
-Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, gradient accumulation, and links to DoRA/LoRA+/IA³/DPO/merge companion contracts: [fp-contract/lora.md](fp-contract/lora.md).
+Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, gradient accumulation, and links to DoRA/LoRA+/IA³/DPO/merge companion contracts: [fp-contract/lora.md](fp-contract/lora.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 
@@ -210,9 +245,23 @@ residuals: [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`mu
 [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md). Mixtral (`mixtral` / `llama` MoE, incl. legacy split-expert GGUF)
 and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE check):
 [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). BERT & `nomic-bert` bidirectional encoders, owned
-2-region `erf_f32`/`gelu_erf_f32`, pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
-[FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
+`erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
+[FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
+T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md).
+
+## Residual-stream steering & abliteration (`reference::procrustes`, `reference::abliterate` ↔ `rustmlx::steer`, `rustmlx::abliterate`)
+
+Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md).
+
+## Intentional bit-changing spec updates
+
+Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
+
+- **Embedding L2 normalisation unified on `F.normalize`.** The causal embedding path (`embed::postprocess_embedding_1d`,
+  `embed_tokens`, `/v1/embeddings`) now uses the shared `embed::l2_normalize_f32`, `x / max(sqrt(tree_sum(x^2)), 1e-12)`,
+  like BERT and the other encoders, instead of `x * rsqrt(max(tree_sum(x^2), 1e-24))`. Causal embeddings can differ from
+  earlier releases in the last bits: [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md) §3.
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

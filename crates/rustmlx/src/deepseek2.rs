@@ -6,6 +6,11 @@
 //! GPU == CPU under `ExecMode::Exact` (T2) and routing through `Prim::FastMlaAttention` under
 //! `ExecMode::Fast` (T1).
 
+mod mtp;
+pub use mtp::{
+    DEEPSEEK2_MTP_DEFAULT_K, DeepSeek2MtpBlock, DeepSeek2MtpHead, DeepSeek2MtpState,
+};
+
 use crate::kvcache::KvCache;
 use crate::nn::{FeedForward, Linear, LlamaModel, RmsNorm};
 use crate::{Array, BinaryOp, Error, Result};
@@ -29,6 +34,13 @@ pub struct DeepSeek2Config {
     pub attn_scale: f32,
     /// Interleaved (`true`, DeepSeek/Kimi standard) vs NeoX split-half (`false`) RoPE.
     pub rope_traditional: bool,
+    /// A Mistral Small 4 file (`general.architecture = "mistral4"`): the only MLA model a Pixtral
+    /// projector (`--mmproj`) belongs to.
+    pub mistral4: bool,
+    /// Run the MoE down projection on the `Exact` f32 schedule even under `ExecMode::Fast`: Mistral
+    /// Small 4's SwiGLU outputs pass 65504 on some tokens, which the T1 tile kernels (half SRAM)
+    /// turn into inf / NaN (the reference stages that projection's input in bf16 for this reason).
+    pub exact_moe_down: bool,
 }
 
 impl DeepSeek2Config {
@@ -80,6 +92,8 @@ pub struct MlaBlock {
 pub struct DeepSeek2Extra {
     pub config: DeepSeek2Config,
     pub layers: Vec<MlaBlock>,
+    /// Optional DeepSeek-V3 / R1 / GLM MLA Multi-Token Prediction head (`blk.{L..L+N}.nextn`).
+    pub mtp: Option<Box<DeepSeek2MtpHead>>,
 }
 
 /// Forward pass of a DeepSeek-V2 / V3 / R1 / Kimi K2 MLA model (`[b * T, hidden_size]`).
@@ -100,7 +114,9 @@ pub(crate) fn forward_hidden(
     let end = rope_len.unwrap_or((offset + t) as u64);
     let (cos, sin) = crate::rope::scaled_tables(off32, t, dc.qk_rope_head_dim, c.rope_theta, &c.rope_scaling, end, dev)?;
 
-    let mut x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    // image input (Mistral Small 4 `--mmproj`): media ids become the projector rows
+    let emb = if model.media.is_some() { crate::qwen4::mm::embed(model, tokens, dev)? } else { model.embed.forward(tokens, dev)? };
+    let mut x = emb.try_reshape(&[b, t, c.hidden_size])?;
     let mm = model.effective_matmul();
     let add = |a: &Array, rhs: &Array| a.try_binary(rhs, BinaryOp::Add);
     let h = dc.num_heads;
@@ -109,6 +125,7 @@ pub(crate) fn forward_hidden(
     let d_c = dc.kv_lora_rank;
     let d_v = dc.v_head_dim;
     let mut new_mla: Vec<Option<Array>> = Vec::with_capacity(ds.layers.len());
+    crate::steer::check(&model.steer, ds.layers.len(), b)?;
 
     let fast = model.exec_mode == crate::ExecMode::Fast;
     let d_k = d_nope + d_r;
@@ -127,6 +144,10 @@ pub(crate) fn forward_hidden(
         && attn_saving > 0
         && t >= 128
         && t.saturating_mul(t_eff) > crossover.saturating_mul(offset);
+
+    // Mistral Small 4 / mistral-large: Llama-4 query temperature `1 + beta * ln(floor(pos / L) + 1)`
+    // on the whole query (absorbed nope part and rope part alike); `None` below position `L`.
+    let q_temp = crate::nn::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
 
     for (i, layer) in ds.layers.iter().enumerate() {
         let h_in = layer.input_norm.forward(&x)?;
@@ -174,7 +195,10 @@ pub(crate) fn forward_hidden(
                 c_kv_all = c_kv_all.try_astype(act_dt)?;
                 k_pe_all = k_pe_all.try_astype(act_dt)?;
             }
-            let q_full = Array::try_concatenate(&[&q_nope, &q_pe], 3)?;
+            let mut q_full = Array::try_concatenate(&[&q_nope, &q_pe], 3)?;
+            if let Some(tm) = &q_temp {
+                q_full = q_full.try_binary(tm, BinaryOp::Mul)?;
+            }
             let mask = crate::array::AttnMask::Causal { offset: off32, window: 0 };
             let per_head_bytes = b.saturating_mul(t_kv).saturating_mul(d_nope + d_r + d_v).saturating_mul(act_dt.size());
             let h_chunk = (128 * 1024 * 1024 / per_head_bytes.max(1)).clamp(1, h);
@@ -207,7 +231,10 @@ pub(crate) fn forward_hidden(
         } else {
             let w_uk = layer.w_uk.try_reshape(&[1, h, d_nope, d_c])?;
             let q_abs = mm.matmul(&q_nope, &w_uk)?;
-            let q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
+            let mut q_lat = Array::try_concatenate(&[&q_abs, &q_pe], 3)?;
+            if let Some(tm) = &q_temp {
+                q_lat = q_lat.try_binary(tm, BinaryOp::Mul)?;
+            }
             let o_lat = match cache.as_deref() {
                 None if fast => q_lat.try_fast_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
                 None => q_lat.try_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
@@ -227,12 +254,18 @@ pub(crate) fn forward_hidden(
         x = add(&x, &yo)?;
 
         // 5. Dense or V3-routed MoE feed-forward.
-        let yd = layer.mlp.forward_with(&layer.post_attn_norm.forward(&x)?, mm)?;
+        let hn = layer.post_attn_norm.forward(&x)?;
+        let yd = layer.mlp.forward_down_with(&hn, mm, if dc.exact_moe_down { crate::MatmulImpl::Exact } else { mm })?;
         x = add(&x, &yd)?;
+        x = crate::steer::hook(&model.steer, i, x, offset, end as usize)?;
     }
 
     if let Some(ca) = cache {
         ca.commit_mla(new_mla, t)?;
+        if ca.mtp_capture_enabled() {
+            // MTP reads the main model's hidden after the final `output_norm` (`h_nextn`).
+            ca.set_mtp_hidden(model.norm.forward(&x)?);
+        }
     }
     x.try_reshape(&[b * t, c.hidden_size])
 }

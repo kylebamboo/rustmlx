@@ -23,6 +23,9 @@ pub enum Mask {
     /// Causal with query positions starting at `offset` (KV-cache continuation); `window`
     /// = 0 means unlimited, otherwise a sliding window of that many keys.
     Causal { offset: u32, window: u32 },
+    /// Symmetric bidirectional sliding window: key `j` is visible to query `i` iff
+    /// `|i - j| <= half_window` (e.g. ModernBERT `local_attention / 2`, EmbeddingGemma SWA).
+    BidirectionalWindow { half_window: u32 },
 }
 
 impl Mask {
@@ -32,6 +35,9 @@ impl Mask {
             Mask::Causal { offset, window } => {
                 let pos = offset as usize + i;
                 Some(j <= pos && (window == 0 || pos - j < window as usize))
+            }
+            Mask::BidirectionalWindow { half_window } => {
+                Some(i.abs_diff(j) <= half_window as usize)
             }
         }
     }

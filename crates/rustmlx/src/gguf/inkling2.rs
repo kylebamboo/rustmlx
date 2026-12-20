@@ -1,7 +1,7 @@
 //! Inkling 2 (`general.architecture = "inkling2"` or `"inkling2_loop"`) GGUF metadata parser
 //! and fail-closed model loader (`docs/FP_CONTRACT_INKLING2.md`).
 
-use super::model::{Arch, GgufLoadOptions, ModelConfig, md_err};
+use super::config::{Arch, GgufLoadOptions, ModelConfig, md_err};
 use super::{Gguf, SUPPORTED_QUANT, Value};
 use crate::inkling2::{
     Inkling2AttnKind, Inkling2Config, Inkling2Controller, Inkling2Extra, Inkling2Layer,
@@ -9,13 +9,13 @@ use crate::inkling2::{
 };
 use crate::moe::Experts;
 use crate::nn::{Embedding, LlamaModel, Linear, Projections, RmsNorm};
-use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
+use crate::{Array, Dtype, Error, GgufFormat, Result};
 use std::collections::HashSet;
 
 const LLAMA_MAX_LAYERS_SLOTS: usize = 512;
 
 impl Gguf {
-    /// Read a positive integer key that llama.cpp stores either as a scalar or as a uniform
+    /// Read a positive integer key that the GGUF reference stores either as a scalar or as a uniform
     /// per-layer array (e.g. `inkling2_loop.attention.head_count = [24, 24, ...]`).
     pub(super) fn uniform_usize_key(&self, key: &str, layers: Option<usize>) -> Result<Option<usize>> {
         let Some(v) = self.get(key) else { return Ok(None) };
@@ -265,8 +265,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-                return Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &shape, self.device)?, bias: None });
+                return Ok(Linear::Gguf { w: self.gguf_weight(name, fmt, &shape)?, bias: None });
             }
             let mut a = self.array(name)?;
             if keep_f32 {
@@ -287,8 +286,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-                return Ok(Experts::Gguf { w: GgufWeight::from_blocks(raw, fmt, &shape, self.device)? });
+                return Ok(Experts::Gguf { w: self.gguf_weight(name, fmt, &shape)? });
             }
             let mut a = self.array(name)?;
             if !opts.f32_residual {
@@ -446,6 +444,7 @@ impl Gguf {
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,
+            install_in_progress: false,
             steer: None,
             decoder_prefix: String::from("model.language_model."),
             lm_head_prefix: String::from("language_model.lm_head"),
@@ -464,6 +463,10 @@ impl Gguf {
             gemma4: None,
             deepseek2: None,
             glm5: None,
+            gpt_oss: None,
+            nanbeige: None,
+            nemotron_h: None,
+            media: None,
             f32_residual: opts.f32_residual,
         };
         let mut held = crate::lora::base_arrays(&model);

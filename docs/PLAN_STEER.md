@@ -20,7 +20,7 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 1. **Zero new Metal kernels and zero new `Prim` variants in v1**
    - `x @ R.t()` already dispatches through `matvec1` / `matvec4` ($M \le 4$, sub-millisecond on M3 at $D = 4096$) or tiled `matmul` ($M > 4$), and `crates/rustmlx/src/fuse.rs` fuses trailing `Cast`/`Mul`/`Add`/`Sub` ops into `HeadKind::Matvec1`/`Matvec4`/`Matmul` epilogues.
    - Position-selective injection uses existing `Array::try_slice` + `try_write_slice` / `try_concatenate` (T2-verified and differentiable in `crates/rustmlx/src/grad.rs`).
-   - Consequences: T2 (GPU == CPU) and reverse-mode autodiff (for future regression fine-tuning) hold by construction; **0 lines** touched in `eval.rs` or `array.rs` (both under the `OVERSIZED` ratchet in `crates/policy/tests/policy.rs`); no new MSL kernels or `NodeEncoder` risk.
+   - Consequences: T2 (GPU == CPU) and reverse-mode autodiff (for future regression fine-tuning) hold by construction; **0 lines** touched in `eval.rs` or `array.rs` (both under the `OVERSIZED` ratchet in `crates/policy/tests/size_caps.rs`); no new MSL kernels or `NodeEncoder` risk.
 
 2. **Host-side pure-Rust `f64` Procrustes + SVD**
    - Follows the pattern of `reference::rope` and `reference::gguf_quant`. Apple GPUs lack `f64`, and fitting $R$ is an offline one-off step where `f64` preserves $\|U^\top U - I\|_F \sim 10^{-15}$.
@@ -177,7 +177,7 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 
 ---
 
-## 6. PoC Experiment Driver (`crates/rustmlx/examples/steer_poc.rs`)
+## 6. PoC Experiment Driver (`crates/rustmlx/examples/steer_poc/main.rs`)
 
 Matches `examples/generate.rs`'s zero-dependency CLI style (unified directory/`.gguf` loader, hand-rolled flag parser) and embeds committed starter data files via `include_str!`:
 - `crates/rustmlx/examples/steer_data/calib.txt` (~100–120 diverse completion stems, disjoint from eval; no trailing spaces on prompt lines)
@@ -201,7 +201,7 @@ Matches `examples/generate.rs`'s zero-dependency CLI style (unified directory/`.
   - For $N$ ordered eval donor prompts, inject `matched[shift_index(i, k, n)]` into recipient `i` using `let shift = k.rem_euclid(n as isize) as usize; (i + shift) % n` while keeping `recip_prompt`, `expected_donor_next`, and `expected_recip_next` fixed at index `i`.
   - Reuses the already-collected donor residual `Array`s (zero extra donor forward passes) and the exact same `ProcrustesMap::apply` + `ResidualSteer` path.
   - Rejects `N == 0`; prints a one-line wrap warning when `k != 0` and (`N == 1` or `shift == 0`).
-  - Documented verbatim in `steer_poc.rs` and `docs/FP_CONTRACT_STEER.md`:
+  - Documented verbatim in `steer_poc/main.rs` and `docs/FP_CONTRACT_STEER.md`:
     > Identity-mode and optional cross-mode mismatch control is the deterministic cyclic shift of the donor prompt list by `--mismatch-shift` (default 1). Shift 0 is the matched condition.
 - **Matched random orthogonal control (`R_rand`)**:
   - Generated deterministically from `--seed` via `reference::procrustes::random_orthogonal` with the **same representation/rank, `mu_x`, `mu_y`, and `scale`** as fitted $R$.
@@ -243,9 +243,9 @@ Documented in `docs/FP_CONTRACT_STEER.md`, not part of v1:
 
 ## 8. Execution & Commit Sequence (Once Repo Is Clean)
 
-Before writing any code, re-check `git status`, `crates/rustmlx/src/nn.rs` line count, and `OVERSIZED` in `crates/policy/tests/policy.rs`. Run `make check` (`lint` + `policy` + release & debug tests) after every commit:
+Before writing any code, re-check `git status`, `crates/rustmlx/src/nn.rs` line count, and `OVERSIZED` in `crates/policy/tests/size_caps.rs`. Run `make check` (`lint` + `policy` + release & debug tests) after every commit:
 
 1. **Commit 1**: `docs/FP_CONTRACT_STEER.md` (normative contract + Phase 2 notes).
 2. **Commit 2**: `crates/reference/src/ops.rs` (`sqrt_f64`) + `crates/reference/src/procrustes.rs` (QR + pinned one-sided Jacobi SVD, `random_orthogonal`, unit tests + mutation checks).
 3. **Commit 3**: `crates/rustmlx/src/steer.rs` (`ProcrustesMap` + centralized validator + safetensors save/load + `ResidualSteer`), minimal `crates/rustmlx/src/nn.rs` hooks, and `crates/rustmlx/tests/steer.rs` (T2 GPU == CPU, fused == unfused, chunked == one-shot, autodiff T3, mutation checks, `#[ignore]` real-model test).
-4. **Commit 4**: `crates/rustmlx/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustmlx/examples/steer_poc.rs`.
+4. **Commit 4**: `crates/rustmlx/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustmlx/examples/steer_poc/main.rs`.

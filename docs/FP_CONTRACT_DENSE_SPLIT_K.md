@@ -1,7 +1,7 @@
 # FP Contract — Opt-In Dense Split-K Matmul (`MatmulImpl::SplitK` / `--matmul split-k`)
 
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Matmul", "Quantised matmul family", "Mixture of experts"),
-[FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md), and [ROADMAP.md](ROADMAP.md)
+[FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md), and [PERFORMANCE.md](PERFORMANCE.md#performance-analysis-t2-safe-optimisations-first-llamacpp-baseline)
 ("Dense matrix-vector round").
 
 ## 1. Motivation & Model Identity

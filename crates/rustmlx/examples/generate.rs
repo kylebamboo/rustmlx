@@ -8,8 +8,8 @@
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3 / Llama 4, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
 //! `<think>\n`, chosen by which special tokens the tokenizer has);
-//! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as llama.cpp's
-//! llama-simple does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
+//! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as the GGUF reference's
+//! simple example does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
 //! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
 //! saved in PEFT's layout (e.g. by the `lora_train` example). `--attn flash` selects the opt-in
 //! flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"): a different numerical
@@ -54,7 +54,7 @@ sampling & prompt options:
   --top-n-sigma N                  Drop logits more than N std devs below max (default: -1.0 = disabled)
   --typical, --typical-p P         Locally typical sampling mass in (0, 1] (default: 1.0 = disabled)
   --xtc-probability P              XTC coin-flip probability in [0, 1] (default: 0.0 = disabled)
-  --xtc-threshold T                XTC probability threshold in [0, 0.5] (default: 0.1)
+  --xtc-threshold T                XTC probability threshold in [0, 1]; > 0.5 disables XTC (default: 0.1)
   --repeat-penalty P               Multiplicative repetition penalty > 0 (default: 1.0 = disabled)
   --repeat-last-n N                History window for penalties (-1 = full, 0 = off; default: 64)
   --frequency-penalty, --freq-penalty P  Additive per-occurrence penalty (default: 0.0)
@@ -73,6 +73,9 @@ sampling & prompt options:
   --chat-template-file PATH        Load override Jinja2 chat template from file
   --chat-template-kwargs JSON      Extra JSON object kwargs passed to Jinja2 chat template
   --system PROMPT                  Optional system message prepended in chat mode
+  --mmproj PATH                    Vision projector GGUF (Qwen4: qwen3vl_merger, Gemma 4: gemma4v, Muse Glimmer 1.5: muse-glimmer-1.5, Mistral Small 4: pixtral)
+  --image FILE                     Image for the prompt (repeatable; JPEG/PNG/GIF/BMP/WebP; needs --mmproj):
+                                   each image goes before the prompt text, as the reference CLI does
   --raw                            Skip automatic chat template wrapping
   --add-special                    Prepend configured BOS/special tokens (requires --raw)
 
@@ -85,11 +88,19 @@ adapter, attention & long-context KV options:
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
-  --mtp[=K]                        Qwen4 NextN/MTP lossless speculative decoding (K=1..3 draft tokens; 0 disables)
-  --draft-model PATH               External small draft model (.gguf or dir) for lossless speculative decoding
+  --mtp[=K], --mtp K               MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
+                                   0 disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
+                                   K > 0 is refused with --adapter or --draft-model)
+  --draft-model PATH               Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
+                                   (full sampler chain; same tokens as without it for a given --seed)
   --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
+  --prefetch                       Read the GGUF weight files into the page cache in the background before use
+                                   (sequential readahead; a cold first token otherwise pages weights in on demand)
+  --no-mmap                        Read weight files into memory instead of mapping them (the file's size in
+                                   anonymous memory, nothing read from the file after loading): for a network or
+                                   removable volume, where a vanishing mapped file raises SIGBUS
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
   -h, --help                       Print this help and exit
@@ -121,9 +132,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut chat_template: Option<String> = None;
     let mut chat_template_kwargs: Option<String> = None;
     let mut system_prompt: Option<String> = None;
+    let mut mmproj: Option<String> = None;
+    let mut images: Vec<String> = Vec::new();
     let mut low_mem = false;
     let mut only_pos = false;
-    let mut args = raw_args.into_iter();
+    let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if !only_pos && (a == "-h" || a == "--help") {
             println!("{HELP}");
@@ -132,12 +145,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--prefetch" || a == "--no-mmap" {
             flags.push(a);
         } else if a == "--low-mem" {
             low_mem = true;
         } else if a == "--mtp" {
-            mtp_draft_k = Some(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K);
+            // `--mtp K` (a single digit 0..=3 as the next argument) or bare `--mtp` (default depth)
+            mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
+                Some(k) => k.parse().unwrap_or(rustmlx::qwen4::QWEN4_MTP_DEFAULT_K),
+                None => rustmlx::qwen4::QWEN4_MTP_DEFAULT_K,
+            });
         } else if a == "--no-mtp" {
             mtp_draft_k = Some(0);
         } else if a == "--jinja" {
@@ -200,7 +217,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
-                "--mtp" => mtp_draft_k = Some(value.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
+                "--mtp" => mtp_draft_k = Some(value.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))),
                 "--draft-model" => draft_model_path = Some(value),
                 "--draft-k" => {
                     draft_k = value.parse().unwrap_or_else(|_| bad("an integer in 1..=7"));
@@ -217,6 +234,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--chat-template-kwargs" => chat_template_kwargs = Some(value),
                 "--system" => system_prompt = Some(value),
+                "--mmproj" => mmproj = Some(value),
+                "--image" => images.push(value),
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -231,6 +250,17 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("{e}");
         usage();
     }
+    // MTP drafts with the base model's own head: refuse rather than silently drop it
+    if mtp_draft_k.is_some_and(|k| k > 0) {
+        if adapter.is_some() {
+            eprintln!("--mtp cannot be combined with --adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
+            usage();
+        }
+        if draft_model_path.is_some() {
+            eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
+            usage();
+        }
+    }
     let (Some(dir), Some(prompt)) = (pos.first(), pos.get(1)) else { usage() };
     let max_new: usize = match pos.get(2) {
         None => 64,
@@ -244,6 +274,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let device = if flags.iter().any(|a| a == "--cpu") { Device::Cpu } else { Device::Gpu };
     let f32_residual = flags.iter().any(|a| a == "--f32-residual");
+    rustmlx::set_prefetch_weight_files(flags.iter().any(|a| a == "--prefetch"));
+    rustmlx::set_map_weight_files(!flags.iter().any(|a| a == "--no-mmap"));
+    // MTP blocks are only loaded when `--mtp` will run (no draft model, no adapter: refused above).
+    let skip_mtp = mtp_draft_k.is_none_or(|k| k == 0) || adapter.is_some() || draft_model_path.is_some();
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
@@ -251,7 +285,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(dir, device)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual, skip_mtp })?)
     } else {
         if f32_residual {
             return Err(rustmlx::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
@@ -264,13 +298,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if low_mem {
         rustmlx::alloc::set_max_cached_bytes(256 << 20);
         kv.prefill_chunk = kv.prefill_chunk.or(Some(512));
-        if attn.is_none()
-            && model.qwen4.is_none()
-            && model.inkling2.is_none()
-            && model.llama4.is_none()
-            && model.gemma4.is_none()
-            && model.config.head_dim <= 256
-        {
+        if attn.is_none() && model.low_mem_flash() {
             attn = Some(rustmlx::AttnImpl::Flash);
         }
         let prelim_attn = attn.unwrap_or(rustmlx::AttnImpl::Exact);
@@ -305,6 +333,28 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if resolved_attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
     );
     let weight_bytes = model.weight_bytes();
+
+    // image input: the projector, the images' placeholders before the prompt text
+    let store = match &mmproj {
+        Some(mm) => {
+            let tm = Instant::now();
+            let exec = model.exec_mode;
+            let s = rustmlx::vision::attach(&mut model, &tok, std::path::Path::new(mm), exec, (None, None))?;
+            eprintln!("loaded vision projector in {:.2?}", tm.elapsed());
+            Some(s)
+        }
+        None if !images.is_empty() => return Err(rustmlx::Error::InvalidArgument("--image needs --mmproj".into())),
+        None => None,
+    };
+    let mut pending = Vec::new();
+    let marker = match store.as_ref().and_then(|s| s.config()) {
+        Some(c) if !images.is_empty() => {
+            c.kind.prompt_marker()
+        }
+        _ => String::new(),
+    };
+    let with_images = marker.repeat(images.len()) + prompt;
+    let prompt: &str = &with_images;
 
     let is_raw = flags.iter().any(|a| a == "--raw");
     let add_special = flags.iter().any(|a| a == "--add-special");
@@ -375,8 +425,24 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             eprintln!("unknown chat format: pass --raw or --chat-template <preset>");
             std::process::exit(2);
         };
-        tok.encode(&text, add_special)?
+        tok.encode(&rustmlx::vision::expand_media_marker(&tok, &text), add_special)?
     };
+    let mut ids = ids;
+    if let Some(st) = store.as_ref().filter(|_| !images.is_empty()) {
+        let te = Instant::now();
+        let mut img_ids = Vec::new();
+        for f in &images {
+            let bytes = std::fs::read(f).map_err(|e| rustmlx::Error::Io(format!("--image {f}: {e}")))?;
+            let (mut p, t) = st.prepare(&bytes)?;
+            st.ensure(&mut p)?;
+            eprintln!("image {f}: {}x{} -> {} tokens", p.image.width, p.image.height, t.len());
+            pending.push(p);
+            img_ids.push(t);
+        }
+        let pad = st.placeholder();
+        rustmlx::serve::media::splice(&mut ids, pad, &img_ids, &mut [])?;
+        eprintln!("encoded {} image(s) in {:.2?}", images.len(), te.elapsed());
+    }
     let mut stop: Vec<u32> = [
         "<|im_end|>",
         "<|endoftext|>",
@@ -402,7 +468,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
     let mut cache = model.new_cache_with(kv)?;
-    let est = model.kv_estimate(ids.len(), ids.len() + max_new, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
+    // the final length is known: reserve the stores once (no growth step, no copy of the whole cache at 2^k)
+    let reserved = model.reserve_kv(&mut cache, ids.len() + max_new);
+    let est = model.kv_estimate_reserved(ids.len(), ids.len() + max_new, reserved, &kv, rustmlx::kvcache::KvUse::PromptThenDecode);
     let limit = rustmlx::kvcache::check_memory(weight_bytes, &est)?;
     if kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
         eprintln!(
@@ -422,7 +490,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let mut dm = if ddir.extension().is_some_and(|e| e == "gguf") {
             let g = rustmlx::gguf::Gguf::open(ddir, device)?;
             g.check_arch()?;
-            g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual })?
+            g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?
         } else {
             LlamaModel::load(ddir, device)?
         };
@@ -435,6 +503,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         dm.attn_impl = resolved_attn;
         dm.matmul_impl = matmul;
         dm.exec_mode = model.exec_mode;
+        rustmlx::serve::check_draft_arch(&model, &dm, kv)?;
         Some(dm)
     } else {
         None
@@ -466,31 +535,29 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     };
     let (out, mtp_acc, mtp_prop, spec_label) = if let Some(ref dm) = draft_model {
-        let mut proposer = rustmlx::spec::DraftModelProposer::new(dm, kv)?;
-        let (toks, stats) = rustmlx::spec::generate_speculative(
+        // Full sampler chain with exact verification: same tokens as the plain path below.
+        let (toks, stats) = rustmlx::spec::generate_speculative_chain(
             &model,
             &mut cache,
-            &mut proposer,
+            dm,
+            kv,
             &ids,
             max_new,
-            params.temperature,
+            &stop,
+            &params,
+            &mut sampler_state,
+            Key::new(seed),
             draft_k,
-            draft_k,
-            seed,
-            |t| stop.contains(&t),
-            |t| {
-                on_tok(t);
-                Ok(())
-            },
+            &mut on_tok,
         )?;
         (toks, stats.total_accepted, stats.total_drafted, "Spec")
     } else {
         match (
             mtp_draft_k.filter(|&k| k > 0 && adapter.is_none()),
-            model.qwen4.as_deref().and_then(|q| q.mtp.as_deref()),
+            model.mtp_head(),
         ) {
             (Some(k), Some(mtp)) => {
-                let mut mtp_state = rustmlx::qwen4::Qwen4MtpState::new(kv);
+                let mut mtp_state = mtp.new_state(kv);
                 let (toks, acc, prop) = mtp.generate_with_sampler_in(
                     &model,
                     &mut cache,
@@ -504,7 +571,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     k,
                     &mut on_tok,
                 )?;
-                (toks, acc, prop, "MTP")
+                (toks, acc, prop, mtp.label())
             }
             _ => {
                 let toks = model.generate_with_sampler_in(
@@ -525,6 +592,17 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let total = t1.elapsed();
     if std::env::var("RX_STATS").is_ok() {
         eprintln!("fusion kernel cache: {:?}", rustmlx::fusion_cache_stats()?);
+        let gib = |b: isize| b as f64 / (1u64 << 30) as f64;
+        use rustmlx::alloc;
+        eprintln!(
+            "buffers: owned {:.2} GiB (peak {:.2}), mapped weight files {:.2} GiB, pooled idle {:.2} GiB",
+            gib(alloc::owned_bytes()),
+            gib(alloc::peak_owned_bytes()),
+            gib(alloc::mapped_bytes()),
+            gib(alloc::cached_bytes() as isize)
+        );
+        let (w_owned, w_mapped) = model.weight_bytes_split();
+        eprintln!("weights: owned {:.2} GiB + mapped (viewed in place) {:.2} GiB", w_owned as f64 / (1u64 << 30) as f64, w_mapped as f64 / (1u64 << 30) as f64);
     }
     let prefill = first.unwrap_or(total);
     let decode_n = out.len().saturating_sub(1);

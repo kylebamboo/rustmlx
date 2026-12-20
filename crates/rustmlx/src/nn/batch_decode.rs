@@ -7,6 +7,9 @@
 //! - Per-slot RoPE and KV attention operate independently on each slot's cache at `offset_s`.
 //! - Under `ExecMode::Exact`, produces **`0-ULP` bit-identical** logits to `B` independent
 //!   `LlamaModel::forward(&[tok_s], caches[s], true)` calls on both GPU and CPU.
+//! - The active LoRA adapter (`model.adapter` or a [`crate::lora::override_adapter`] override,
+//!   shared by all `B` slots) is applied exactly as the single-slot forward applies it: its
+//!   `f32` `x·Aᵀ·Bᵀ` deltas are per row, so batching the rows keeps every slot's bits.
 
 use super::layers::{Mixer, RmsNorm};
 use super::model::LlamaModel;
@@ -16,8 +19,10 @@ use crate::{Array, BinaryOp, Error, Result};
 impl LlamaModel {
     /// Whether `forward_batch_decode` executes a native `B > 1` batched forward (reading weights
     /// once across all slots) rather than falling back to sequential per-slot `forward()` calls.
-    pub(crate) fn supports_batch_decode(&self) -> bool {
-        if self.adapter.is_some() || self.steer.is_some() {
+    /// An active LoRA adapter (shared by all slots of the call) keeps the native path; residual
+    /// steering does not.
+    pub fn supports_batch_decode(&self) -> bool {
+        if self.steer.is_some() {
             return false;
         }
         if self.qwen4.is_some() {
@@ -26,11 +31,25 @@ impl LlamaModel {
         if self.gemma4.is_some() {
             return true;
         }
-        self.llama4.is_none()
+        self.generic_gqa_batch()
+    }
+
+    /// Whether the generic batched GQA forward in [`Self::forward_batch_tokens`] computes this
+    /// model's own forward: plain attention layers, no steering, and no architecture with its own
+    /// forward (gpt-oss's sinks, windows and expert biases, DeepSeek2's MLA, ...). Everything
+    /// else falls back to per-slot `forward()` calls.
+    fn generic_gqa_batch(&self) -> bool {
+        self.steer.is_none()
+            && self.qwen4.is_none()
+            && self.gemma4.is_none()
+            && self.gpt_oss.is_none()
+            && self.llama4.is_none()
             && self.inkling2.is_none()
             && self.muse.is_none()
             && self.deepseek2.is_none()
             && self.glm5.is_none()
+            && self.nemotron_h.is_none()
+            && self.nanbeige.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
     }
 
@@ -78,8 +97,8 @@ impl LlamaModel {
                 self.forward(slot_tokens[0], caches[0], last_only)
             };
         }
+        self.check_active_adapter()?;
         if let Some(q4) = &self.qwen4
-            && self.adapter.is_none()
             && self.steer.is_none()
             && self.attn_impl != crate::AttnImpl::Flash
         {
@@ -88,25 +107,14 @@ impl LlamaModel {
             );
         }
         if let Some(g4) = &self.gemma4
-            && self.adapter.is_none()
             && self.steer.is_none()
         {
             return crate::gemma4::forward_batch_tokens_selected(
                 self, g4, slot_tokens, caches, all_rows_per_slot,
             );
         }
-        // Specialized architectures or active adapters/steering fall back cleanly to per-slot forwards.
-        let standard_gqa = self.qwen4.is_none()
-            && self.llama4.is_none()
-            && self.inkling2.is_none()
-            && self.muse.is_none()
-            && self.gemma4.is_none()
-            && self.deepseek2.is_none()
-            && self.glm5.is_none()
-            && self.adapter.is_none()
-            && self.steer.is_none()
-            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)));
-        if !standard_gqa {
+        // Specialized architectures or steering fall back cleanly to per-slot forwards.
+        if !self.generic_gqa_batch() {
             let undos: Vec<_> = caches.iter().map(|ca| ca.graph_undo()).collect();
             let mut rows = Vec::with_capacity(b);
             for (s, &toks) in slot_tokens.iter().enumerate() {
@@ -187,6 +195,10 @@ impl LlamaModel {
 
         // Shape `[1, M_tot, hidden_size]` so every linear projection shares one weight read.
         let mut x = self.embed.forward(&flat_tokens, dev)?.try_reshape(&[1, m_tot, c.hidden_size])?;
+        let mut q_temps = Vec::with_capacity(b);
+        for (&(_, _, m), ca) in spans.iter().zip(caches.iter()) {
+            q_temps.push(super::attn_temp_scale_array(c.attn_temp_scale, ca.len(), m, x.dtype(), dev)?);
+        }
         let mut new_kv: Vec<Vec<Option<(Array, Array)>>> =
             (0..b).map(|_| Vec::with_capacity(n_layers)).collect();
         let new_lin: Vec<Vec<Option<crate::linear::LinearState>>> =
@@ -204,8 +216,11 @@ impl LlamaModel {
             let Mixer::Attention(a) = &layer.mixer else {
                 return Err(Error::Internal("batch_decode expected Attention mixer".into()));
             };
+            let lora_ad = self.active_adapter();
+            let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+            use crate::lora::Module as M;
             let h = layer.input_norm.forward(&x)?;
-            let qkv = a.qkv.forward_with(&h, mm)?;
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else {
                 return Err(Error::Internal("qkv yields three outputs".into()));
             };
@@ -229,12 +244,16 @@ impl LlamaModel {
                     .try_slice(1, lo, hi)?
                     .try_transpose(&[0, 2, 1, 3])?
                     .try_rope(cos_s, sin_s, false)?;
+                let q_s = match &q_temps[s] {
+                    Some(ts) => q_s.try_binary(ts, BinaryOp::Mul)?,
+                    None => q_s,
+                };
                 let k_s = k_normed
                     .try_slice(1, lo, hi)?
                     .try_transpose(&[0, 2, 1, 3])?
                     .try_rope(cos_s, sin_s, false)?;
                 let v_s = v_heads.try_slice(1, lo, hi)?.try_transpose(&[0, 2, 1, 3])?;
-                let (o_s, kv_s) = caches[s].attend_mode(i, &q_s, &k_s, &v_s, scale, self.attn_impl, fast)?;
+                let (o_s, kv_s) = self.attend_swa(caches[s], i, &q_s, &k_s, &v_s, scale, fast)?;
                 new_kv[s].push(Some(kv_s));
                 slot_outs.push(
                     o_s.try_transpose(&[0, 2, 1, 3])?
@@ -250,9 +269,9 @@ impl LlamaModel {
                 )?,
                 None => o,
             };
-            let yo = a.o.forward_with(&o, mm)?;
+            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
             x = add(&x, &yo)?;
-            let yd = layer.mlp.forward_with(&layer.post_attn_norm.forward(&x)?, mm)?;
+            let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
             x = add(&x, &yd)?;
         }
 
@@ -308,17 +327,10 @@ impl LlamaModel {
         // Standard GQA, Qwen4, and Gemma4 all slice hidden rows before `lm_head` inside
         // `forward_batch_tokens_inner`; only non-standard fallback architectures return `M_tot` rows.
         let has_native_slice = (b == 1 && !capture_spec_steps)
-            || (self.adapter.is_none()
-                && self.steer.is_none()
+            || (self.steer.is_none()
                 && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
-                    || self.gemma4.is_some()
-                    || (self.qwen4.is_none()
-                        && self.llama4.is_none()
-                        && self.inkling2.is_none()
-                        && self.muse.is_none()
-                        && self.deepseek2.is_none()
-                        && self.glm5.is_none()
-                        && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_))))));
+                    || self.gemma4.is_some()))
+            || self.generic_gqa_batch();
         let all = self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))?;
         if has_native_slice
             || all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1)

@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // dev diagnostic
 //! Expert selections of a GGUF MoE model (48 layers, 128 experts, top-8: Qwen3-30B-A3B) in
-//! rustmlx against llama.cpp's, per layer and token, and how the logits' KL divergence splits
+//! rustmlx against the GGUF reference's, per layer and token, and how the logits' KL divergence splits
 //! between tokens with and without a different selection (docs/moe.md "Why the MoE's KLD is
-//! higher"). Input: the directory `scripts/moe_dump.c` writes (llama.cpp's token ids, router
+//! higher"). Input: the directory `scripts/moe_dump.c` writes (the GGUF reference's token ids, router
 //! logits, top-k ids and scored logits per 512-token WikiText chunk).
 //!
 //! Router logits of layer L come from the public API: the model truncated to L + 1 layers with
@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     let mut kl_all: Vec<Tok> = vec![]; // (kld, flips at this position, flips at any position <= t, top1 same)
     let mut nflip = vec![0usize; nl];
     let mut nflip_ours_f64 = 0usize;
-    let mut nflip_llama_f64 = 0usize;
+    let mut nflip_ref_f64 = 0usize;
     let mut tot = 0usize;
     let mut gaps_flip: Vec<f64> = vec![];
     let mut gaps_all: Vec<f64> = vec![];
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
     let mut ndiff_hist = [0usize; 9];
     for c in 0..nch {
         let t = &toks[c * ctx..(c + 1) * ctx];
-        let lr = read_f32(&format!("{dir}/llama_c{c}_route.bin"));
+        let lr = read_f32(&format!("{dir}/ref_c{c}_route.bin"));
         let (lrl, ltk) = (&lr[..nl * ctx * e], &lr[2 * nl * ctx * e..]);
         let ltk: Vec<i32> = ltk.iter().map(|v| v.to_bits() as i32).collect();
         let mut flip_pos = vec![0usize; ctx];
@@ -85,7 +85,7 @@ fn main() -> Result<()> {
                 let mut fl: Vec<u32> = rl[..k].iter().map(|&v| v as u32).collect();
                 fl.sort();
                 nflip_ours_f64 += usize::from(fo != so);
-                nflip_llama_f64 += usize::from(fl != sl);
+                nflip_ref_f64 += usize::from(fl != sl);
                 let ndiff = so.iter().filter(|x| !sl.contains(x)).count();
                 ndiff_hist[ndiff] += 1;
                 let gap = f64::from(ol[ro[k - 1]]) - f64::from(ol[ro[k]]);
@@ -106,7 +106,7 @@ fn main() -> Result<()> {
         // logits KLD on scored positions 256..510
         let h = m.hidden_states(t)?;
         let lg = m.logits_from_hidden(&h.try_slice(0, ctx / 2, ctx - 1)?)?.to_vec()?;
-        let base = read_f32(&format!("{dir}/llama_c{c}_logits.bin"));
+        let base = read_f32(&format!("{dir}/ref_c{c}_logits.bin"));
         let nv = base.len() / (ctx / 2 - 1);
         let mut cum = 0usize;
         let mut cum_at = vec![0usize; ctx];
@@ -134,7 +134,7 @@ fn main() -> Result<()> {
     println!("positions {tot}, (layer, position) pairs {n}");
     println!("cross-engine selection differs: {flips} ({:.3} %)", 100.0 * flips as f64 / n as f64);
     println!("experts differing per pair histogram: {ndiff_hist:?}");
-    println!("ours vs exact ranking of our logits: {nflip_ours_f64} differ; llama vs exact ranking of its logits: {nflip_llama_f64}");
+    println!("ours vs exact ranking of our logits: {nflip_ours_f64} differ; reference vs exact ranking of its logits: {nflip_ref_f64}");
     println!("per layer flip % and RMS logit diff:");
     for l in 0..nl {
         println!("  L{l:2}  {:6.3} %  rms {:.5}", 100.0 * nflip[l] as f64 / tot as f64, (noise2[l] / noise_n[l] as f64).sqrt());

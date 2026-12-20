@@ -1,31 +1,38 @@
-//! Mixture-of-experts files (llama.cpp architectures `qwen3moe`, `qwen2moe`, `qwen35moe`,
-//! `qwen4exp`, `llama4`): the MoE configuration from llama.cpp's keys and the expert tensor
-//! names (docs/moe.md, "GGUF files").
+//! Mixture-of-experts files (GGUF reference architectures `qwen3moe`, `qwen2moe`, `qwen35moe`,
+//! `qwen4exp`, `llama4`, `inkling2` / `inkling2_loop`, `deepseek2` (incl. `glm_moe_dsa`,
+//! `glm4_moe_lite`), `glm5next`, `kimi-linear`, `gpt-oss`, and Mixtral-style `llama` with `expert_count > 0`):
+//! the MoE configuration from the GGUF reference's keys and the expert tensor names (docs/moe.md,
+//! "GGUF files").
 //!
-//! Keys (llama.cpp `llama-arch.cpp`, read by `llama_model::load_hparams`):
+//! Keys (as the GGUF reference names and reads them):
 //! `{arch}.expert_count` (E), `{arch}.expert_used_count` (k), `{arch}.expert_feed_forward_length`
-//! (the expert width; llama.cpp's fallback when absent: `feed_forward_length / k`),
+//! (the expert width; the GGUF reference's fallback when absent: `feed_forward_length / k`),
 //! `{arch}.expert_shared_feed_forward_length` (shared expert; its tensors decide),
 //! `{arch}.expert_weights_norm` (renormalise the selected weights; written by the converter for
-//! some architectures only). llama.cpp's `qwen3moe` / `qwen35moe` / `qwen4exp` graphs renormalise
-//! by default and `qwen2moe` / `llama4` do not: we follow the key where present, else that default.
-//! Refused: `expert_gating_func` other than softmax (1) on Qwen-MoE or sigmoid (2) on `llama4`,
-//! `expert_weights_scale` other than 0/1, `expert_group_count` > 1 (grouped selection).
+//! some architectures only). The GGUF reference's `qwen3moe` / `qwen35moe` / `qwen4exp` / Mixtral `llama` /
+//! `inkling2` graphs renormalise by default and the others do not: we follow the key where present,
+//! else that default.
+//! `expert_gating_func`: softmax (1) on every architecture but `llama4` / `inkling2`; sigmoid (2)
+//! on `llama4` (pre-input sigmoid; also the default when absent), `inkling2` (its own biased-sigmoid
+//! router, `crate::inkling2`) and `deepseek2` / `glm5next` / `kimi-linear` (V3 sigmoid routing); softmax-weight (3) on `gpt-oss`.
+//! `expert_weights_scale` > 0 is the V3 routed scaling factor on `deepseek2` / `glm5next` and
+//! ignored on `inkling2`; elsewhere only 0/1. `expert_group_count` > 1 (grouped selection) is
+//! accepted on `deepseek2` / `glm5next` only. Everything else is refused.
 //!
 //! Tensors: `blk.N.ffn_gate_inp` (router [E, D]), `ffn_{gate,up,down}_exps` ([E, I, D], [E, I,
 //! D], [E, D, I]: one tensor per projection, any supported type; block-quantised ones load as
 //! [`crate::moe::Experts::Gguf`]), `ffn_{gate,up,down}_shexp` and `ffn_gate_inp_shexp` (the
-//! shared expert and its gate, `{n_embd}` in llama.cpp, [1, D] here). A layer without
+//! shared expert and its gate, `{n_embd}` in the GGUF reference, [1, D] here). A layer without
 //! `ffn_gate_inp` is dense (`mlp_only_layers`).
 
 use super::Gguf;
-use super::model::{Arch, md_err};
+use super::config::{Arch, md_err};
 use crate::moe::{MAX_EXPERTS, MoeConfig};
 use crate::{Error, Result};
 
 impl Gguf {
-    /// The MoE configuration of a `qwen3moe` / `qwen2moe` file with `layers` layers and
-    /// `feed_forward_length` `ff` (if present).
+    /// The MoE configuration of an MoE file of architecture `arch` (any listed in the module
+    /// docs) with `layers` layers and `feed_forward_length` `ff` (if present).
     pub(super) fn moe_config(&self, arch: Arch, name: &str, layers: usize, ff: Option<usize>) -> Result<MoeConfig> {
         let k = |s: &str| format!("{name}.{s}");
         let num_experts = self.usize_key(&k("expert_count"))?.filter(|&e| e > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_count"))))?;
@@ -37,15 +44,21 @@ impl Gguf {
             return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
         }
         let (sigmoid_pre_input, sigmoid_routing) = match self.usize_key(&k("expert_gating_func"))? {
-            Some(1) if arch != Arch::Llama4 && !arch.is_inkling2() => (false, false),
+            Some(1) if !matches!(arch, Arch::Llama4 | Arch::KimiLinear | Arch::MiniCpm5Moe) && !arch.is_inkling2() => (false, false),
+            // SOFTMAX_WEIGHT (softmax over the selected logits), applied by crate::gpt_oss
+            Some(3) if arch == Arch::GptOss => (false, false),
             Some(2) if arch == Arch::Llama4 => (true, false),
             Some(2) if arch.is_inkling2() => (false, false),
-            Some(2) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) => (false, true),
-            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, or sigmoid=2 on llama4/inkling2/deepseek2)"))),
+            Some(2) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::MiniCpm5Moe) => (false, true),
+            Some(g) => return Err(Error::Unsupported(format!("GGUF expert_gating_func {g} on {name} (expected softmax=1, sigmoid=2 on llama4/inkling2/deepseek2/glm5next/kimi-linear (sigmoid only), or softmax-weight=3 on gpt-oss)"))),
+            // the reference loader requires this key on Kimi-Linear (no default; its converter writes it
+            // from `moe_router_activation_func`): a file without it was not converted by that path
+            None if arch == Arch::MiniCpm5Moe => (false, true),
+            None if arch == Arch::KimiLinear => return Err(md_err(format!("missing {} (required on {name})", k("expert_gating_func")))),
             None => (arch == Arch::Llama4, false),
         };
         let routed_scaling_factor = match self.f64_key(&k("expert_weights_scale"))? {
-            Some(s) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) && s > 0.0 => s as f32,
+            Some(s) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::MiniCpm5Moe) && s > 0.0 => s as f32,
             Some(s) if !arch.is_inkling2() && s != 0.0 && s != 1.0 => {
                 return Err(Error::Unsupported(format!("GGUF expert_weights_scale {s}")));
             }
@@ -53,7 +66,7 @@ impl Gguf {
         };
         let n_group = self.usize_key(&k("expert_group_count"))?.unwrap_or(1).max(1);
         let topk_group = self.usize_key(&k("expert_group_used_count"))?.unwrap_or(1).max(1);
-        if n_group > 1 && !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) {
+        if n_group > 1 && !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear) {
             return Err(Error::Unsupported("GGUF grouped expert selection (expert_group_count > 1)".into()));
         }
         let width_val = if arch.is_inkling2() {
@@ -70,8 +83,13 @@ impl Gguf {
             None => ff.map(|f| f / used).filter(|&w| w > 0).ok_or_else(|| md_err(format!("missing {}", k("expert_feed_forward_length"))))?,
         };
         let norm = match self.get(&k("expert_weights_norm")) {
+            // the reference always renormalises Kimi-Linear's top-k and its converter writes no such key,
+            // so absence is the reference behaviour; an explicit `false` is not one it can reproduce
+            Some(v) if arch == Arch::KimiLinear && v.as_bool() == Some(false) => {
+                return Err(Error::Unsupported(format!("{} = false on {name} (the reference always renormalises the selected weights)", k("expert_weights_norm"))));
+            }
             Some(v) => v.as_bool().ok_or_else(|| md_err("expert_weights_norm must be a bool"))?,
-            None => matches!(arch, Arch::Llama | Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Inkling2 | Arch::Inkling2Loop),
+            None => matches!(arch, Arch::Llama | Arch::Qwen3Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Inkling2 | Arch::Inkling2Loop | Arch::KimiLinear | Arch::MiniCpm5Moe),
         };
         let decoder_sparse_step = self.usize_key(&k("interleave_moe_layer_step"))?.unwrap_or(1).max(1);
         let mlp_only_layers = (0..layers).filter(|i| self.info(&format!("blk.{i}.ffn_gate_inp.weight")).is_none()).collect();
@@ -212,6 +230,7 @@ impl Gguf {
                             )));
                         }
                         raw.extend_from_slice(self.tensor_slice(&en, te.offset, te.offset + te.nbytes)?);
+                        self.release_tensor_bytes(&en, te.offset, te.offset + te.nbytes)?;
                     }
                     quantised.insert(hf_key, crate::GgufWeight::from_blocks(&raw, fmt, &[num_experts, s0[0], s0[1]], self.device)?);
                 } else {

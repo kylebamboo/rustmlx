@@ -307,6 +307,24 @@ impl GdrParams {
     }
 }
 
+/// Mamba2 scan dimensions. Mirrors `RxMamba2Params` in mamba2.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Mamba2Params {
+    pub b: u32,
+    pub t: u32,
+    pub g: u32,
+    pub h: u32,
+    pub n: u32,
+    pub p: u32,
+}
+
+impl Mamba2Params {
+    pub const MSL_SIZE: usize = 24;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE)).u32s(&[self.b, self.t, self.g, self.h, self.n, self.p]).0
+    }
+}
+
 /// Indirect-indexed QSA sparse GQA attention constants. Mirrors `RxQsaAttnParams` in
 /// `qsa_attention.metal` (`docs/FP_CONTRACT_QWEN4.md` §3.5).
 #[derive(Copy, Clone, Debug, Default)]

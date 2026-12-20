@@ -4,6 +4,7 @@
 use crate::grad::{register_custom_vjp, value_and_grad, vjp};
 use crate::nn::{Linear, LlamaModel};
 use crate::optim::AdamW;
+use crate::array::NodeIds;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -410,7 +411,7 @@ struct Accum {
     /// Identities of the trainable parameters and installed weights the gradients were taken at:
     /// every micro-batch of one accumulation must use the same weights (checked in `accumulate`
     /// and `apply`).
-    params: Vec<usize>,
+    params: NodeIds,
 }
 
 /// AdamW over the adapter parameters (and any `modules_to_save` f32 masters), with one sequence ([`LoraTrainer::step`]), one
@@ -437,11 +438,17 @@ pub(crate) struct Trainable {
 }
 
 pub(crate) fn trainable(model: &LlamaModel) -> Result<Trainable> {
+    if let Some(arch) = model.adapter_unsupported_arch() {
+        return Err(Error::Unsupported(format!("LoRA / IA3 / DPO training is not supported on {arch} models (their forward does not apply adapters)")));
+    }
     if model.is_f32_residual() {
         return Err(Error::Unsupported("LoRA training is not supported on --f32-residual models (inference-only)".into()));
     }
     if model.exec_mode != crate::ExecMode::Exact || model.matmul_impl != crate::MatmulImpl::Exact {
         return Err(Error::Unsupported("LoRA training requires ExecMode::Exact and MatmulImpl::Exact (T2)".into()));
+    }
+    if model.steer.is_some() {
+        return Err(Error::InvalidArgument("model has residual steering attached: detach it for LoRA / DPO training".into()));
     }
     let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
     ad.check_model(model)?;
@@ -452,8 +459,8 @@ pub(crate) fn trainable(model: &LlamaModel) -> Result<Trainable> {
     Ok(Trainable { masters, leaves, n_lora, saved_dtypes: ad.saved_dtypes() })
 }
 
-pub(crate) fn leaf_ids(t: &Trainable) -> Vec<usize> {
-    t.masters.iter().chain(&t.leaves[t.n_lora..]).map(|p| p.ptr_id() as usize).collect()
+pub(crate) fn leaf_ids(t: &Trainable) -> NodeIds {
+    NodeIds::of(t.masters.iter().chain(&t.leaves[t.n_lora..]))
 }
 
 /// Exact widening of `modules_to_save` gradients from their storage dtype `dt` to f32: bit-identical

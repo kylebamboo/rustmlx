@@ -27,7 +27,8 @@ pub(crate) fn linear_adapted(
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
     use Module as M;
     let mm = model.effective_matmul();
-    let lora = |m: M| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
+    let lora_ad = model.active_adapter();
+    let lora = |m: M| lora_ad.get(i, m);
     match &layer.mlp {
         FeedForward::Dense(mlp) => {
             if lora(M::Gate).is_none()

@@ -209,13 +209,13 @@ Profiling `Qwen3-VL-8B-8bit` (L32, $D=4096$, `r=159`) with `alloc::set_timeline(
 **Use residual-stream steering when:**
 - A donor's late-layer (~83%–92% depth) residual carries better next-token signal than the recipient's own residual (larger model, different quantization, or a checkpoint that already knows the fact).
 - You can calibrate on enough diverse prompts/tokens for held-out captured variance to reach `>= 0.80` (hundreds to ~1,000 examples for $D = 2560\text{--}4096$; `N = 160` leaves large models under-covered).
-- You only need intervention at one layer and one position (or a small range); with `steer: None` the graph, dispatch count, and fusion are unchanged.
+- You only need intervention at one layer and one position (or a small range); with `steer: None` the graph, dispatch count, and fusion are unchanged. (`rustmlx steer` fits and applies one map at one layer. The `rustmlx::steer` API also composes hooks on several layers with `ResidualSteer::multi` / `SteerOp::Multi`, and has directional `ProjectOut`, `ProjectOutSubspace` and `AddDirection` ops: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md).)
 - For cross-family / cross-vocab pairs, directional rank transfer (without reliable argmax flips) is sufficient.
 
 **Do not use it when:**
 - You only care about peak single-model decode throughput (`steer: None` is zero-cost, active steering splits one residual-add + RMSNorm fusion boundary).
 - Calibration cannot clear the `>= 0.80` captured-variance heuristic.
-- Steering must survive weight updates or act across arbitrary multi-layer circuits (v1 is a single frozen linear hook; Phase 2 options such as multi-set Platonic centroids, weighted Procrustes, or host-side Cayley refinement via `value_and_grad` remain future extensions).
+- Steering must survive weight updates or act across arbitrary multi-layer circuits (each Procrustes map is one frozen linear hook fitted for one layer pair; `ResidualSteer::multi` can stack several maps, but nothing fits them jointly; Phase 2 options such as multi-set Platonic centroids, weighted Procrustes, or host-side Cayley refinement via `value_and_grad` remain future extensions).
 
 ---
 

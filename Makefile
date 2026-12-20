@@ -9,10 +9,11 @@ ASAN_DIR    := target/asan
 ## check: lint + full release test suite + targeted debug/overflow check (~3 min; what pre-commit runs)
 check: lint test test-debug
 
-## lint: clippy with every rule denied + source policy checks (no GPU needed)
+## lint: clippy with every rule denied + source policy checks (no GPU needed); also prunes the macOS GPU shader cache
 lint:
 	cargo clippy --workspace --all-targets --all-features -- $(CLIPPY_DENY)
 	cargo test -q -p policy
+	cargo run -q -p policy --bin gpu_cache
 
 ## test: all tests incl. bit-exact GPU-vs-reference across parallel workers (needs Apple silicon)
 test:

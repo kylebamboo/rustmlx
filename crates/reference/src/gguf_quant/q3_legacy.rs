@@ -1,11 +1,11 @@
-//! `Q4_0`, `Q5_1`, and `Q3_K` GGUF block encoders (plain `_ref` and imatrix-weighted `_impl`
+//! `Q4_0`, `Q4_1`, `Q5_1`, and `Q3_K` GGUF block encoders (plain `_ref` and imatrix-weighted `_impl`
 //! paths; `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`).
 
 use super::weighted::make_qkx3;
 use super::{GROUP_MAX_EPS, make_qx, nearest_int, prepare, prepare_weights, scale16};
 use crate::fp::f16_to_f32;
 use crate::gguf::GgufFormat;
-use crate::ops::{add, div, fma, mul, sqrt, sub};
+use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
 
 // ---- Q4_0 -----------------------------------------------------------------------------------
 
@@ -54,16 +54,30 @@ pub fn quantize_q4_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-// ---- Q5_1 -----------------------------------------------------------------------------------
+// ---- Q4_1 / Q5_1 ----------------------------------------------------------------------------
+
+/// Q4_1 blocks of `row`: 20 bytes per 32 values (`f16 d`, `f16 m`, `qs[16]`).
+/// `quantize_row_q4_1_ref` without weights. With weights, `quantize_row_q4_1_impl` (`row` is one
+/// tensor row for `sigma2`).
+pub fn quantize_q4_1(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    quantize_x_1(GgufFormat::Q4_1, row, weights)
+}
 
 /// Q5_1 blocks of `row`: 24 bytes per 32 values (`f16 d`, `f16 m`, `u32 qh`, `qs[16]`).
 /// `quantize_row_q5_1_ref` without weights. With weights, `quantize_row_q5_1_impl` (`row` is one
 /// tensor row for `sigma2`).
 pub fn quantize_q5_1(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
-    let fmt = GgufFormat::Q5_1;
+    quantize_x_1(GgufFormat::Q5_1, row, weights)
+}
+
+/// The shared Q4_1 (`nmax = 15`) / Q5_1 (`nmax = 31`) encoder: the two reference functions differ
+/// only in `nmax`, Q4_1's `MIN(15, (int8_t)(x + 0.5f))` clamp, and Q5_1's `qh` fifth bits.
+fn quantize_x_1(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    let five = fmt == GgufFormat::Q5_1;
+    let nmax: u8 = if five { 31 } else { 15 };
     let qw = prepare_weights(fmt, row, weights)?;
     let x = prepare(fmt, row)?;
-    let mut out = Vec::with_capacity(x.len() / 32 * 24);
+    let mut out = Vec::with_capacity(x.len() / 32 * fmt.block_bytes());
     let sigma2 = qw.as_ref().map(|_| {
         let sum_x2 = x.iter().fold(0.0f32, |s, &v| fma(v, v, s));
         div(sum_x2, x.len() as f32)
@@ -73,7 +87,7 @@ pub fn quantize_q5_1(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         let (d, min_val) = match (&qw, sigma2) {
             (Some(qw), Some(sigma2)) => {
                 let w: [f32; 32] = std::array::from_fn(|j| mul(qw[32 * b + j], sqrt(fma(blk[j], blk[j], sigma2))));
-                let (d, the_min) = make_qkx3(blk, &w, 31, &mut q);
+                let (d, the_min) = make_qkx3(blk, &w, nmax as i32, &mut q);
                 if d.is_nan() || the_min.is_nan() {
                     return Err(format!("{}: block {b}: the scale search overflowed (input too large)", fmt.name()));
                 }
@@ -89,22 +103,25 @@ pub fn quantize_q5_1(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
                         max = v;
                     }
                 }
-                let d = div(sub(max, min), 31.0);
+                let d = div(sub(max, min), nmax as f32);
                 let id = if d != 0.0 { div(1.0, d) } else { 0.0 };
                 for (o, &v) in q.iter_mut().zip(blk) {
-                    *o = (add(mul(sub(v, min), id), 0.5) as i32) as u8;
+                    let r = add(mul(sub(v, min), id), 0.5);
+                    *o = if five { (r as i32) as u8 } else { ((r as i32 as i8).min(15)) as u8 };
                 }
                 (d, min)
             }
         };
         out.extend(scale16(fmt, d, b, "d")?.to_le_bytes());
         out.extend(scale16(fmt, min_val, b, "m")?.to_le_bytes());
-        let mut qh = 0u32;
-        for j in 0..16 {
-            qh |= u32::from((q[j] & 0x10) >> 4) << j;
-            qh |= u32::from((q[j + 16] & 0x10) >> 4) << (j + 16);
+        if five {
+            let mut qh = 0u32;
+            for j in 0..16 {
+                qh |= u32::from((q[j] & 0x10) >> 4) << j;
+                qh |= u32::from((q[j + 16] & 0x10) >> 4) << (j + 16);
+            }
+            out.extend(qh.to_le_bytes());
         }
-        out.extend(qh.to_le_bytes());
         out.extend((0..16).map(|j| (q[j] & 15) | ((q[j + 16] & 15) << 4)));
     }
     Ok(out)

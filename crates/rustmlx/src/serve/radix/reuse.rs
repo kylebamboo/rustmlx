@@ -7,18 +7,20 @@ use super::{
 };
 use crate::kvcache::{KvCacheConfig, KvSharedPrefix};
 use crate::nn::LlamaModel;
-use crate::qwen4::Qwen4MtpState;
+use super::cache::SharedMtpPrefix;
 use crate::serve::engine::GenerationJob;
-use crate::{Array, Result};
+use crate::Result;
 
-/// Import a `RadixPrefixCache` CoW prefix (and optional Qwen4 MTP state/hidden anchor) into `slot`.
+/// Import a `RadixPrefixCache` CoW prefix (and optional MTP state/hidden anchor) into `slot`.
 /// Restores full hybrid/recurrent state (GDN, N-gram PLE history, QSA KV, MTP) atomically.
+/// A partial (stateless) hit brings the entry's MTP state cut to the hit without the last hidden
+/// state; [`resume_mtp`] re-derives it.
 pub(in crate::serve) fn import_radix_hit_into_slot(
     slot: &mut EngineSlot,
     prompt_tokens: &[u32],
     rn: usize,
     shared_pfx: &KvSharedPrefix,
-    shared_mtp: Option<(Qwen4MtpState, Array)>,
+    shared_mtp: SharedMtpPrefix,
 ) -> Result<usize> {
     slot.cache.import_shared_prefix(shared_pfx)?;
     slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
@@ -26,7 +28,7 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
         match shared_mtp {
             Some((ms, lhc)) => {
                 slot.mtp_state = Some(ms);
-                slot.mtp_last_hc = Some(lhc);
+                slot.mtp_last_hc = lhc;
             }
             None => {
                 if let Some(ms) = slot.mtp_state.as_mut() {
@@ -49,9 +51,67 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     Ok(rn)
 }
 
+/// Re-derive a slot's MTP drafting state after a prefix rewind left it without the hidden state
+/// of the last cached position (a partial prefix reuse or partial radix hit on a stateless cache)
+/// or dropped the deep MTP blocks' carried rows. The last `B` cached tokens (`B` = MTP blocks) are
+/// cut from the KV cache and run through the main model again (base model only: the slot must
+/// hold adapter-free KV), and the MTP state is re-populated from the recovered hidden states.
+/// Where that is not possible (recurrent caches, adapters) a state without its hidden is cleared,
+/// as before. On a forward error the slot is left consistent (cache, tokens, cleared MTP state).
+pub(in crate::serve) fn resume_mtp(model: &LlamaModel, slot: &mut EngineSlot) -> Result<()> {
+    let EngineSlot { cache, mtp_state, mtp_last_hc, cached_tokens, lora, shared_anchor, .. } = slot;
+    let Some(ms) = mtp_state.as_mut() else { return Ok(()) };
+    let n = cached_tokens.len();
+    let have_hc = mtp_last_hc.is_some() && ms.len() + 1 == n;
+    if n == 0 || (have_hc && !ms.needs_rebuild()) {
+        return Ok(());
+    }
+    let head = model.mtp_head().filter(|_| model.adapter.is_none());
+    let start = n.saturating_sub(ms.num_blocks());
+    let rerun = head.filter(|_| lora.key.is_empty() && !cache.has_recurrent_state() && cache.len() == n);
+    let Some(head) = rerun.filter(|_| ms.rewind_for_rebuild(start)) else {
+        if !have_hc {
+            ms.clear();
+            *mtp_last_hc = None;
+        }
+        return Ok(());
+    };
+    *mtp_last_hc = None;
+    let tail = cached_tokens[start..n].to_vec();
+    let res = (|| -> Result<crate::Array> {
+        cache.truncate_stateless(start)?;
+        cache.set_mtp_capture(true);
+        let _logits = model.forward(&tail, cache, true)?;
+        let h = cache
+            .take_mtp_hidden()
+            .ok_or_else(|| crate::Error::Internal("MTP resume: forward captured no hidden state".into()))?;
+        let last = head.advance_prefill_chunk(model, None, &h, &tail, ms)?;
+        let mut roots = cache.arrays();
+        roots.extend(ms.arrays());
+        roots.push(&last);
+        crate::eval(&roots)?;
+        Ok(last)
+    })();
+    match res {
+        Ok(last) => {
+            if let Some(a) = shared_anchor.as_mut().filter(|a| a.tokens.len() == n) {
+                a.mtp_last_hc = Some(last.clone());
+            }
+            *mtp_last_hc = Some(last);
+            Ok(())
+        }
+        Err(e) => {
+            cached_tokens.truncate(cache.len());
+            ms.clear();
+            Err(e)
+        }
+    }
+}
+
 /// Late-bind a shared prefix published into `radix` by an earlier sibling slot (e.g. slot 0 in a
 /// concurrent cold `B > 1` wave) right before a cold slot runs its first prefill chunk.
 pub(in crate::serve) fn late_bind_radix_prefix(
+    model: &LlamaModel,
     radix: &mut RadixPrefixCache,
     clock: u64,
     slot: &mut EngineSlot,
@@ -67,11 +127,22 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     {
         return None;
     }
-    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, prompt_len - 1, clock)?;
+    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, prompt_len - 1, clock, &act.job.lora)?;
     if rn == 0 {
         return None;
     }
     import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp).ok()?;
+    if let Err(e) = resume_mtp(model, slot) {
+        eprintln!("[slot {}] req #{}: MTP resume failed: {e}", slot.id, act.job.req_id);
+        if let Some(ms) = slot.mtp_state.as_mut() {
+            ms.clear();
+        }
+        slot.mtp_last_hc = None;
+    }
+    let rn = slot.cached_tokens.len();
+    if rn == 0 {
+        return None;
+    }
     act.reused_tokens = rn;
     act.prefill_pos = rn;
     for anch in [
@@ -122,6 +193,7 @@ pub(in crate::serve) fn plan_slot_reuse(
         || !job.cache_prompt
         || job.prompt_tokens.len() <= 1
         || slot.cached_tokens.is_empty()
+        || slot.lora.key != job.lora
     {
         return ReusePlan::Fresh;
     }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Write a `moe_synth::Synth` in official Hugging Face per-expert 2-D layout
 /// (`model.layers.{i}.mlp.experts.{0..E}.{gate,up,down}_proj.weight`).
-fn write_hf_moe_dir(s: &moe_synth::Synth, tag: &str) -> PathBuf {
+fn write_hf_moe_dir(s: &moe_synth::Synth, tag: &str) -> TmpPath {
     let dir = tmp_dir(tag);
     std::fs::write(dir.join("config.json"), moe_synth::config(&s.spec)).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];
@@ -154,7 +154,8 @@ fn merge_and_hf_moe_refusals_are_fail_closed_and_preserve_model() {
     let q_before = logits_bits(&q_m, &TOKENS);
     let q_ad = LoraAdapter::new(&q_m, LoraConfig::default()).unwrap();
     assert!(matches!(q_ad.merge_into(&mut q_m, None), Err(Error::Unsupported(_))));
-    let bad_out = tmp_dir("refuse-q4-out").join("must-not-exist");
+    let bad_out_tmp = tmp_dir("refuse-q4-out");
+    let bad_out = bad_out_tmp.join("must-not-exist");
     assert!(matches!(save_merged_safetensors(&mut q_m, &q_ad, &bad_out, None), Err(Error::Unsupported(_))));
     assert!(!bad_out.exists(), "failed save_merged_safetensors must not create out_dir");
     assert_eq!(logits_bits(&q_m, &TOKENS), q_before);

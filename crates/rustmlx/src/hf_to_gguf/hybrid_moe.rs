@@ -50,6 +50,11 @@ pub(super) enum TensorSource {
         row_end: usize,
         cols: usize,
     },
+    /// Mistral Small 4 `self_attn.kv_b_proj.weight` `[H * (nope + v), c]`: the absorbed key part
+    /// transposed to `[H, c, nope]` (`value = false`) or the value part `[H, v, c]`.
+    KvB { shard: usize, hf_name: String, heads: usize, nope: usize, v: usize, c: usize, value: bool },
+    /// A tensor the converter computes rather than reads (`rope_freqs.weight`), stored as `F32`.
+    Generated { values: Vec<f32> },
 }
 
 /// Extra parsed configuration for hybrid and/or MoE architectures.
@@ -104,6 +109,7 @@ pub(super) fn prepare_config(root: &Json) -> Result<(HfArch, ExtraConfig, Json)>
                 HfArch::Qwen3Moe => "qwen3_moe",
                 HfArch::Qwen35 => "qwen3_5_text",
                 HfArch::Qwen35Moe => "qwen3_5_moe_text",
+                HfArch::Mistral4 => "mistral4",
             };
             kv.retain(|(k, _)| k != "model_type");
             kv.push(("model_type".into(), Json::String(default_mt.into())));

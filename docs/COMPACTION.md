@@ -38,7 +38,7 @@ the 33284-row ring, at four query positions:
 
 (Two runs each.) The differences are within ±2% run-to-run noise. The kernel computes the row map
 per key in both cases, and only one key boundary changes. Decode attention is bound by its
-sequential P·V chains, not by memory (ROADMAP "Long context"). Whole model (`bench_long`,
+sequential P·V chains, not by memory ([long-context log](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log)). Whole model (`bench_long`,
 W = 8192, 4 sinks, chunk 512, two runs each): context 8300, where the ring has not wrapped,
 decodes at 40.8 / 40.6 tok/s with 15.45 / 15.46 ms of attention per token; context 12800, wrapped,
 decodes at 40.6 / 40.5 tok/s with 15.45 / 15.69 ms. **Unwrapping ("linearising") the ring would
@@ -48,9 +48,9 @@ buy nothing.**
 
 | Source | Size | Kind | What compaction could do |
 |---|---|---|---|
-| Full-mode growth slack: capacity doubles 256 → 32768, then grows in steps of 32768 rows | up to 32767 rows: **4.83 GB (2.57 GB)**. Examples: 16385 tokens reserve 32768 rows (2.42 GB, 50% unused); 32769 → 65536 (4.83 GB, 50%); 128k + 16 → 160k rows (4.83 GB, 20%) | resident until the cache is dropped | **shrink** reclaims it |
+| Full-mode growth slack: capacity doubles 256 → 4096, then grows in steps of 4096 rows | up to 4095 rows: **0.60 GB (0.32 GB)**. Examples: 8193 tokens reserve 12288 rows (0.60 GB, 33% unused); 32769 → 36864 rows (0.60 GB, 11%); 128k + 16 → 135168 rows (0.60 GB, 3%). (Before the 4096-row step the slack was up to 32767 rows, 4.83 GB.) | resident until the cache is dropped | **shrink** reclaims it |
 | Window mode before the ring is full: the same doubling, capped at S + R | e.g. 20000 tokens at W = 32k: 32768 rows, 12768 of them unused (1.88 GB) | resident; filled later if the conversation continues | shrink reclaims it while the cache is idle |
-| Capacity left grown by a rolled-back chunked call (rollback restores length and visible rows, not capacity) | a failed call can leave `rows_at(len0 + rows written)` rows. Example: 30k cached + a failed 40k-token full-mode call: 98304 instead of 32768 rows (**9.66 GB**) | resident | shrink reclaims it |
+| Capacity left grown by a rolled-back chunked call (rollback restores length and visible rows, not capacity) | a failed call can leave `rows_at(len0 + rows written)` rows. Example: 30k cached + a failed 40k-token full-mode call: 73728 instead of 32768 rows (**6.04 GB**) | resident | shrink reclaims it |
 | The ring's chunk margin (C rows of R = W + C) | 512 rows: 75.5 MB (40 MB), 1.5% of the 4.91 GB window cache | resident; needed by any later multi-row call (`R ≥ W + T - 1`) | none worth doing (below) |
 | Window-mode prefill temporaries (gathered key range, score and probability blocks) | 809 MB (2 layers × 405 MB) at W = 32k, chunk 512 | transient (released at eval's flush) | none: not cache layout |
 | Rollback copies of a later chunked call (`KvUse::MultiTurn`, GPU) | up to W - 1 rows per layer: **4.83 GB**; on the CPU stream the whole starting stores | transient, for one call | none: not cache layout |

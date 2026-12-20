@@ -10,7 +10,11 @@ bit-identical `[1, V]` logits and run the exact same `reference::sampler` state 
 exclusively `reference::ops`, `reference::math` (`exp_f32`, `log_f32`, `LOG2E`), `reference::fp::flush`,
 `reference::reduce` (`argmax_row_f32`, `max_row_f32`, `tree`), `reference::norm::softmax_row`,
 `reference::sort::sort_key`, and `reference::random` (`philox4x32`, `fold_in`, `uniform_from_bits`,
-`gumbel_from_uniform`), **every seeded generation is 0-ULP bit-identical on GPU and CPU**.
+`gumbel_from_uniform`), **every seeded generation is 0-ULP bit-identical on GPU and CPU** when the
+logits themselves are T2: under `ExecMode::Exact`. The production CLIs (`generate`, `serve`, `bench-*`,
+`eval-ppl`, `long-context`) default to `ExecMode::Fast`, whose T1 kernels make GPU logits differ from the
+CPU's by rounding, so pass `--exact` / `--t2` for end-to-end GPU == CPU token streams (`--cpu` implies
+`--exact`). The sampler itself is the same function of its input row in both modes.
 
 ---
 
@@ -66,7 +70,17 @@ At decode step `s: u32` (`0, 1, 2, ...`), let the step key be `k_step = root_key
    Because `k_xtc` is derived via `DOMAIN_FOLD` (`2`) from `k_step` while `categorical` draws from
    `k_step` in `DOMAIN_BITS` (`0`), enabling or disabling XTC never shifts the Gumbel noise assigned
    to surviving vocabulary indices, and the XTC draw is pinned across versions.
-3. **Mirostat v2 uniform draw:**
+3. **Step index across grammar-forced tokens.** `s` is the number of completion tokens emitted so far
+   (`completion_tokens` in `serve`), not the number of `lm_head` evaluations. When grammar masking
+   leaves exactly one legal token, `serve` skips sampling for a run of such tokens
+   ([FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md) §5, forced-token fast-forward), but each
+   forced token still counts as one step: it is appended to `state.history` (Stage 1–2 windows), the
+   grammar advances on it, `s` advances by one, and under Mirostat v2 `state.mirostat_mu` is updated
+   by `ops::add(mu, ops::mul(eta, tau))` (the update a sampled token with surprise 0 would make,
+   Stage 4 step 7). The next sampled token therefore uses the same `k_step = fold_in(root, s)`,
+   history and `mu` as if every forced token had been sampled from its one-token distribution
+   (`crates/rustmlx/src/serve/batch_step.rs`, `serve/radix.rs` `emit_verified_token`).
+4. **Mirostat v2 uniform draw:**
    Derived via `fold_in` domain tag `0x4D49_5232` (`"MIR2"`):
    `k_miro2 = fold_in(k_step, 0x4D49_5232)`,
    `u_miro = uniform_from_bits(philox4x32([0, 0, 0, DOMAIN_BITS], k_miro2)[0])`.
@@ -129,6 +143,8 @@ If `temperature == 0.0`, return `argmax_row_f32(&x)`.
 
 ### Stage 4 — Mirostat v2 Branch (`mirostat == 2`)
 
+(Grammar-forced tokens skip this stage but still update `mu`: §2 item 3.)
+
 0. If any entry `x[i]` is `NaN`, return the lowest vocabulary index `i` with `x[i].is_nan()` without
    updating `state.mirostat_mu`.
 1. If `temperature != 1.0`, `x[i] = ops::div(x[i], temperature)` for `i in 0..V`.
@@ -186,3 +202,25 @@ If `temperature == 0.0`, return `argmax_row_f32(&x)`.
      compute `g = gumbel_from_uniform(uniform_from_bits(philox4x32([id / 4, 0, 0, DOMAIN_BITS], k_step)[(id % 4) as usize]))`
      (caching the 4-word Philox block for `id / 4`) and `score = ops::add(logit, g)`.
    - Pick `(best_score, best_id)` with strict `score > best_score` (lowest `id` wins exact ties; if every candidate has `logit == -inf`, return `0`, matching `fp-contract/sampling.md` line 33).
+   - **Pruning (same result, fewer Philox calls).** The implementation first scores the
+     maximum-logit candidate `m` (`best_floor = ops::add(x[m], g_m)`), then scans in ascending `id`
+     and skips every candidate with `ops::add(logit, GUMBEL_MAX_UPPER) < best_floor`, raising
+     `best_floor` whenever a scored candidate beats it. `GUMBEL_MAX_UPPER = 16.7` is a strict upper
+     bound on `gumbel_from_uniform(uniform_from_bits(b))` over all `2^23` grid points (maximum
+     16.635532, checked exhaustively in `reference::random` tests). Because `ops::add` is monotone, a
+     skipped candidate's score satisfies `score <= add(logit, 16.7) < best_floor <= best_score`: it is
+     strictly below a score that is actually reached (`m`'s own, or a later better one), so it can
+     neither win nor tie, and the returned id is exactly the full scan's. `NaN` logits are never
+     skipped (the comparison is false). Code: `reference::sampler` (`gumbel_max_from_max`) and
+     `reference::sampler_sparse`.
+
+### GPU fast path for basic parameters
+
+`rustmlx::random::sample_chain` does not read the row back to the host when
+`SamplerChainParams::is_basic()` holds (no history-based penalty or DRY, `min_keep <= 1`, `mirostat == 0`,
+`top_n_sigma <= 0`, `typical_p >= 1`, `min_p <= 0`, XTC off) and the logits are on `Device::Gpu` with
+`V <= kernels::MAX_ROW`: it runs the GPU `random::sample` (temperature, `top_k`, `top_p`;
+[fp-contract/sampling.md](fp-contract/sampling.md)) with the same `k_step` and returns its token. By the
+seed-identity invariant of §2 item 1 this is the token `sample_token` would return. `serve` also batches
+this path across slots without a grammar, `logit_bias` or logprobs (`serve::batch_sample`, one `eval` for all
+of them). On `Device::Cpu`, or with any extended stage active, the host chain above runs.

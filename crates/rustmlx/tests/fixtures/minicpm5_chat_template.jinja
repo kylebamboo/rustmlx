@@ -1,0 +1,72 @@
+{#- Synthetic stand-in for the MiniCPM5 chat template, written for this repository in its own words: ChatML turns,
+    a bos prefix, tool declarations merged into the system turn at a marker, think blocks split out of the content,
+    <function name=..><param name=..> calls with CDATA for awkward values, merged tool-response turns. -#}
+{{- bos_token -}}
+{%- if tools -%}
+    {%- set decls -%}
+        {{- 'Tools:' -}}
+        {%- for tool in tools -%}
+            {{- '\n' ~ (tool | tojson(ensure_ascii=False)) -}}
+        {%- endfor -%}
+        {{- '\nCall with <function name="NAME"><param name="KEY">VALUE</param></function>.' -}}
+    {%- endset -%}
+    {{- '<|im_start|>system\n' -}}
+    {%- if messages[0].role == 'system' -%}
+        {%- if '<tool_def_sep>' in messages[0].content -%}
+            {{- messages[0].content.replace('<tool_def_sep>', decls) -}}
+        {%- else -%}
+            {{- messages[0].content + '\n\n' + decls -}}
+        {%- endif -%}
+    {%- else -%}
+        {{- decls -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- elif messages[0].role == 'system' -%}
+    {{- '<|im_start|>system\n' + messages[0].content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set content = message.content if message.content is string else '' -%}
+    {%- if message.role == 'user' or (message.role == 'system' and not loop.first) -%}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- set thought = '' -%}
+        {%- if message.reasoning_content is string -%}
+            {%- set thought = message.reasoning_content -%}
+        {%- elif '</think>' in content -%}
+            {%- set thought = content.split('</think>', 1)[0].rsplit('<think>', 1)[-1].strip('\n') -%}
+            {%- set content = content.rsplit('</think>', 1)[-1].lstrip('\n') -%}
+        {%- endif -%}
+        {%- if thought -%}
+            {{- '<|im_start|>assistant\n<think>\n' + thought.strip('\n') + '\n</think>\n\n' + content.lstrip('\n') -}}
+        {%- elif '<think>' not in content and '</think>' not in content -%}
+            {{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' + content.lstrip('\n') -}}
+        {%- else -%}
+            {{- '<|im_start|>assistant\n' + content -}}
+        {%- endif -%}
+        {%- for call in message.tool_calls or [] -%}
+            {%- if (loop.first and content) or not loop.first -%}{{- '\n' -}}{%- endif -%}
+            {%- if call.function -%}{%- set call = call.function -%}{%- endif -%}
+            {{- '<function name="' ~ call.name ~ '">' -}}
+            {%- if call.arguments is mapping -%}
+                {%- for key, value in call.arguments.items() -%}
+                    {%- set text = value if value is string else value | tojson(ensure_ascii=False) -%}
+                    {{- '<param name="' ~ key ~ '">' -}}
+                    {%- if '<' in text or '&' in text or '\n' in text -%}{{- '<![CDATA[' + text + ']]>' -}}{%- else -%}{{- text -}}{%- endif -%}
+                    {{- '</param>' -}}
+                {%- endfor -%}
+            {%- elif call.arguments is string and call.arguments | trim -%}
+                {{- raise_exception('arguments must be a mapping') -}}
+            {%- endif -%}
+            {{- '</function>' -}}
+        {%- endfor -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message.role == 'tool' -%}
+        {%- if loop.first or messages[loop.index0 - 1].role != 'tool' -%}{{- '<|im_start|>user' -}}{%- endif -%}
+        {{- '\n<tool_response>\n' ~ (content if message.content is string else message.content | tojson(ensure_ascii=False)) ~ '\n</tool_response>' -}}
+        {%- if loop.last or messages[loop.index0 + 1].role != 'tool' -%}{{- '<|im_end|>\n' -}}{%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' -}}{%- else -%}{{- '<think>\n' -}}{%- endif -%}
+{%- endif -%}

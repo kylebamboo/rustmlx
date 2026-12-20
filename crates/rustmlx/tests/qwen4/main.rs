@@ -6,6 +6,10 @@
 //! 4. 2-shard split `qwen4exp` GGUF inference, chunked prefill, and `attn+experts` / `all-linear` QLoRA (GPU == CPU == rerun),
 //! 5. Fail-closed errors naming any missing `hc_*`, `indexer.*`, or `per_layer_token_embd` component.
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::gguf::GgmlType;
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::nn::Linear;
@@ -217,7 +221,7 @@ fn ple_ngram_hash_sliced_mmap_and_dilated_conv_gpu_cpu_bit_exact() {
     let mut rng = Rng(0x4141_0003);
     let tbl_f32 = rng.vec(64 * 64, 1.5);
     let q8_bytes = rustmlx::gguf_quantize::encode(GgmlType::Q8_0, &tbl_f32, 64, 1, None).unwrap();
-    let tmp_q8 = std::env::temp_dir().join(format!("rustmlx-ple-q8-{}.bin", std::process::id()));
+    let tmp_q8 = TmpPath::new("rustmlx-ple", "q8.bin");
     std::fs::write(&tmp_q8, &q8_bytes).unwrap();
     let mapped_tbl = PleTable::from_mapped_file(&tmp_q8, 0, 64, 64, GgmlType::Q8_0, Some(0.5)).unwrap();
     let g_gpu = mapped_tbl.gather(&[], &seq, 1, &pc64, Dtype::F32, Device::Gpu).unwrap();

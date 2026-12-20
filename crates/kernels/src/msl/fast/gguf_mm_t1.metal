@@ -124,7 +124,6 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     const uint b_n  = tid >> SEG_SHIFT;                  // 0..BN-1 (one column per BK/16 threads)
     const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);    // 0..BK/16-1 (8 for BK=128, 4 for 64, 2 for 32)
     const uint col  = n0 + b_n;
-    const ulong qs_row = ulong(col) * (p.k / F::PER);
 
     typename F::SB sb;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
@@ -173,7 +172,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
                 sb = F::load_sb(MT, col, k_seg, p.k);
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
-            const ulong wi = qs_row + k_seg / F::PER;
+            const ulong wi = T1QL<F>::at(col, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
             t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
@@ -290,7 +289,6 @@ template <typename T, typename F>
     const uint col_local = n0 + (b_row & (BN - 1u));
     const bool valid_col = (col_local < p.n);
     const uint col_w = is_up ? (p.n + col_local) : col_local;
-    const ulong qs_row = ulong(col_w) * (p.k / F::PER);
 
     typename F::SB sb;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
@@ -323,7 +321,7 @@ template <typename T, typename F>
                 sb = F::load_sb(MT, col_w, k_seg, p.k);
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col_w, k_seg, p.k, sb);
-            const ulong wi = qs_row + k_seg / F::PER;
+            const ulong wi = T1QL<F>::at(col_w, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
             t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
@@ -441,7 +439,6 @@ template <typename T, typename F>
     const uint b_n  = tid >> 2;
     const uint b_sh = tid & 3u;
     const uint col  = n0 + b_n;
-    const ulong qs_row = ulong(col) * (p.k / F::PER);
 
     typename F::SB sb;
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
@@ -480,7 +477,7 @@ template <typename T, typename F>
                 sb = F::load_sb(MT, col, k_seg, p.k);
             }
             const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, p.k, sb);
-            const ulong wi = qs_row + k_seg / F::PER;
+            const ulong wi = T1QL<F>::at(col, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
             t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
@@ -587,3 +584,4 @@ RX_T1_GGUF_INST(iq2_xs,  T1GgufIQ2XS)
 RX_T1_GGUF_INST(iq2_s,   T1GgufIQ2S)
 RX_T1_GGUF_INST(iq3_xxs, T1GgufIQ3XXS)
 RX_T1_GGUF_INST(iq3_s,   T1GgufIQ3S)
+RX_T1_GGUF_INST(mxfp4, T1GgufMXFP4)

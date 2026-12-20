@@ -1,4 +1,4 @@
-//! The `eval_ppl` example's metric code (llama-perplexity's chunking, PPL, KLD statistics and
+//! The `eval_ppl` example's metric code (the reference perplexity tool's chunking, PPL, KLD statistics and
 //! base-file format; docs/EVAL.md) against hand-computed values on tiny synthetic logits.
 
 #[path = "../examples/eval_ppl/metrics.rs"]
@@ -16,7 +16,7 @@ fn chunking_matches_llama_perplexity() {
     assert_eq!(Chunks::new(41, 8, None), Ok(Chunks { n_ctx: 8, n_chunk: 5 }));
     assert_eq!(Chunks::new(41, 8, Some(3)), Ok(Chunks { n_ctx: 8, n_chunk: 3 }));
     assert_eq!(Chunks::new(41, 8, Some(99)), Ok(Chunks { n_ctx: 8, n_chunk: 5 }));
-    // fewer than 2 * n_ctx tokens is refused, as llama-perplexity does
+    // fewer than 2 * n_ctx tokens is refused, as the reference perplexity tool does
     assert!(Chunks::new(15, 8, None).is_err());
     assert!(Chunks::new(16, 8, Some(0)).is_err());
 
@@ -148,7 +148,7 @@ fn kld_formulas() {
 fn logits_files_round_trip() {
     let tokens: Vec<u32> = (0..16).map(|i| i * 1000 + 7).collect();
     let rows: Vec<f32> = (0..3 * 5).map(|i| i as f32 * 0.25 - 1.0).collect(); // n_ctx 8: 3 scored, n_vocab 5
-    for format in [Format::Llama, Format::Rx] {
+    for format in [Format::Coded, Format::Rx] {
         let h = Header { format, n_ctx: 8, n_vocab: 5, n_chunk: 2, tokens: tokens.clone() };
         let mut buf = vec![];
         let assert_ok = |r: Result<(), String>| assert_eq!(r, Ok(()));
@@ -161,24 +161,24 @@ fn logits_files_round_trip() {
         }
         for _ in 0..2 {
             match format {
-                Format::Llama => assert_ok(metrics::write_coded(&mut buf, &coded)),
+                Format::Coded => assert_ok(metrics::write_coded(&mut buf, &coded)),
                 Format::Rx => assert_ok(metrics::write_logits(&mut buf, &rows)),
             }
         }
         // llama's layout: magic, i32 n_ctx, n_vocab, n_chunk, i32 tokens, u16 rows
         let row_bytes = match format {
-            Format::Llama => 2 * 10,
+            Format::Coded => 2 * 10,
             Format::Rx => 4 * 5,
         };
         assert_eq!(buf.len(), header_len + 2 * 3 * row_bytes);
-        assert_eq!(&buf[..8], if format == Format::Llama { b"_logits_" } else { b"RXLOGIT1" });
+        assert_eq!(&buf[..8], if format == Format::Coded { b"_logits_" } else { b"RXLOGIT1" });
         assert_eq!(&buf[8..20], &[8, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0]);
         let mut r = buf.as_slice();
         let back = Header::read(&mut r);
         assert_eq!(back.as_ref(), Ok(&h));
         for _ in 0..2 {
             let want = match format {
-                Format::Llama => Rows::Coded(coded.clone()),
+                Format::Coded => Rows::Coded(coded.clone()),
                 Format::Rx => Rows::Logits(rows.clone()),
             };
             assert_eq!(h.read_rows(&mut r), Ok(want));

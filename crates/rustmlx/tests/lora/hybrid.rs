@@ -145,7 +145,7 @@ pub(super) fn hbuild_f32(dev: Device) -> LlamaModel {
     hbuild(HKind::F32, dev)
 }
 
-/// A GGUF-style `out_proj` whose input columns are in llama.cpp's tiled value-head order: the
+/// A GGUF-style `out_proj` whose input columns are in the GGUF reference's tiled value-head order: the
 /// base reads the tiled copy of the gated output, an adapter the Hugging Face order.
 pub(super) fn tile_out_proj(m: &mut LlamaModel) {
     for b in &mut m.layers {

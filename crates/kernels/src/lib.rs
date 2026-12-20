@@ -15,7 +15,7 @@ mod params;
 pub mod probe;
 use archive::{open_pipeline_archive, schedule_background_archive_flush};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
@@ -24,12 +24,18 @@ pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
 /// `full_source()`, or `generated_source()`.
 pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("dense_matmul_t1.metal", include_str!("msl/fast/dense_matmul_t1.metal")),
+    ("dense_mv_t1.metal", include_str!("msl/fast/dense_mv_t1.metal")),
     ("gguf_policies_t1.metal", include_str!("msl/fast/gguf_policies_t1.metal")),
     ("gguf_iq3_t1.metal", include_str!("msl/fast/gguf_iq3_t1.metal")),
     ("gguf_iq2_t1.metal", include_str!("msl/fast/gguf_iq2_t1.metal")),
     ("gguf_iq2s_t1.metal", include_str!("msl/fast/gguf_iq2s_t1.metal")),
+    ("gguf_fp4_t1.metal", include_str!("msl/fast/gguf_fp4_t1.metal")),
     ("gguf_mm_t1.metal", include_str!("msl/fast/gguf_mm_t1.metal")),
     ("gguf_qmv_t1.metal", include_str!("msl/fast/gguf_qmv_t1.metal")),
+    ("gguf_q4k_t1.metal", include_str!("msl/fast/gguf_q4k_t1.metal")),
+    ("gguf_q5k_t1.metal", include_str!("msl/fast/gguf_q5k_t1.metal")),
+    ("gguf_q6k_t1.metal", include_str!("msl/fast/gguf_q6k_t1.metal")),
+    ("gguf_q40_t1.metal", include_str!("msl/fast/gguf_q40_t1.metal")),
     ("moe_mm_t1.metal", include_str!("msl/fast/moe_mm_t1.metal")),
     ("moe_qmv_t1.metal", include_str!("msl/fast/moe_qmv_t1.metal")),
     ("moe_bucket_qmv_t1.metal", include_str!("msl/fast/moe_bucket_qmv_t1.metal")),
@@ -40,8 +46,10 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
     ("rel_sink_attn_t1.metal", include_str!("msl/fast/rel_sink_attn_t1.metal")),
     ("shortconv_t1.metal", include_str!("msl/fast/shortconv_t1.metal")),
+    ("norm_t1.metal", include_str!("msl/fast/norm_t1.metal")),
     ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
     ("mla_prefill_t1.metal", include_str!("msl/fast/mla_prefill_t1.metal")),
+    ("mla_decode_mm_t1.metal", include_str!("msl/fast/mla_decode_mm_t1.metal")),
     ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
     ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
 ];
@@ -70,9 +78,12 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("gguf_iq3.metal", include_str!("msl/gguf_iq3.metal")),
     ("gguf_iq2.metal", include_str!("msl/gguf_iq2.metal")),
     ("gguf_iq2s.metal", include_str!("msl/gguf_iq2s.metal")),
+    ("gguf_fp4.metal", include_str!("msl/gguf_fp4.metal")),
+    ("gguf_iq1.metal", include_str!("msl/gguf_iq1.metal")),
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
     ("gdn_decode.metal", include_str!("msl/gdn_decode.metal")),
     ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
+    ("mamba2.metal", include_str!("msl/mamba2.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
     ("qsa_select.metal", include_str!("msl/qsa_select.metal")),
     ("qsa_attention.metal", include_str!("msl/qsa_attention.metal")),
@@ -89,7 +100,7 @@ pub fn full_source() -> String {
 /// the reduction tree and row bodies (reductions, RMSNorm), the tiled matmul core, and the elementwise op structs
 /// (`rx_flush`, `RxAdd`, ...). Generated kernels compile against these only, not the whole
 /// library: the same code, about a third of the source (2-3x less front-end compile time
-/// per new fused pattern; docs/ROADMAP.md, "Performance analysis").
+/// per new fused pattern; docs/PERFORMANCE.md, "Performance analysis").
 pub const GENERATED_DEPS: &[&str] = &["dtype.metal", "math.metal", "reduce.metal", "norm.metal", "matmul.metal", "matvec.metal", "elementwise.metal"];
 
 /// Source for generated kernels: the prelude and [`GENERATED_DEPS`], templates only
@@ -122,6 +133,10 @@ pub const FLASH_PREFILL_THREADS: usize = 256;
 pub const FLASH_PREFILL_THREADS_F32: usize = 128;
 /// Query rows per flash-attention prefill threadgroup (`RX_FT_R`).
 pub const FLASH_PREFILL_ROWS: usize = 16;
+/// Query rows per flash-attention prefill threadgroup for head dims 257..=512 (`RX_FT_R_WIDE`;
+/// `FLASH_PREFILL_THREADS` threads, one 128-key chunk per segment: a 16-row q tile of 512 dims
+/// would fill the 32 KiB of threadgroup memory on its own).
+pub const FLASH_PREFILL_ROWS_WIDE: usize = 8;
 // pipeline creation guarantees THREADGROUP threads (`Context::pipeline`)
 const _: () = assert!(FLASH_PREFILL_THREADS <= THREADGROUP && FLASH_PREFILL_THREADS_F32 <= THREADGROUP);
 
@@ -517,15 +532,16 @@ mod tests {
         );
         // the flash prefill tile: the defines the host constants mirror, and every instantiation
         // (named from the same defines, so the host's names match)
-        for (def, v) in [("RX_FT_NT", FLASH_PREFILL_THREADS), ("RX_FT_NT_F32", FLASH_PREFILL_THREADS_F32), ("RX_FT_R", FLASH_PREFILL_ROWS)] {
+        for (def, v) in [("RX_FT_NT", FLASH_PREFILL_THREADS), ("RX_FT_NT_F32", FLASH_PREFILL_THREADS_F32), ("RX_FT_R", FLASH_PREFILL_ROWS), ("RX_FT_R_WIDE", FLASH_PREFILL_ROWS_WIDE)] {
             assert!(flash.contains(&format!("#define {def} {v}\n")) || flash.contains(&format!("#define {def} {v} ")), "flash_attention.metal's {def} is not {v}");
         }
         for inst in ["RX_INST_FLASH_PRE(f32, RxF32, RX_FT_NT_F32)", "RX_INST_FLASH_PRE(f16, RxF16, RX_FT_NT)", "RX_INST_FLASH_PRE(bf16, RxBF16, RX_FT_NT)"] {
             assert!(flash.contains(inst), "missing {inst}");
         }
         // dense ("") and packed 8-bit ("_q8") K/V readers, both named from the same defines
-        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, 1, NT1)"#), "d1 prefill names");
-        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, 2, RX_FT_NT)"#), "d2 prefill names");
+        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(NT1) "_d1_" #TN, flash_prefill, T, KS, RX_FT_R, 1, NT1, RX_FT_KC)"#), "d1 prefill names");
+        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R) "_t" RX_FT_STR(RX_FT_NT) "_d2_" #TN, flash_prefill, T, KS, RX_FT_R, 2, RX_FT_NT, RX_FT_KC)"#), "d2 prefill names");
+        assert!(flash.contains(r#""flash_prefill" Q "_r" RX_FT_STR(RX_FT_R_WIDE) "_t" RX_FT_STR(RX_FT_NT) "_d4_" #TN, flash_prefill, T, KS, RX_FT_R_WIDE, 4, RX_FT_NT, RX_FT_KC_WIDE)"#), "d4 prefill names");
         assert!(flash.contains(r#"RX_INST_FLASH_PRE_KS(TN, "", T, RxFlDense<T>, NT1)"#) && flash.contains(r#"RX_INST_FLASH_PRE_KS(TN, "_q8", T, RxFlQ8<T>, NT1)"#), "K/V readers");
         // a 16-bit KV store under f32 activations takes the 256-thread tile (flash.rs, measured)
         for kv in ["f16", "bf16"] {
@@ -594,6 +610,9 @@ mod tests {
         let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
         assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
+        let m2 = Mamba2Params { b: 1, t: 2, g: 3, h: 4, n: 5, p: 6 };
+        assert_eq!(m2.to_bytes().len(), Mamba2Params::MSL_SIZE);
+        assert_eq!(echo(&ctx, "mamba2_params_layout", &m2.to_bytes(), 6), vec![Mamba2Params::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
         let qsa = QsaAttnParams {
             b: 1, h: 16, hkv: 2, tq: 2048, max_keys: 2051, cap: 4096, d: 256,
             kv_bs: 8192, kv_hs: 4096, q_i0: 7, q_c: 9, g0: 0, gc: 8, scale: 0.0625,

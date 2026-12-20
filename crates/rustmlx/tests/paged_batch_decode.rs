@@ -2,11 +2,18 @@
 //! and ragged `B > 1` [`LlamaModel::forward_batch_decode`] (`0-ULP` equivalence with independent
 //! single-sequence `forward` under `ExecMode::Exact`, plus `ExecMode::Fast` parity).
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::kvcache::{BlockAllocator, PagedKvPool, SeqBlocks};
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, Device, Dtype, ExecMode, Result};
 use std::collections::HashMap;
+
+#[path = "support/tiny_qwen4.rs"]
+mod tiny_qwen4;
 
 fn det_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
@@ -194,156 +201,12 @@ fn ragged_batch_decode_matches_single_sequence_0ulp_and_fast_parity() -> Result<
 }
 
 fn write_tiny_qwen4_gguf(path: &std::path::Path) -> Result<()> {
-    use rustmlx::gguf::{ArrayValue, GgmlType, Value};
-    use rustmlx::gguf_write::{GgufWriter, TensorSpec};
-
-    struct GT {
-        name: String,
-        ty: GgmlType,
-        dims: Vec<usize>,
-        data: Vec<u8>,
-    }
-    let gt = |name: &str, v: &[f32], shape: &[usize], ty: GgmlType| -> Result<GT> {
-        let last = shape.last().copied().unwrap_or(1);
-        let data = match ty {
-            GgmlType::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            GgmlType::F16 => v.iter().flat_map(|&x| (reference::dtype::Dtype::F16.store(x) as u16).to_le_bytes()).collect(),
-            GgmlType::BF16 => v.iter().flat_map(|&x| (reference::dtype::Dtype::BF16.store(x) as u16).to_le_bytes()).collect(),
-            t => rustmlx::gguf_quantize::encode(t, v, last, 1, None)?,
-        };
-        Ok(GT { name: name.into(), ty, dims: shape.iter().rev().copied().collect(), data })
-    };
-
-    let (d, v, layers) = (64usize, 64usize, 4usize);
-    let (h, hkv, hd, rotary) = (4usize, 2usize, 32usize, 16usize);
-    let (hk, hv, dk, dv, kc) = (2usize, 4usize, 32usize, 32usize, 4usize);
-    let conv_dim = 2 * hk * dk + hv * dv;
-    let (hc, lr) = (4usize, 32usize);
-    let hc_dim = hc * d;
-    let (ne, top_e, exp_ff) = (4usize, 2usize, 32usize);
-    let (idx_h, idx_d, idx_topk, kpool) = (2usize, 32usize, 4usize, 2usize);
-    let (ple_layer, ngram, h_per, ple_hd, ple_k, eos) = (1usize, 3usize, 1usize, 32usize, 4usize, 3u32);
-
-    let seed = std::cell::Cell::new(0x5157_454e_3401u64);
-    let rvec = |n: usize, scale: f32| -> Vec<f32> {
-        let s = seed.get().wrapping_add(1);
-        seed.set(s);
-        det_vec(s, n, scale)
-    };
-    let nvec = |n: usize| -> Vec<f32> {
-        rvec(n, 0.2).into_iter().map(|x| 1.0 + x).collect()
-    };
-
-    let mut ts = vec![
-        gt("token_embd.weight", &rvec(v * d, 0.5), &[v, d], GgmlType::Q8_0)?,
-        gt("output.weight", &rvec(v * d, 0.4), &[v, d], GgmlType::Q8_0)?,
-        gt("output_hc_norm.weight", &nvec(hc_dim), &[hc_dim], GgmlType::F32)?,
-        gt("output_hc_down.weight", &rvec(lr * hc_dim, 0.3), &[lr, hc_dim], GgmlType::Q6_K)?,
-        gt("output_hc_up.weight", &rvec(hc_dim * lr, 0.3), &[hc_dim, lr], GgmlType::Q8_0)?,
-        gt("per_layer_token_embd.weight", &rvec(128 * ple_hd, 0.5), &[128, ple_hd], GgmlType::Q8_0)?,
-    ];
-    for i in 0..layers {
-        let is_lin = i != 3;
-        ts.push(gt(&format!("blk.{i}.hc_attn_norm.weight"), &nvec(hc_dim), &[hc_dim], GgmlType::F32)?);
-        ts.push(gt(&format!("blk.{i}.hc_attn_down_inject.weight"), &rvec((lr + hc) * hc_dim, 0.25), &[lr + hc, hc_dim], GgmlType::Q6_K)?);
-        ts.push(gt(&format!("blk.{i}.hc_attn_up.weight"), &rvec(hc_dim * lr, 0.25), &[hc_dim, lr], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.hc_ffn_norm.weight"), &nvec(hc_dim), &[hc_dim], GgmlType::F32)?);
-        ts.push(gt(&format!("blk.{i}.hc_ffn_down_inject.weight"), &rvec((lr + hc) * hc_dim, 0.25), &[lr + hc, hc_dim], GgmlType::Q6_K)?);
-        ts.push(gt(&format!("blk.{i}.hc_ffn_up.weight"), &rvec(hc_dim * lr, 0.25), &[hc_dim, lr], GgmlType::Q8_0)?);
-        if is_lin {
-            ts.push(gt(&format!("blk.{i}.attn_qkv_gate.weight"), &rvec((conv_dim + hv * dv) * d, 0.25), &[conv_dim + hv * dv, d], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.ssm_beta_alpha.weight"), &rvec(2 * hv * d, 0.25), &[2 * hv, d], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.ssm_conv1d.weight"), &rvec(conv_dim * kc, 0.3), &[conv_dim, kc], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ssm_dt.bias"), &rvec(hv, 0.2), &[hv], GgmlType::F32)?);
-            let neg_a: Vec<f32> = (0..hv).map(|j| -0.5 - 0.1 * j as f32).collect();
-            ts.push(gt(&format!("blk.{i}.ssm_a"), &neg_a, &[hv], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ssm_norm.weight"), &nvec(dv), &[dv], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ssm_out.weight"), &rvec(d * hv * dv, 0.25), &[d, hv * dv], GgmlType::Q8_0)?);
-        } else {
-            ts.push(gt(&format!("blk.{i}.attn_q.weight"), &rvec(h * hd * 2 * d, 0.25), &[h * hd * 2, d], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.attn_k.weight"), &rvec(hkv * hd * d, 0.25), &[hkv * hd, d], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.attn_v.weight"), &rvec(hkv * hd * d, 0.25), &[hkv * hd, d], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.attn_output.weight"), &rvec(d * h * hd, 0.25), &[d, h * hd], GgmlType::Q8_0)?);
-            ts.push(gt(&format!("blk.{i}.attn_q_norm.weight"), &nvec(hd), &[hd], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.attn_k_norm.weight"), &nvec(hd), &[hd], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.indexer.q_proj.weight"), &rvec(idx_h * idx_d * d, 0.3), &[idx_h * idx_d, d], GgmlType::BF16)?);
-            ts.push(gt(&format!("blk.{i}.indexer.k_proj.weight"), &rvec(idx_d * d, 0.3), &[idx_d, d], GgmlType::BF16)?);
-            ts.push(gt(&format!("blk.{i}.indexer.q_norm.weight"), &nvec(idx_d), &[idx_d], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.indexer.k_norm.weight"), &nvec(idx_d), &[idx_d], GgmlType::F32)?);
-        }
-        if i == ple_layer {
-            ts.push(gt(&format!("blk.{i}.ple_key.weight"), &rvec(hc_dim * d, 0.3), &[hc_dim, d], GgmlType::BF16)?);
-            ts.push(gt(&format!("blk.{i}.ple_value.weight"), &rvec(d * d, 0.3), &[d, d], GgmlType::BF16)?);
-            ts.push(gt(&format!("blk.{i}.ple_norm_key.weight"), &nvec(hc_dim), &[hc_dim], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ple_norm_query.weight"), &nvec(hc_dim), &[hc_dim], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ple_norm_conv.weight"), &nvec(hc_dim), &[hc_dim], GgmlType::F32)?);
-            ts.push(gt(&format!("blk.{i}.ple_conv1d.weight"), &rvec(hc_dim * ple_k, 0.3), &[hc_dim, ple_k], GgmlType::F16)?);
-        }
-        ts.push(gt(&format!("blk.{i}.ffn_gate_inp.weight"), &rvec(ne * d, 0.3), &[ne, d], GgmlType::F32)?);
-        ts.push(gt(&format!("blk.{i}.ffn_gate_exps.weight"), &rvec(ne * exp_ff * d, 0.25), &[ne, exp_ff, d], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.ffn_up_exps.weight"), &rvec(ne * exp_ff * d, 0.25), &[ne, exp_ff, d], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.ffn_down_exps.weight"), &rvec(ne * d * exp_ff, 0.25), &[ne, d, exp_ff], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.ffn_gate_inp_shexp.weight"), &rvec(d, 0.3), &[d], GgmlType::F32)?);
-        ts.push(gt(&format!("blk.{i}.ffn_gate_shexp.weight"), &rvec(exp_ff * d, 0.25), &[exp_ff, d], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.ffn_up_shexp.weight"), &rvec(exp_ff * d, 0.25), &[exp_ff, d], GgmlType::Q8_0)?);
-        ts.push(gt(&format!("blk.{i}.ffn_down_shexp.weight"), &rvec(d * exp_ff, 0.25), &[d, exp_ff], GgmlType::Q8_0)?);
-    }
-
-    let u = |x: usize| Value::U32(x as u32);
-    let md = vec![
-        ("general.architecture".into(), Value::String("qwen4exp".into())),
-        ("qwen4exp.block_count".into(), u(layers)),
-        ("qwen4exp.embedding_length".into(), u(d)),
-        ("qwen4exp.vocab_size".into(), u(v)),
-        ("qwen4exp.attention.head_count".into(), u(h)),
-        ("qwen4exp.attention.head_count_kv".into(), u(hkv)),
-        ("qwen4exp.attention.key_length".into(), u(hd)),
-        ("qwen4exp.attention.value_length".into(), u(hd)),
-        ("qwen4exp.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
-        ("qwen4exp.rope.dimension_count".into(), u(rotary)),
-        ("qwen4exp.rope.freq_base".into(), Value::F32(10_000_000.0)),
-        ("qwen4exp.attention.recurrent_layers".into(), Value::Array(ArrayValue::Bool(vec![true, true, true, false]))),
-        ("qwen4exp.ssm.conv_kernel".into(), u(kc)),
-        ("qwen4exp.ssm.state_size".into(), u(dk)),
-        ("qwen4exp.ssm.group_count".into(), u(hk)),
-        ("qwen4exp.ssm.time_step_rank".into(), u(hv)),
-        ("qwen4exp.ssm.inner_size".into(), u(hv * dv)),
-        ("qwen4exp.expert_count".into(), u(ne)),
-        ("qwen4exp.expert_used_count".into(), u(top_e)),
-        ("qwen4exp.expert_feed_forward_length".into(), u(exp_ff)),
-        ("qwen4exp.expert_shared_feed_forward_length".into(), u(exp_ff)),
-        ("qwen4exp.expert_weights_norm".into(), Value::Bool(true)),
-        ("qwen4exp.hyper_connection.count".into(), u(hc)),
-        ("qwen4exp.hyper_connection.low_rank".into(), u(lr)),
-        ("qwen4exp.attention.indexer.head_count".into(), u(idx_h)),
-        ("qwen4exp.attention.indexer.key_length".into(), u(idx_d)),
-        ("qwen4exp.attention.indexer.top_k".into(), u(idx_topk)),
-        ("qwen4exp.attention.compress_ratios".into(), Value::Array(ArrayValue::U32(vec![0, 0, 0, kpool as u32]))),
-        ("qwen4exp.ple.layers".into(), Value::Array(ArrayValue::U32(vec![ple_layer as u32]))),
-        ("qwen4exp.ple.ngram_size".into(), u(ngram)),
-        ("qwen4exp.ple.heads_per_ngram".into(), u(h_per)),
-        ("qwen4exp.ple.conv_kernel".into(), u(ple_k)),
-        ("qwen4exp.ple.eos_token_id".into(), u(eos as usize)),
-        ("qwen4exp.embedding_length_per_layer_input".into(), u(ple_hd)),
-        ("qwen4exp.ple.layer_multipliers".into(), Value::Array(ArrayValue::U64(vec![4354685564936845355, 1609587929392839161, 10847521540075878493]))),
-        ("qwen4exp.ple.head_offsets".into(), Value::Array(ArrayValue::U64(vec![0, 64]))),
-        ("qwen4exp.ple.head_vocab_sizes".into(), Value::Array(ArrayValue::U64(vec![64, 64]))),
-    ];
-    let specs: Vec<_> = ts.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
-    let f = std::io::BufWriter::new(
-        std::fs::File::create(path).map_err(|e| rustmlx::Error::Io(e.to_string()))?,
-    );
-    let mut w = GgufWriter::new(f, &md, specs)?;
-    for t in &ts {
-        w.write_tensor(&t.data)?;
-    }
-    w.finish()?;
-    Ok(())
+    tiny_qwen4::write(path, &[])
 }
 
 #[test]
 fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("rustmlx-qwen4-batch-decode-{}.gguf", std::process::id()));
+    let path = TmpPath::new("rustmlx-qwen4", "batch-decode.gguf");
     write_tiny_qwen4_gguf(&path)?;
 
     // 3 slots at ragged offsets (2, 5 with EOS=3, 9): exercises AllCausal + Gathered QSA in the same batch!
@@ -420,7 +283,7 @@ fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
 /// plus tight `ExecMode::Fast` parity.
 #[test]
 fn qwen4_ragged_multi_token_spec_and_truncate_0ulp() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("rustmlx-qwen4-ragged-spec-{}.gguf", std::process::id()));
+    let path = TmpPath::new("rustmlx-qwen4", "ragged-spec.gguf");
     write_tiny_qwen4_gguf(&path)?;
 
     // 4 slots at ragged offsets (2, 5 with EOS=3, 9, 12) exercising AllCausal + Gathered QSA
@@ -511,4 +374,85 @@ fn qwen4_ragged_multi_token_spec_and_truncate_0ulp() -> Result<()> {
 
     let _ = std::fs::remove_file(&path);
     run_res
+}
+
+/// A rank-4 LoRA adapter on every adaptable projection of `model` (attention q/k/v/o, the Gated
+/// DeltaNet `in_proj_*`/`out_proj`, MoE experts and shared expert) with random non-zero `B`.
+fn random_full_adapter(model: &LlamaModel, seed: u64) -> Result<rustmlx::lora::LoraAdapter> {
+    let names = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    let gdn = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"];
+    let cfg = rustmlx::lora::LoraConfig {
+        r: 4,
+        alpha: 8.0,
+        target_modules: rustmlx::lora::Targets::Modules(names.iter().chain(&gdn).map(|s| s.to_string()).collect()),
+        seed,
+        ..rustmlx::lora::LoraConfig::default()
+    };
+    let mut ad = rustmlx::lora::LoraAdapter::new(model, cfg)?;
+    let params = ad
+        .params()
+        .iter()
+        .enumerate()
+        .map(|(k, p)| if k % 2 == 1 { Array::from_slice(&det_vec(seed + k as u64, p.size(), 0.4), p.shape(), p.device()) } else { Ok(p.clone()) })
+        .collect::<Result<Vec<_>>>()?;
+    ad.set_params(params)?;
+    Ok(ad)
+}
+
+/// Qwen4 hybrid (Gated DeltaNet + QSA attention + MoE + PLE) batched decode under one shared
+/// LoRA adapter on every projection: the native batched path (fused GDN batch kernels) stays on,
+/// and B=3 single-token steps plus a ragged `[1, 4, 2, 3]` speculative step are `0-ULP` equal to
+/// the single-slot forwards on GPU and CPU, and GPU == CPU.
+#[test]
+fn qwen4_hybrid_adapted_batch_decode_0ulp() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("rustmlx-qwen4-lora-batch-{}.gguf", std::process::id()));
+    write_tiny_qwen4_gguf(&path)?;
+    let prompts: [&[u32]; 4] = [&[1, 5], &[2, 3, 7, 11, 13], &[4, 6, 8, 10, 12, 14, 16, 18, 20], &[31, 29, 27, 25, 23, 21]];
+    let steps: [[u32; 4]; 2] = [[9, 15, 21, 22], [17, 3, 25, 26]];
+    let spec: [&[u32]; 4] = [&[9], &[15, 21, 3, 27], &[14, 18], &[25, 11, 6]];
+    let run = |dev: Device| -> Result<Vec<u32>> {
+        let model = rustmlx::gguf::Gguf::open(&path, dev)?.load_model()?;
+        let ad = random_full_adapter(&model, 77)?;
+        let mut base_cache = model.new_cache();
+        let base = model.forward(prompts[1], &mut base_cache, true)?.to_bits()?;
+        let _g = rustmlx::lora::override_adapter(Some(std::sync::Arc::new(ad)));
+        assert!(model.supports_batch_decode(), "an active adapter keeps Qwen4's native batched decode");
+        let mut single: Vec<_> = (0..4).map(|_| model.new_cache()).collect();
+        let mut batch: Vec<_> = (0..4).map(|_| model.new_cache()).collect();
+        for s in 0..4 {
+            let lg = model.forward(prompts[s], &mut single[s], true)?.to_bits()?;
+            if s == 1 {
+                assert_ne!(lg, base, "the adapter must change the logits");
+            }
+            model.forward(prompts[s], &mut batch[s], true)?.to_bits()?;
+        }
+        let mut out = Vec::new();
+        for (k, st) in steps.iter().enumerate() {
+            let b = 3 + k; // B = 3, then B = 4
+            let rows: Vec<Array> = (0..b).map(|s| model.forward(&[st[s]], &mut single[s], true)).collect::<Result<_>>()?;
+            let want = Array::try_concatenate(&rows.iter().collect::<Vec<_>>(), 0)?.to_bits()?;
+            let mut refs: Vec<_> = batch.iter_mut().take(b).collect();
+            let got = model.forward_batch_decode(&st[..b], &mut refs)?.to_bits()?;
+            assert_eq!(got, want, "Qwen4 adapted B={b} decode != single-slot on {dev:?}");
+            out.extend(got);
+        }
+        // slot 3 skipped step 0: catch it up so all four caches are in step again
+        model.forward(&[steps[0][3]], &mut single[3], true)?.to_bits()?;
+        let mut one: Vec<_> = batch.iter_mut().skip(3).collect();
+        model.forward_batch_decode(&steps[0][3..], &mut one)?.to_bits()?;
+        let rows: Vec<Array> = (0..4).map(|s| single[s].forward_speculative(&model, spec[s])).collect::<Result<_>>()?;
+        let want = Array::try_concatenate(&rows.iter().collect::<Vec<_>>(), 0)?.to_bits()?;
+        let mut refs: Vec<_> = batch.iter_mut().collect();
+        let got = model.forward_batch_tokens(&spec, &mut refs, true)?.to_bits()?;
+        assert_eq!(got, want, "Qwen4 adapted ragged speculative step != single-slot on {dev:?}");
+        out.extend(got);
+        Ok(out)
+    };
+    let res = (|| -> Result<()> {
+        let gpu = run(Device::Gpu)?;
+        assert_eq!(gpu, run(Device::Cpu)?, "Qwen4 adapted batched decode GPU != CPU");
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&path);
+    res
 }

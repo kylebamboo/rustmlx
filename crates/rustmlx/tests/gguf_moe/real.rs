@@ -1,7 +1,7 @@
 //! Real GGUF files (ignored tests; paths from environment variables):
-//! - `RUSTMLX_GGUF_MOE`: a llama.cpp `qwen3moe` file (Qwen3-30B-A3B, e.g. the official Q4_K_M);
-//! - `RUSTMLX_QWEN35_GGUF`: a llama.cpp `qwen35` file (Qwen3.5-0.8B converted by
-//!   `convert_hf_to_gguf.py`, BF16 or Q8_0), and `RUSTMLX_QWEN35_DIR`: the Hugging Face checkpoint
+//! - `RUSTMLX_GGUF_MOE`: a GGUF reference `qwen3moe` file (Qwen3-30B-A3B, e.g. the official Q4_K_M);
+//! - `RUSTMLX_QWEN35_GGUF`: a GGUF reference `qwen35` file (Qwen3.5-0.8B converted by
+//!   the reference converter, BF16 or Q8_0), and `RUSTMLX_QWEN35_DIR`: the Hugging Face checkpoint
 //!   it was converted from (for the BF16 comparison; `RUSTMLX_GPU_ONLY=1` skips its CPU stream).
 //!
 //! `RUSTMLX_GGUF_MOE=<file> cargo test --release -p rustmlx --test gguf_moe real -- --ignored --nocapture --test-threads=1`
@@ -53,7 +53,7 @@ fn real_moe_gguf_streams_agree_and_answer() {
 }
 
 /// A BF16 `qwen35` file == the Hugging Face checkpoint it was converted from. The only
-/// difference allowed is `A = -exp(A_log)`, which llama.cpp's converter computes with PyTorch's
+/// difference allowed is `A = -exp(A_log)`, which the GGUF reference's converter computes with PyTorch's
 /// exp and stores: the loader takes it as stored, the safetensors path computes it with the
 /// owned exp. With the GGUF's A substituted into the safetensors model the logits are equal
 /// bit for bit; the A values that differ are counted and reported.

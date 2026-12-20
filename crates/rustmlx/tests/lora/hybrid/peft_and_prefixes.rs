@@ -263,7 +263,7 @@ fn config_language_model_prefix_detection() {
 
 /// Non-hybrid ConditionalGeneration models (Qwen3-VL: a nested text_config, decoder under
 /// `model.language_model.`, or `language_model.model.` in an MLX conversion) save PEFT's
-/// `model.language_model.layers.` names (ROADMAP: the VL prefix gap) and reload.
+/// `model.language_model.layers.` names (docs/lora.md: the VL prefix gap) and reload.
 #[test]
 fn vl_models_save_under_the_language_model_prefix() {
     let dev = Device::Cpu;

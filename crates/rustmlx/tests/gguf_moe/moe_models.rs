@@ -70,9 +70,9 @@ pub(crate) fn moe_config(arch: MoeArch, d: usize, norm: bool) -> String {
     )
 }
 
-/// llama.cpp's conversion: 1-D tensors, routers and the shared-expert gate F32; the matrices
+/// The GGUF reference's conversion: 1-D tensors, routers and the shared-expert gate F32; the matrices
 /// in `mat` (BF16/F32), packed experts in `experts` (a float or block-quantised type).
-pub(crate) fn moe_to_gguf(s: &Synth, arch: MoeArch, d: usize, mat: GgmlType, experts: GgmlType, extra_md: &[(&str, Value)], tag: &str) -> PathBuf {
+pub(crate) fn moe_to_gguf(s: &Synth, arch: MoeArch, d: usize, mat: GgmlType, experts: GgmlType, extra_md: &[(&str, Value)], tag: &str) -> TmpPath {
     let name = match arch {
         MoeArch::Qwen3Moe => "qwen3moe",
         MoeArch::Qwen2Moe => "qwen2moe",
@@ -125,7 +125,7 @@ fn check_equal(arch: MoeArch, dt: Dtype, mat: GgmlType, norm: bool, extra: &[(&s
     std::fs::remove_file(&path).ok();
 }
 
-/// Qwen3-MoE in BF16 and F32: routing renormalised (llama.cpp's qwen3moe default when the
+/// Qwen3-MoE in BF16 and F32: routing renormalised (the GGUF reference's qwen3moe default when the
 /// file has no expert_weights_norm key).
 #[test]
 fn qwen3moe_gguf_equals_safetensors() {
@@ -135,7 +135,7 @@ fn qwen3moe_gguf_equals_safetensors() {
     check_equal(MoeArch::Qwen3Moe, Dtype::BF16, GgmlType::BF16, false, &[("expert_weights_norm", Value::Bool(false))], "q3-nonorm");
 }
 
-/// Qwen2-MoE with its shared expert and q/k/v biases (no renormalisation: llama.cpp's
+/// Qwen2-MoE with its shared expert and q/k/v biases (no renormalisation: the GGUF reference's
 /// qwen2moe default).
 #[test]
 fn qwen2moe_gguf_with_shared_expert_equals_safetensors() {

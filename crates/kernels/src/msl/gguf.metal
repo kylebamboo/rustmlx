@@ -13,7 +13,9 @@
 // (docs/FP_CONTRACT.md "Quantised matmul family"). Planes: QS = u32 quant words
 // [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders); META = an F16 d
 // plane [N, K/32] (Q8_0, Q4_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
-// as `reference::gguf::repack` documents.
+// as `reference::gguf::repack` documents. Q4_K, Q5_K and Q6_K are interleaved: one u32 array per row, per
+// super-block the header words (4 / 12 / 21) then the 32 quant words (36 / 44 / 53 words), bound as both QS and META
+// (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md). Q4_K's words are the file's own bytes (`GgufFormat::verbatim`).
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
 // holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
@@ -34,6 +36,13 @@ struct RxGgufAB {
     float a, b;
 };
 
+// Q4_K: (d * sc, dmin * m, sh): sh = 0 for the low nibbles (elements 0..31 of a 64-element chunk), 4 for
+// the high ones (32..63): both live in the same file bytes
+struct RxGgufABS {
+    float a, b;
+    uint sh;
+};
+
 struct RxGgufQ8_0 {
     static constant constexpr uint PER = 4;
     typedef RxGgufAB Meta;
@@ -49,17 +58,20 @@ struct RxGgufQ8_0 {
     }
 };
 
+// Q4_K quants are the file's own bytes (docs/QUANT_LAYOUT.md): a word holds 4 consecutive elements as the low
+// nibbles of its bytes (elements 32c' + 4w..) and the 4 elements 32 later as the high nibbles, so a word is
+// PER = 4 elements read at the shift `Meta::sh` (a function of k / 32 alone, shared by a 16-element segment).
 struct RxGgufQ4K {
-    static constant constexpr uint PER = 8;
+    static constant constexpr uint PER = 4;
     static inline uint sbyte(uint s0, uint s1, uint s2, uint i) {
         const uint w = i < 4u ? s0 : (i < 8u ? s1 : s2);
         return (w >> (8u * (i & 3u))) & 0xffu;
     }
-    typedef RxGgufAB Meta;
-    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    typedef RxGgufABS Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        const ulong h = ulong(col) * (4u * (K / 256u)) + 4u * (k / 256u);
+        const ulong h = ulong(col) * (36u * (K / 256u)) + 36u * (k / 256u); // interleaved rows: header, then quants
         const uint h0 = M[h], s0 = M[h + 1], s1 = M[h + 2], s2 = M[h + 3];
         const float d = float(as_type<half>(ushort(h0 & 0xffffu)));
         const float dmin = float(as_type<half>(ushort(h0 >> 16)));
@@ -72,11 +84,27 @@ struct RxGgufQ4K {
             sc = (sbyte(s0, s1, s2, j + 4u) & 0xfu) | ((sbyte(s0, s1, s2, j - 4u) >> 6) << 4);
             m = (sbyte(s0, s1, s2, j + 4u) >> 4) | ((sbyte(s0, s1, s2, j) >> 6) << 4);
         }
-        return Meta{d * float(sc), dmin * float(m)};
+        return Meta{d * float(sc), dmin * float(m), 4u * (j & 1u)};
     }
     static inline float deq(uint w, uint e, Meta m) {
-        const float q = float((w >> (4u * e)) & 0xfu); // exact
+        const float q = float((w >> (8u * e + m.sh)) & 0xfu); // exact
         return m.a * q - m.b;
+    }
+};
+
+// Index in the QS array of the word holding element k of row `col` (k % PER == 0). The QS and META
+// planes of a format are separate arrays [N, K / PER] and [N, ..], except Q4_K, whose rows are
+// interleaved (per 256-element super-block: the 4 header words read through META, then the 32 quant
+// words) in one array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
+template <typename F>
+struct RxQL {
+    static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
+};
+template <>
+struct RxQL<RxGgufQ4K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k % 256u; // the word of elements kb..kb + 3 (kb % 4 == 0): 8 words per 64-element chunk
+        return col * (36u * (K / 256u)) + 36u * (k / 256u) + 4u + (kb / 64u) * 8u + (kb % 32u) / 4u;
     }
 };
 
@@ -91,7 +119,7 @@ struct RxGgufQ6K {
     typedef RxGgufQ6KMeta Meta;
     static inline Meta none() { return Meta{0.0f, 0u}; }
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        const ulong h = ulong(col) * (21u * (K / 256u)) + 21u * (k / 256u);
+        const ulong h = ulong(col) * (53u * (K / 256u)) + 53u * (k / 256u); // interleaved rows: header, then quants
         const uint s = (k % 256u) / 16u;
         const float d = float(as_type<half>(ushort(M[h] & 0xffffu)));                   // exact widening
         const float sc = float(as_type<char>(uchar((M[h + 1u + s / 4u] >> (8u * (s % 4u))) & 0xffu))); // exact
@@ -100,13 +128,20 @@ struct RxGgufQ6K {
     // h = the pairs of both words (deq reads bits 0..15 only)
     static inline Meta seg(device const uint* M, uint col, uint k, uint K) {
         Meta m = meta(M, col, k, K);
-        m.h = M[ulong(col) * (21u * (K / 256u)) + 21u * (k / 256u) + 5u + (k % 256u) / 16u];
+        m.h = M[ulong(col) * (53u * (K / 256u)) + 53u * (k / 256u) + 5u + (k % 256u) / 16u];
         return m;
     }
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (16u * j)}; }
     static inline float deq(uint w, uint e, Meta m) {
         const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
         return m.a * float(int(q) - 32); // q - 32 exact
+    }
+};
+
+template <>
+struct RxQL<RxGgufQ6K> {
+    static inline ulong at(ulong col, uint k, uint K) { // 53 words per super-block: 21 header words, then 32 quant words
+        return col * (53u * (K / 256u)) + 53u * (k / 256u) + 21u + (k % 256u) / 8u;
     }
 };
 
@@ -117,7 +152,7 @@ static inline float rx_gg_half(uint w) {
     return float(as_type<half>(ushort(w & 0xffffu)));
 }
 
-// IQ4_NL / IQ4_XS grid (llama.cpp kvalues_iq4nl)
+// IQ4_NL / IQ4_XS grid (GGUF reference kvalues_iq4nl)
 constant char RX_IQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 // a = d (or d * scale), b = m (Q4_1/Q5_1 min, Q2_K/Q5_K dmin * min), h = the word's high bits
@@ -126,17 +161,35 @@ struct RxGgufABH {
     uint h;
 };
 
-// Q4_0 (meta F16 d [N, K/32]): w = R((q - 8) * d)
+// Q4_0 rows are pair-interleaved (docs/QUANT_LAYOUT.md): per two 32-element blocks 9 words, the word of both f16 `d`
+// (block 2p low half) then the 4 quant words of each block; an odd last block takes 5 words (`d`, 4 words). One array
+// bound as both QS and META. Row = 9 * (K / 64) + 5 * (K / 32 % 2) words.
+static inline ulong rx_q40_row(uint K) {
+    return 9ul * (K >> 6) + 5ul * ((K >> 5) & 1u);
+}
+// the word index of block `b`'s `d` word (shared by the pair)
+static inline ulong rx_q40_pair(ulong col, uint k, uint K) {
+    return col * rx_q40_row(K) + 9ul * (k >> 6);
+}
+
+// Q4_0: w = R((q - 8) * d)
 struct RxGgufQ4_0 {
     static constant constexpr uint PER = 8;
     typedef RxGgufAB Meta;
     static inline Meta none() { return Meta{0.0f, 0.0f}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        return RxGgufQ8_0::meta(M, col, k, K);
+        return Meta{rx_gg_half(M[rx_q40_pair(col, k, K)] >> (16u * ((k >> 5) & 1u))), 0.0f}; // exact widening
     }
     static inline float deq(uint w, uint e, Meta m) {
         return float(int((w >> (4u * e)) & 0xfu) - 8) * m.a; // exact
+    }
+};
+
+template <>
+struct RxQL<RxGgufQ4_0> {
+    static inline ulong at(ulong col, uint k, uint K) { // the 4 quant words of block k / 32 follow the pair's `d` word
+        return rx_q40_pair(col, k, K) + 1ul + 4ul * ((k >> 5) & 1u) + ((k & 31u) >> 3);
     }
 };
 
@@ -242,7 +295,7 @@ struct RxGgufQ5K {
     static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
         // the Q4_K header parser over a 12-word stride: same (d * sc, dmin * m)
-        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
+        const ulong b = ulong(col) * (44u * (K / 256u)) + 44u * (k / 256u); // interleaved rows: header + fifth bits, then quants
         const uint h0 = M[b], s0 = M[b + 1u], s1 = M[b + 2u], s2 = M[b + 3u];
         const uint j = (k % 256u) / 32u;
         uint sc, mn;
@@ -258,13 +311,20 @@ struct RxGgufQ5K {
     // h = the fifth bits of both words from bit 0 (deq reads bits 0..7 only)
     static inline Meta seg(device const uint* M, uint col, uint k, uint K) {
         Meta m = meta(M, col, k, K);
-        m.h = M[ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u) + 4u + (k % 256u) / 32u] >> (k & 24u);
+        m.h = M[ulong(col) * (44u * (K / 256u)) + 44u * (k / 256u) + 4u + (k % 256u) / 32u] >> (k & 24u);
         return m;
     }
     static inline Meta word(Meta m, uint j) { return Meta{m.a, m.b, m.h >> (8u * j)}; }
     static inline float deq(uint w, uint e, Meta m) {
         const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> e) & 1u) << 4);
         return m.a * float(q) - m.b; // product exact: the subtract is the rounding
+    }
+};
+
+template <>
+struct RxQL<RxGgufQ5K> {
+    static inline ulong at(ulong col, uint k, uint K) { // 44 words per super-block: 12 header words, then 32 quant words
+        return col * (44u * (K / 256u)) + 44u * (k / 256u) + 12u + (k % 256u) / 8u;
     }
 };
 
@@ -289,7 +349,7 @@ struct RxGgufIQ4XS {
 template <typename T, typename F>
 static inline float rx_gguf_at(device const uint* QS, device const uint* M, uint n, uint k, uint K) {
     const typename F::Meta m = F::meta(M, n, k, K);
-    const uint w = QS[ulong(n) * (K / F::PER) + k / F::PER];
+    const uint w = QS[RxQL<F>::at(n, k - k % F::PER, K)];
     return T::load(T::store(F::deq(w, k % F::PER, m)));
 }
 
@@ -319,7 +379,7 @@ template <typename F>
     if (s >= n_rows * sp_row) return;
     const uint col = s / sp_row, k0 = (s % sp_row) * 16u;
     const typename F::Meta m = F::seg(MT, col, k0, K);
-    const ulong wi = ulong(col) * (K / F::PER) + k0 / F::PER;
+    const ulong wi = RxQL<F>::at(col, k0, K);
     const ulong yo = ulong(col) * K + k0;
     _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
         const uint w = QS[wi + jj];
@@ -359,7 +419,7 @@ struct RxGgufTile {
         const uint col_l = tid % C::BN, sub = tid / C::BN, jj0 = sub * W_SUB;
         const uint col = col0 + col_l;
         const bool ok = sub < GRP && col < n_lim;
-        const ulong wi = ulong(c0 + col) * (K / PER) + k0 / PER + jj0;
+        const ulong wi = RxQL<F>::at(c0 + col, k0 + jj0 * PER, K);
         if (ok) {
             if (W_SUB == 4u) {
                 const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
@@ -435,7 +495,7 @@ struct RxGgufTileT {
         const uint nn = tid / 4u, s = tid % 4u;
         const uint n = n0 + nn, k_seg = col0 + s * 16u;
         const bool ok = tid < 64u && n < n_rows && k_seg < k_cols;
-        const ulong wi = ulong(c0 + n) * (k_cols / PER) + k_seg / PER;
+        const ulong wi = RxQL<F>::at(c0 + n, k_seg, k_cols);
         _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
         if (ok) { m = F::seg(MT, c0 + n, k_seg, k_cols); } else { m = F::none(); }
     }
@@ -483,7 +543,7 @@ struct RxQmvGguf {
     uint K;
     uint c0; // first stored row, as RxGgufTile::c0
     void load(thread uint (&w)[JPL], thread Meta& m, uint col, uint k, bool ok) const thread {
-        const ulong wi = ulong(c0 + col) * (K / PER) + k / PER;
+        const ulong wi = RxQL<F>::at(c0 + col, k, K);
         if (ok) {
             if (JPL == 4u) {
                 const packed_uint4 v = *(device const packed_uint4*)(QS + wi);

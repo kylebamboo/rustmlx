@@ -4,6 +4,9 @@ use super::{Array, AttnMask, Dtype, Prim, invalid, or_panic};
 use crate::layout::{broadcast_shapes, collapse_batch, kv_head_stride};
 use kernels::metal::{Error, Result};
 
+/// Most rows (`B * T`) a fused norm pair takes; more rows (prefill) keep the separate ops.
+pub(crate) const FAST_NORM_PAIR_MAX_ROWS: usize = 16;
+
 /// Top-level execution precision tier (`--exact` / `--t2` vs default fast production inference).
 ///
 /// - [`ExecMode::Fast`] (Tier T1): uses Apple Silicon hardware matrix units (`simdgroup_matrix`
@@ -171,6 +174,46 @@ impl Array {
         let w = self.check_param(weight, "rms_norm weight")?;
         let x = self.try_contiguous()?;
         Array::op(Prim::RmsNorm { eps_bits: eps.to_bits() }, x.dtype(), x.shape().to_vec(), x.device(), vec![x, w])
+    }
+
+    /// Tier T1 fused residual norm pair for decode rows (`ExecMode::Fast`): `self` is the sublayer output
+    /// `yo [.., n]`; returns `(s, h)` with `s = R(x + R(rms_norm(yo, w1)))` and `h = R(rms_norm(s, w2))`, the
+    /// two norms and the add as one dispatch (f32 weights on narrower rows norm in f32 and round once, as
+    /// `RmsNorm::forward` does). The sums of squares use a 1024-thread tree, not the exact tier's 256-thread
+    /// one, so values may differ from the unfused chain in the last place. The fused op is built for at most
+    /// `FAST_NORM_PAIR_MAX_ROWS` (16) rows, on the GPU, when the device runs 1024-thread groups; anything else
+    /// composes the separate ops (same shapes, same dtypes, the exact tier's norm).
+    pub fn try_fast_norm_add_norm(&self, w1: &Array, x: &Array, w2: &Array, eps1: f32, eps2: f32) -> Result<(Array, Array)> {
+        self.require_float("fast_norm_add_norm")?;
+        let n = self.shape().last().copied().unwrap_or(0);
+        let ok = n > 0
+            && x.shape() == self.shape()
+            && [w1, w2].iter().all(|w| w.shape() == [n] && (w.dtype() == self.dtype() || w.dtype() == Dtype::F32) && w2.dtype() == w1.dtype() && w.device() == self.device())
+            && x.dtype() == self.dtype()
+            && x.device() == self.device()
+            && u32::try_from(self.size()).is_ok();
+        if !ok {
+            return Err(invalid(format!("fast_norm_add_norm: yo {:?} {:?}, x {:?}, weights {:?} {:?}", self.shape(), self.dtype(), x.shape(), w1.shape(), w2.shape())));
+        }
+        if self.device() != crate::Device::Gpu || self.size() / n > FAST_NORM_PAIR_MAX_ROWS || !crate::eval::fast_norm::fast_fusion_caps().1 {
+            let norm = |a: &Array, w: &Array, e: f32| -> Result<Array> {
+                if w.dtype() == a.dtype() { a.try_rms_norm(w, e) } else { a.try_astype(w.dtype())?.try_rms_norm(w, e)?.try_astype(a.dtype()) }
+            };
+            let s = x.try_binary(&norm(self, w1, eps1)?, crate::BinaryOp::Add)?;
+            let h = norm(&s, w2, eps2)?;
+            return Ok((s, h));
+        }
+        let mut shape = vec![2];
+        shape.extend_from_slice(self.shape());
+        let both = Array::op(
+            Prim::FastNormAddNorm { eps1_bits: eps1.to_bits(), eps2_bits: eps2.to_bits() },
+            self.dtype(),
+            shape,
+            self.device(),
+            // dense weights: a broadcast or strided view is materialised, never read as dense
+            vec![self.try_contiguous()?, w1.try_contiguous()?, x.try_contiguous()?, w2.try_contiguous()?],
+        )?;
+        Ok((both.try_slice(0, 0, 1)?.try_reshape(self.shape())?, both.try_slice(0, 1, 2)?.try_reshape(self.shape())?))
     }
 
     /// LayerNorm over the last axis (two-pass variance): `((x - mu) * rsqrt(var + eps)) * w + b`.

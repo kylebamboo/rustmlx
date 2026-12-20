@@ -24,8 +24,8 @@
 //! copy bytes through raw pointers, never hold references into the buffer, and accept only
 //! [`Pod`] types, for which every bit pattern is valid. But the values are unspecified (torn
 //! reads, or the GPU seeing partly written input). Callers must `commit_and_wait` first;
-//! the rustmlx runtime always does. Type-enforced fencing is a roadmap item (docs/ROADMAP.md,
-//! "Zero-copy CPU views").
+//! the rustmlx runtime always does. Type-enforced fencing is an opt-in design note (docs/roadmap-history.md,
+//! Phase 6, "Zero-copy CPU views").
 
 // The FFI boundary: the one crate permitted to use `unsafe` (workspace lint opt-out).
 // Every unsafe block carries a SAFETY comment (enforced by clippy::undocumented_unsafe_blocks).
@@ -100,6 +100,8 @@ pub enum Error {
     Io(String),
     /// Malformed file contents (JSON, safetensors, tokenizer, model config).
     Format(String),
+    /// Stopped on request (SIGINT / SIGTERM with `sys::install_interrupt_handler`).
+    Interrupted,
 }
 
 impl core::fmt::Display for Error {
@@ -120,6 +122,7 @@ impl core::fmt::Display for Error {
             Error::Internal(m) => write!(f, "internal error: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),
             Error::Format(m) => write!(f, "malformed input: {m}"),
+            Error::Interrupted => write!(f, "interrupted"),
         }
     }
 }
@@ -255,18 +258,27 @@ mod command;
 mod compile;
 mod device;
 
-pub use buffer::{HOSTMEM_LIVE, HostMem, ReadOnlyMap};
+pub use buffer::{HOSTMEM_LIVE, HOSTMEM_MAPPED_LIVE, HostMem, ReadOnlyMap};
 pub use compile::{LanguageVersion, MathMode};
 pub use device::{GpuFamily, MTLSize, PipelineArchive, ResourceOptions};
+
+/// The tests' temp-file guard (shared with the other crates' tests).
+#[cfg(test)]
+#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+mod tmp_path;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::sync::atomic::Ordering;
 
+    /// Tests that create HostMem (and so move the global HOSTMEM_LIVE) take this lock.
+    static HOSTMEM_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn file_mapping_and_reading() {
-        let p = std::env::temp_dir().join(format!("rustmlx-metal-{}.bin", std::process::id()));
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::tmp_path::TmpPath::new("rustmlx-metal", "map.bin");
         let data: Vec<u8> = (0..PAGE_SIZE + 5).map(|i| (i % 251) as u8).collect();
         std::fs::write(&p, &data).unwrap();
         let mut f = std::fs::File::open(&p).unwrap();
@@ -286,7 +298,69 @@ mod tests {
         drop((buf, r));
         assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live);
         assert!(HostMem::map_file(&std::fs::File::create(&p).unwrap()).is_err(), "empty file");
-        std::fs::remove_file(&p).ok();
+    }
+
+    /// Review item: `HostMem::zeroed` came from the global allocator, whose free cache kept
+    /// freed large blocks dirty (about 0.8 GB of a GGUF load's freed weight buffers stayed in
+    /// the footprint, owned by no live allocation). It must be anonymous memory that malloc
+    /// does not own, so freeing it (directly or through Metal's deallocator) unmaps it.
+    #[test]
+    fn zeroed_host_memory_is_not_malloc_owned() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" {
+            fn malloc_size(ptr: *const core::ffi::c_void) -> usize;
+        }
+        for bytes in [1, PAGE_SIZE + 1, 64 << 20] {
+            let mut m = HostMem::zeroed(bytes).unwrap();
+            assert!(m.as_slice::<u8>().iter().all(|&b| b == 0), "zero-filled");
+            let last = m.len() - 1;
+            m.as_mut_slice::<u8>()[last] = 7;
+            // SAFETY: `malloc_size` accepts any pointer and returns 0 for one malloc does not own.
+            let owned = unsafe { malloc_size(m.as_slice::<u8>().as_ptr().cast()) };
+            assert_eq!(owned, 0, "{bytes} B: HostMem::zeroed memory is owned by malloc");
+            let live = HOSTMEM_LIVE.load(Ordering::SeqCst);
+            if bytes > 1 {
+                let dev = Device::system_default().unwrap();
+                let buf = dev.new_buffer_no_copy(m).unwrap();
+                assert_eq!(buf.to_vec::<u8>(buf.len() - 1, 1).unwrap(), [7]);
+                drop(buf); // unmapped by the deallocator block
+            } else {
+                drop(m);
+            }
+            assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live - 1, "released");
+        }
+    }
+
+    /// Review fix: on a VM page smaller than PAGE_SIZE (4 KiB: Intel Mac, Rosetta) the kernel's
+    /// anonymous mapping is only page-aligned, and `zeroed` returned Unsupported about 3 times in
+    /// 4 (breaking `read_file` and GGUF repacking there). That path over-maps and trims instead:
+    /// forced here at 4x and 1x PAGE_SIZE, it must give aligned, zeroed, writable memory that
+    /// Metal can wrap and that is released (by the deallocator, and by a plain drop).
+    #[test]
+    fn over_mapped_host_memory_is_aligned_zeroed_and_releasable() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Device::system_default().unwrap();
+        for (bytes, align) in [(1, 4 * PAGE_SIZE), (3 * PAGE_SIZE + 5, 4 * PAGE_SIZE), (8 << 20, 4 * PAGE_SIZE), (PAGE_SIZE, PAGE_SIZE)] {
+            for to_metal in [false, true] {
+                let live = HOSTMEM_LIVE.load(Ordering::SeqCst);
+                let mut m = HostMem::zeroed_over_mapped(bytes, align).unwrap();
+                let start = m.as_slice::<u8>().as_ptr() as usize;
+                assert_eq!(start % align, 0, "{bytes} B at {align}: start {start:#x} not aligned");
+                assert_eq!(m.len(), bytes.div_ceil(PAGE_SIZE) * PAGE_SIZE);
+                assert!(m.as_slice::<u8>().iter().all(|&b| b == 0), "zero-filled");
+                let last = m.len() - 1;
+                m.as_mut_slice::<u8>()[0] = 3;
+                m.as_mut_slice::<u8>()[last] = 7;
+                if to_metal {
+                    let buf = dev.new_buffer_no_copy(m).unwrap();
+                    assert_eq!(buf.to_vec::<u8>(last, 1).unwrap(), [7]);
+                    drop(buf);
+                } else {
+                    drop(m);
+                }
+                assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live, "released");
+            }
+        }
     }
 
     /// Permanent regression guard: dropping an open encoder must not abort the process

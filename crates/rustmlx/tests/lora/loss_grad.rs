@@ -174,15 +174,9 @@ fn zero_b_gradients() {
         // the frozen weights of layer 0's q projection as extra primals
         let frozen: Vec<Array> = match &m.layers[0].attn().unwrap().qkv {
             Projections::Fused { layer: Linear::Quantized { wq, scales, biases, .. }, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
-            Projections::Fused { layer: Linear::Gguf { w, .. }, .. } => {
-                let (a, b) = w.planes();
-                vec![a.clone(), b.clone()]
-            }
+            Projections::Fused { layer: Linear::Gguf { w, .. }, .. } => w.distinct_planes().into_iter().cloned().collect(),
             Projections::Separate(ls) => match &ls[0] {
-                Linear::Gguf { w, .. } => {
-                    let (a, b) = w.planes();
-                    vec![a.clone(), b.clone()]
-                }
+                Linear::Gguf { w, .. } => w.distinct_planes().into_iter().cloned().collect(),
                 _ => panic!(),
             },
             Projections::Fused { layer: Linear::Dense { .. }, .. } | Projections::Grouped { .. } => vec![],

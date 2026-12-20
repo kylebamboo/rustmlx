@@ -5,6 +5,10 @@
 //! `"gemma4"` SPM-BPE tokenizer + `<0xXX>` fallback, native QLoRA (`GPU == CPU`, chunked == unchunked
 //! loss, PEFT round-trip), mutation checks, and fail-closed refusals (`docs/FP_CONTRACT_GEMMA4.md`).
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 mod batch_decode;
 
 use rustmlx::finetune::{FullTrainConfig, FullTrainer};
@@ -95,8 +99,7 @@ fn gelu_tanh_and_geglu_gpu_eq_cpu_eq_reference() {
 
 #[test]
 fn gemma4_spm_bpe_tokenizer_merges_newlines_and_byte_fallback() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_g4_tok_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_g4", "tok");
     let path = tmp.join("tok.gguf");
 
     let mut toks = vec![
@@ -179,8 +182,6 @@ fn gemma4_spm_bpe_tokenizer_merges_newlines_and_byte_fallback() {
 
     let decoded = tok.decode(&ids, true).unwrap();
     assert_eq!(decoded, "Hello world\n\n🦀</s>");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[derive(Clone)]
@@ -373,12 +374,32 @@ pub(crate) fn write_synth_gemma4_gguf(path: &Path, o: &SynthGemma4Opts) {
     w.finish().unwrap();
 }
 
+mod flash;
+mod fusion;
+mod growth;
+mod imatrix;
 mod parity;
+mod vision;
+
+/// The Gemma 4 loader releases each block-quantised tensor's file pages once it is repacked.
+#[test]
+fn gemma4_load_releases_quantised_file_pages() {
+    let tmp = TmpPath::dir("rustmlx_gemma4", "release");
+    let path = tmp.join("g4_q8.gguf");
+    write_synth_gemma4_gguf(&path, &SynthGemma4Opts::default());
+    for dev in [Device::Cpu, Device::Gpu] {
+        let g = Gguf::open(&path, dev).unwrap();
+        assert_eq!(g.released_bytes(), 0);
+        let _m = g.load_model().unwrap();
+        let quantised: usize = g.tensors().iter().filter(|t| t.ty.dtype().is_none()).map(|t| t.nbytes).sum();
+        assert!(quantised > 0);
+        assert_eq!(g.released_bytes(), quantised, "{dev:?}");
+    }
+}
 
 #[test]
 fn gemma4_qlora_gpu_eq_cpu_chunked_loss_and_peft_roundtrip() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_gemma4_lora_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_gemma4", "lora");
     let q8_path = tmp.join("g4_q8.gguf");
     write_synth_gemma4_gguf(&q8_path, &SynthGemma4Opts::default());
 
@@ -438,14 +459,11 @@ fn gemma4_qlora_gpu_eq_cpu_chunked_loss_and_peft_roundtrip() {
     LoraAdapter::load_into(&ad_dir, &mut m_reload).unwrap();
     let reload_log = m_reload.logits_from_hidden(&m_reload.hidden_states(&tokens).unwrap()).unwrap().to_vec().unwrap();
     assert_eq!(bits(&reload_log), bits(&trained_log), "PEFT reload logits != trained logits");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn gemma4_fail_closed_and_residual_tapping() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_gemma4_fc_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_gemma4", "fc");
 
     for (tag, bad) in [
         ("skv", SynthGemma4Opts { shared_kv_layers: 2, ..Default::default() }),
@@ -468,8 +486,19 @@ fn gemma4_fail_closed_and_residual_tapping() {
     let ad = LoraAdapter::new(&mg, LoraConfig::default()).unwrap();
     assert!(matches!(ad.merge_into(&mut mg, None), Err(Error::Unsupported(_))));
     assert!(matches!(LoraAdapter::new(&mg, LoraConfig { modules_to_save: vec!["input_layernorm".into()], ..LoraConfig::default() }), Err(Error::Unsupported(_))));
+    // MoE expert / shared-expert targets get a Gemma 4-specific refusal (not "matches no projection")
+    for spec in ["experts", "attn+experts", "shared-expert", "attn+shared-expert", "experts+shared-expert", "switch_mlp.down_proj", "mlp.experts.0.down_proj"] {
+        let cfg = LoraConfig { target_modules: LoraConfig::parse_targets(spec).unwrap(), ..LoraConfig::default() };
+        match LoraAdapter::new(&mg, cfg) {
+            Err(Error::Unsupported(msg)) => assert!(msg.contains("Gemma 4"), "{spec}: {msg}"),
+            Err(e) => panic!("{spec}: expected Unsupported, got {e}"),
+            Ok(_) => panic!("{spec}: expert targets were accepted on Gemma 4"),
+        }
+    }
+    let ia3 = rustmlx::lora::Ia3Config { target_modules: LoraConfig::parse_targets("attn+experts").unwrap(), feedforward_modules: vec![], ..Default::default() };
+    assert!(matches!(LoraAdapter::new_ia3(&mg, ia3), Err(Error::Unsupported(m)) if m.contains("Gemma 4")));
     assert!(matches!(FullTrainer::new(&mg, FullTrainConfig::default()), Err(Error::Unsupported(_))));
-    assert!(matches!(ImatrixCollector::new(&mg, &CollectOptions::default()), Err(Error::Unsupported(_))));
+    assert!(ImatrixCollector::new(&mg, &CollectOptions::default()).is_ok(), "Gemma 4 imatrix collection (gemma4/imatrix.rs)");
 
     let toks = [3u32, 11, 24, 37];
     let tg = mg.hidden_states_at(&toks, &[0, 2]).unwrap();
@@ -477,6 +506,4 @@ fn gemma4_fail_closed_and_residual_tapping() {
     for (ag, ac) in tg.iter().zip(&tc) {
         assert_eq!(bits(&ag.to_vec().unwrap()), bits(&ac.to_vec().unwrap()));
     }
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }

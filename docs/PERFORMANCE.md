@@ -2,6 +2,8 @@
 
 Extracted from [ROADMAP.md](ROADMAP.md) per [FILE_SIZES.md](FILE_SIZES.md) so benchmark logs and A/B kernel measurements live in one dedicated single-read reference.
 
+The rustmlx vs llama.cpp matrix (prefill 512/4096, decode at 64/8k/32k on every local model, MLA decode profile) is in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md).
+
 ---
 
 ### Decode speed (pulled ahead of Phase 5)
@@ -192,7 +194,7 @@ reduction order that our contract excludes) is its fastest default. Ours: `bench
 Before this round ours was 91.5 / 76.2 / 49.1 tok/s (Q8_0 decode at depth 0 / 2048 / 8192) and
 95.6 / 80.1 / 50.9 (Q4_K_M); prefill is unchanged (the GGUF kernels live in `gguf.metal`,
 untouched here). We are 2.3-3x behind llama.cpp's exact-attention decode and about 5x behind its
-prefill, so ROADMAP item 4 ("within about 1.5-2x") is not met yet on GGUF files. The GGUF matvec
+prefill, so ROADMAP item 4 ("within about 1.5-2x"; now met: [roadmap-history.md](roadmap-history.md#from-exact-runtime-to-practical-alternative)) is not met yet on GGUF files. The GGUF matvec
 and tile kernels are the first lever (candidates 2 and 3 below).
 
 **llama.cpp comparison after the GGUF round** (candidates 2, 3 and 11; same files, same
@@ -444,3 +446,70 @@ Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec ==
   bandwidth-bound, est. matvecs 29.7 -> ~21 ms, 9B ~33 tok/s; prefill pays one more accumulator,
   -2 to -7% as for quantised; every dense model's bits change). Not done: the user's decision.
 
+
+### Muse Glimmer 1.5 30B (Q4_K) decode, December 2026
+
+M3 Ultra, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB, 52 layers, 3:1 SWA), `--attn flash`, default
+Fast tier. Measured with `rustmlx bench-decode <file> 64 <context> --attn flash [--timeline|--profile]` on an
+idle GPU (the machine's GPU state drifts by about 5% between sessions: compare only interleaved A/B runs).
+The reference is llama.cpp master (Metal, flash attention on) on the same file, `llama-server` timings.
+
+| Decode, tok/s | 64 tokens | 8k | 32k |
+|---|---|---|---|
+| rustmlx before (d774295, A/B session) | 24.7 | 24.8 | 22.2 (other session) |
+| rustmlx after the T1 short-context decode attention | 26.4 | 24.8 | 22.3 |
+| llama.cpp | 35.1 (16 tokens) | 31.4 (5.6k) | 28.7 (21k) |
+
+Where a 36-40 ms token goes (profile of one step, per-node command buffers, 793 dispatches in 14 command
+buffers, plan cache 100% hits, no gaps between command buffers):
+
+| Class | ms per token | Share | Note |
+|---|---|---|---|
+| Q4_K matvecs (qkv+gate, o, down, lm_head) | 17.2 | 42% | per layer 74 / 38 / 162 us; lm_head 1.39 ms |
+| fused gate/up + SwiGLU | 15.6 | 40% | 297 us per layer, 503 GB/s |
+| decode attention | 3.7 -> 1.3 | 9% -> 3% | 71 us per layer at 64 keys before (T2 flash decode), 17-25 us after |
+| norms, residuals, RoPE, KV write, gate | 5.4 | 14% | about 10 small dispatches per layer |
+| host | about 1 | 2% | 0.2 ms graph build, 0.9 ms from the last GPU end to the wait returning |
+
+Achieved bandwidth per weight read (`examples/bench_muse_decode.rs`, synthetic Q4_K weights cycling through a ring of
+2-40 distinct copies per shape (1.5 GB, so cold weights), 1 s GPU warm-up, min of 200; a cold ring and a single
+repeated weight give the same numbers, the weights are far larger than the system cache):
+qkv 439 GB/s, o 400, gate/up 510, down 461, lm_head 544. The same shapes in llama.cpp's
+`kernel_mul_mv_q4_K_f32` (a small ggml program over its built libraries, 40 distinct weights per shape, concurrency
+off): qkv 553, o 472, gate+up 671, down 609, lm_head 711 GB/s, so its matvecs take 23.8 ms of the 28.5 ms token
+against our 31.6 ms of 36-40: the whole 33 tok/s gap is the matvecs (6-8 ms) plus small dispatches (about 2 ms).
+
+Findings (checked, not guessed):
+- The head path is lean: one `t1_gguf_mm` of 1.39 ms for the 202048 x 6656 head (no dequantised copy), the softcap is
+  one fused elementwise node (11 us), one argmax, one 4-byte readback; the embedding gathers and dequantises one row.
+- The T1 decode attention was gated on 256 visible keys; under that the T2 flash decode ran at 46-77 us per call.
+  Lifting the gate (T1, not 0-ULP) saved 2.5 ms per token at 64 tokens of context; at 8k and 32k nothing changes
+  (every layer already took it).
+- The matvec shortfall is the weight layout, not the arithmetic. A Q4_K kernel rewritten with llama.cpp's access
+  pattern (one 16-byte QS load and one scale/min pair per lane, nibbles to floats by byte, `d*sc*sum(q*x) - dmin*m*sum(x)`)
+  runs exactly as fast as the current one on the repacked planes (73.8 / 38.4 / 161.8 us for qkv / o / down; 1264 us
+  for lm_head, -9%). With the QS words and the 16-byte superblock header adjacent in one array (144-byte
+  blocks as in the file) the same kernel is 15-20% faster at equal bytes (qkv 70 -> 63 us, o 36 -> 29.5, down 137 -> 120,
+  lm_head 1142 -> 993 us on 7/8 of the rows), and loading the header plane through threadgroup memory recovers about
+  half of that (down 162 -> 143, lm_head 1300 -> 1195). Removing the header loads altogether speeds lm_head by 24% for
+  11% fewer bytes: the second stream per row (two address streams per output row, headers in 16-byte pieces) is what
+  costs bandwidth. A weight relayout for Q4_K was the next lever; it is done (interleaved rows,
+  36.7 -> 33.5 ms GPU per token; Q5_K and Q6_K followed, +47 to +75% and +12 to +32% matvec GB/s): [QUANT_LAYOUT.md](QUANT_LAYOUT.md). Caveat on the prototype figures above: the
+  "7/8 of the rows" runs re-read one cached row, so they overstated the gain; the real kernel gains 10 to 18 %.
+- Tried and discarded (slower or equal): 4 to 16 rows per simdgroup, 1 to 8 simdgroups per threadgroup, one-iteration
+  weight prefetch (register spills: down 162 -> 253 us), header words shuffled between lanes (down 162 -> 190), a
+  grouped-query decode kernel with one simdgroup per 4 query heads (the cache is read 4x not 16x, but at 2048 keys
+  107 us against 39 us: the serial per-key chain of 16 keys per split costs more than the saved loads).
+- Decode-path numerics of the T1 short-context attention (`examples/decode_logits.rs`, real file, 300 teacher-forced
+  single-token decode steps over 16 to 316 keys, full-vocabulary KL of the new build against d774295): top-1 equal
+  on 299 of 300 steps, mean KL 9.1e-6 (7.0e-6 over the first 150 steps, which are the ones below 256 keys; the later
+  ones carry the earlier cache rows), max 3.1e-4. The same comparison of d774295 against itself is exactly 0 (the Fast
+  tier is deterministic), so the whole difference comes from the kernel change.
+- Speculation (n-gram, `--draft`) was not run in this round.
+
+The fused norm pairs and the attention-gate fold of Muse decode (36.7 -> 31.1 ms with the Q4_K layout) are in
+[MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
+
+## More notes
+
+Memory (Q4_K weights used in place), gpt-oss prefill measurement notes and the GLM-4.7-Flash MLA decode work: [PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md).

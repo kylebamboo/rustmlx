@@ -8,6 +8,7 @@
 #[path = "../support/moe_synth.rs"]
 pub(crate) mod moe_synth;
 
+use moe_synth::TmpPath;
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::lora::{
@@ -15,7 +16,7 @@ use rustmlx::lora::{
 };
 use rustmlx::nn::{Linear, LlamaModel, Projections};
 use rustmlx::{Array, BinaryOp, Device, Error, safetensors};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const V: usize = 64;
@@ -29,12 +30,9 @@ pub(crate) const TOKENS: [u32; 12] = [3, 17, 63, 0, 42, 11, 7, 51, 1, 29, 8, 19]
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn tmp_dir(tag: &str) -> PathBuf {
+pub(crate) fn tmp_dir(tag: &str) -> TmpPath {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!("rustmlx-lora-merge-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    TmpPath::dir("rustmlx-lora-merge", &format!("{tag}-{n}"))
 }
 
 pub(crate) fn bits(a: &Array) -> Vec<u32> {

@@ -448,7 +448,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         // Compile each declared property into its `"key" ws ":" ws <value_rule>` nonterminal in
-        // deterministic schema declaration order (matching `llama.cpp` JSON-Schema->GBNF ordering,
+        // deterministic schema declaration order (matching GGUF reference JSON-Schema->GBNF ordering,
         // maximizing Rank 8 forced-token batched fast-forward across fixed JSON object keys!).
         let mut prop_specs: Vec<(String, bool)> = Vec::with_capacity(entries.len());
         for (k, prop_schema) in entries {

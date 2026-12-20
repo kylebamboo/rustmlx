@@ -9,13 +9,17 @@
 //! - QLoRA training step over `IQ3_S` / `IQ3_XXS` fused `qkv_proj` + `gate_up_proj`,
 //! - Fail-closed validation of malformed or unsupported configs and weight layouts.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::gguf::{Arch, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask};
 use rustmlx::nn::LlamaModel;
 use rustmlx::{Array, Device, Dtype, Error, json, quantize, safetensors};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 struct Rng(u64);
 impl Rng {
@@ -37,14 +41,11 @@ fn bits(a: &Array) -> Vec<u32> {
     a.to_bits().unwrap()
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-mixtral-phi4-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn temp_dir(tag: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-mixtral-phi4", tag)
 }
 
-/// Permute HF split-half Q/K rows `[heads * hd, cols]` into llama.cpp's interleaved `llama` GGUF order.
+/// Permute HF split-half Q/K rows `[heads * hd, cols]` into the GGUF reference's interleaved `llama` GGUF order.
 fn permute_llama_qk(v: &[f32], heads: usize, hd: usize, cols: usize) -> Vec<f32> {
     let half = hd / 2;
     let mut out = vec![0.0f32; v.len()];
@@ -227,7 +228,7 @@ fn mixtral_safetensors_layouts_and_gguf_variants_are_bit_exact() {
         }
     }
 
-    let save_st = |tag: &str, entries: &[(String, Array)], cfg: &str| -> PathBuf {
+    let save_st = |tag: &str, entries: &[(String, Array)], cfg: &str| -> TmpPath {
         let dir = temp_dir(tag);
         std::fs::write(dir.join("config.json"), cfg).unwrap();
         let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -443,7 +444,7 @@ fn phi4_safetensors_gguf_iq3_and_qlora_are_bit_exact() {
         gg_iq3.push(GTensor { name: format!("blk.{i}.ffn_down.weight"), ty: ty_b, dims: vec![I, D], data: fn_b(&mut r, D * (I / 256)) });
     }
 
-    let save_st = |tag: &str, entries: &[(String, Array)], cfg: &str| -> PathBuf {
+    let save_st = |tag: &str, entries: &[(String, Array)], cfg: &str| -> TmpPath {
         let dir = temp_dir(tag);
         std::fs::write(dir.join("config.json"), cfg).unwrap();
         let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();

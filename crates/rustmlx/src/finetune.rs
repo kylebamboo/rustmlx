@@ -1,6 +1,7 @@
 //! Full-parameter dense fine-tuning with f32 master weights and Hugging Face safetensors
 //! checkpoint export (docs/FP_CONTRACT_FULL_FINETUNE.md).
 
+use crate::array::NodeIds;
 use crate::grad::value_and_grad;
 use crate::lora::{Batch, StepStats, batch_loss, batch_nll_sum, loss};
 use crate::nn::LlamaModel;
@@ -126,7 +127,7 @@ struct FullAccum {
     nll_sum: Array,
     targets: usize,
     micro_batches: usize,
-    leaf_ids: Vec<usize>,
+    leaf_ids: NodeIds,
 }
 
 fn scalar_value(a: &Array) -> Result<f32> {
@@ -146,6 +147,7 @@ impl FullTrainer {
     /// Initialise f32 master weights and AdamW state for every trainable dense parameter of `model`,
     /// refusing upfront if estimated peak memory exceeds the budget.
     pub fn new(model: &LlamaModel, config: FullTrainConfig) -> Result<FullTrainer> {
+        model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("full fine-tuning is not supported on --f32-residual models (inference-only)".into()));
         }
@@ -318,7 +320,7 @@ impl FullTrainer {
     /// Add one micro-batch to the pending accumulation (evaluated immediately in f32).
     pub fn accumulate(&mut self, model: &LlamaModel, batch: &Batch) -> Result<()> {
         let leaves = self.check_and_leaves(model)?;
-        let ids: Vec<usize> = leaves.iter().map(|a| a.ptr_id() as usize).collect();
+        let ids = NodeIds::of(&leaves);
         if let Some(a) = &self.accum {
             if a.leaf_ids != ids {
                 return Err(Error::InvalidArgument("model weights changed during accumulation".into()));
@@ -365,7 +367,7 @@ impl FullTrainer {
     /// Finish a pending accumulation with one AdamW update.
     pub fn apply(&mut self, model: &mut LlamaModel) -> Result<StepStats> {
         let leaves = self.check_and_leaves(model)?;
-        let ids: Vec<usize> = leaves.iter().map(|a| a.ptr_id() as usize).collect();
+        let ids = NodeIds::of(&leaves);
         if self.accum.as_ref().is_some_and(|a| a.leaf_ids != ids) {
             return Err(Error::InvalidArgument("model weights changed during accumulation".into()));
         }

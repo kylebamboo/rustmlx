@@ -17,13 +17,13 @@ mod project;
 mod select;
 mod verify;
 
-pub use lora_export::{Rank1LoraConfig, to_rank1_lora};
+pub use lora_export::{Rank1LoraConfig, check_rank1_lora_supported, to_rank1_lora};
 pub use moe::{
     ExpertScore, ExpertSelection, probe_moe_routing, project_experts_left, score_moe_experts,
     select_experts,
 };
 pub use project::{
-    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, excise_and_export,
+    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, check_excise_export_supported, check_excise_supported, excise_and_export,
     excise_and_export_with_routing, excise_model, excise_model_with_routing, project_bias,
     project_weight_left, project_weight_right,
 };
@@ -93,6 +93,15 @@ pub enum SteerLayers {
     BroadcastBest { num_layers: usize },
     /// Broadcast the single best direction across a half-open contiguous layer window `[start, end)`.
     Window { start: usize, end: usize },
+}
+
+impl SteerLayers {
+    /// [`SteerLayers::BroadcastBest`] over every block `model`'s forward steers
+    /// ([`LlamaModel::steerable_layers`]: DeepSeek2's MLA blocks, whose `model.layers` is empty);
+    /// `Unsupported`, naming the architecture, where steering is refused.
+    pub fn broadcast_all(model: &LlamaModel) -> Result<SteerLayers> {
+        Ok(SteerLayers::BroadcastBest { num_layers: model.steerable_layers()? })
+    }
 }
 
 /// Collection of per-layer extracted refusal directions with safetensors persistence.
@@ -467,6 +476,7 @@ pub fn probe_contrastive(
     if layers.is_empty() {
         return Err(inv("probe_contrastive requires at least one layer"));
     }
+    model.check_tappable()?;
     let n_layers = model.layers.len();
     let mut seen = HashSet::with_capacity(layers.len());
     for &l in layers {

@@ -4,9 +4,12 @@
 use super::canonicalize::{
     anthropic_to_openai_messages, canonicalize_messages, synth_json_messages, tools_to_jinja_value,
 };
-use super::{ChatMessage, EncodedChat, ThoughtProtocol, encode_chat_messages};
+use super::{BRACKET_CLOSE, BRACKET_OPEN, ChatMessage, EncodedChat, ThoughtProtocol, encode_chat_messages_with};
 use crate::json::{self, Json};
-use crate::serve::tools::{ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages};
+use crate::serve::tools::{
+    ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages, merge_system_block, template_mentions_tools,
+    tool_system_block,
+};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::jinja::{ChatTemplate, Value, presets};
 use crate::{Error, Result};
@@ -33,7 +36,7 @@ fn encode_rendered_cached(tok: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
         g.push_back((k, toks));
         return Ok(out);
     }
-    let toks = tok.encode_rendered_chat(rendered)?;
+    let toks = tok.encode_rendered_chat(&crate::vision::expand_media_marker(tok, rendered))?;
     if let Ok(mut g) = cache.lock() {
         if g.len() >= RENDER_TOK_CACHE_CAP {
             g.pop_front();
@@ -51,6 +54,21 @@ pub struct ChatRenderConfig {
     pub tool_use_template: Option<ChatTemplate>,
     pub default_kwargs: Vec<(String, Json)>,
     pub is_qwen4: bool,
+    /// Whether `default_template` reads a `tools` variable; when it does not, active tools are
+    /// declared through a polyfilled system prompt instead.
+    pub default_tools_aware: bool,
+    /// Whether `default_template` reads `reasoning_effort` (the Muse Glimmer 1.5 template, which
+    /// accepts only `low` / `medium` / `high` / `xhigh`): the request's controls are mapped onto those.
+    pub default_reads_effort: bool,
+    /// Whether `default_template` is Mistral Small 4's (`reasoning_effort` is `none` or `high` only):
+    /// the request's effort word is mapped onto those.
+    pub default_small4_effort: bool,
+    /// Whether `default_template` is the gpt-oss Harmony template: `reasoning_effort` is mapped
+    /// onto `low` / `medium` / `high` and assistant reasoning moves to the `thinking` field.
+    pub default_harmony: bool,
+    /// Whether `default_template` is a Nemotron-H one: `reasoning_effort` and a request that
+    /// switched thinking off set its `enable_thinking` / `low_effort` / `medium_effort` flags.
+    pub default_nemotron: bool,
 }
 
 impl ChatRenderConfig {
@@ -85,39 +103,54 @@ impl ChatRenderConfig {
                 tool_use_template: None,
                 default_kwargs,
                 is_qwen4,
+                default_tools_aware: false,
+                default_reads_effort: false,
+                default_small4_effort: false,
+                default_harmony: false,
+                default_nemotron: false,
             });
         }
 
-        let compile_src = |raw: &str| -> Result<ChatTemplate> {
+        let compile_src = |raw: &str| -> Result<(ChatTemplate, bool, bool, bool, bool, bool)> {
             let src = if presets::is_jinja_source(raw) {
                 raw
             } else {
                 presets::resolve_preset(raw).ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "unknown chat template preset {raw:?} (expected Jinja source or preset: chatml, qwen3, qwen4, llama3, llama4, gemma, gemma4, deepseek-r1, inkling2, muse, mistral-v3, phi3, phi4, zephyr)"
+                        "unknown chat template preset {raw:?} (expected Jinja source or preset: {})",
+                        presets::preset_names()
                     ))
                 })?
             };
-            ChatTemplate::parse(src)
+            let harmony = src.contains("<|channel|>analysis<|message|>") && src.contains("message.thinking");
+            Ok((ChatTemplate::parse(src)?, template_mentions_tools(src), src.contains("reasoning_effort_map"), super::mistral_effort::is_small4_template(src), harmony, super::nemotron_effort::is_nemotron_template(src)))
         };
 
         if let Some(ov) = template_override.map(str::trim).filter(|s| !s.is_empty()) {
-            let compiled = compile_src(ov)?;
+            let (compiled, aware, effort, small4, harmony, nemotron) = compile_src(ov)?;
             return Ok(Self {
                 use_jinja: true,
                 default_template: Some(compiled),
                 tool_use_template: None,
                 default_kwargs,
                 is_qwen4,
+                default_tools_aware: aware,
+                default_reads_effort: effort,
+                default_small4_effort: small4,
+                default_harmony: harmony,
+                default_nemotron: nemotron,
             });
         }
 
-        let default_template = match tok.chat_template() {
-            Some(raw) => Some(compile_src(raw)?),
-            None => None,
+        let (default_template, default_tools_aware, default_reads_effort, default_small4_effort, default_harmony, default_nemotron) = match tok.chat_template() {
+            Some(raw) => {
+                let (t, aware, effort, small4, harmony, nemotron) = compile_src(raw)?;
+                (Some(t), aware, effort, small4, harmony, nemotron)
+            }
+            None => (None, false, false, false, false, false),
         };
         let tool_use_template = match tok.chat_template_variant("tool_use") {
-            Some(raw) => compile_src(raw).ok(),
+            Some(raw) => compile_src(raw).ok().map(|(t, ..)| t),
             None => None,
         };
 
@@ -127,7 +160,18 @@ impl ChatRenderConfig {
             tool_use_template,
             default_kwargs,
             is_qwen4,
+            default_tools_aware,
+            default_reads_effort,
+            default_small4_effort,
+            default_harmony,
+            default_nemotron,
         })
+    }
+
+    /// Whether active tools must be declared in a polyfilled system prompt: the template chosen
+    /// for tool requests never reads `tools`.
+    fn needs_tool_polyfill(&self) -> bool {
+        self.tool_use_template.is_none() && !self.default_tools_aware
     }
 
     /// Whether Jinja2 rendering is active for this server + tokenizer.
@@ -149,6 +193,13 @@ impl ChatRenderConfig {
         family: ToolFamily,
         disable_thinking: bool,
     ) -> Result<EncodedChat> {
+        let mut enc = self.encode_openai_inner(tok, root, raw_messages, tool_defs, tool_choice, family, disable_thinking)?;
+        enc.history_calls = super::history_call_count(root);
+        Ok(enc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_openai_inner(&self, tok: &Tokenizer, root: &Json, raw_messages: &[ChatMessage], tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool) -> Result<EncodedChat> {
         let active_tools = !tool_defs.is_empty() && *tool_choice != ToolChoice::None;
         let chosen_tmpl = if active_tools {
             self.tool_use_template
@@ -166,13 +217,24 @@ impl ChatRenderConfig {
                 tool_choice,
                 family,
             );
-            return encode_chat_messages(tok, &mutated, self.is_qwen4, disable_thinking);
+            return encode_chat_messages_with(tok, &mutated, self.is_qwen4, disable_thinking, effort_word(root));
         };
 
         let raw_json_msgs = match root.get("messages").and_then(Json::as_array) {
             Some(arr) => arr.to_vec(),
             None => synth_json_messages(raw_messages),
         };
+        if active_tools && self.needs_tool_polyfill() {
+            let (json_msgs, flat) = polyfill_tools(
+                &raw_json_msgs,
+                raw_messages,
+                root.get("messages"),
+                tool_defs,
+                tool_choice,
+                family,
+            );
+            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking);
+        }
         let tools_val = if active_tools {
             Some(tools_to_jinja_value(root.get("tools"), tool_defs))
         } else {
@@ -190,18 +252,28 @@ impl ChatRenderConfig {
     }
 
     /// Encode an Anthropic `/v1/messages` request via Jinja2 when active, or via the built-in
-    /// formatter otherwise.
+    /// formatter otherwise. `history_calls` is the number of tool calls the history holds, as the parser
+    /// numbered them (`parse_anthropic_messages`).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_anthropic_request(
         &self,
         tok: &Tokenizer,
         root: &Json,
         parsed_msgs: &[ChatMessage],
+        extras: &Json,
         tool_defs: &[ToolDef],
         tool_choice: &ToolChoice,
         family: ToolFamily,
         disable_thinking: bool,
+        history_calls: usize,
     ) -> Result<EncodedChat> {
+        let mut enc = self.encode_anthropic_inner(tok, root, parsed_msgs, extras, tool_defs, tool_choice, family, disable_thinking)?;
+        enc.history_calls = history_calls;
+        Ok(enc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_anthropic_inner(&self, tok: &Tokenizer, root: &Json, parsed_msgs: &[ChatMessage], extras: &Json, tool_defs: &[ToolDef], tool_choice: &ToolChoice, family: ToolFamily, disable_thinking: bool) -> Result<EncodedChat> {
         let active_tools = !tool_defs.is_empty() && *tool_choice != ToolChoice::None;
         let chosen_tmpl = if active_tools {
             self.tool_use_template
@@ -214,15 +286,23 @@ impl ChatRenderConfig {
         let Some(tmpl) = chosen_tmpl.filter(|_| self.use_jinja) else {
             let with_tools = apply_tools_to_messages(
                 parsed_msgs,
-                None,
+                Some(extras),
                 if active_tools { tool_defs } else { &[] },
                 tool_choice,
                 family,
             );
-            return encode_chat_messages(tok, &with_tools, self.is_qwen4, disable_thinking);
+            return encode_chat_messages_with(tok, &with_tools, self.is_qwen4, disable_thinking, effort_word(root));
         };
 
         let (json_msgs, flat_msgs) = anthropic_to_openai_messages(root)?;
+        if active_tools && self.needs_tool_polyfill() {
+            let (json_msgs, flat) = if family == ToolFamily::DeepSeek {
+                polyfill_tools(&json_msgs, &flat_msgs, None, tool_defs, tool_choice, family)
+            } else {
+                polyfill_tools(&[], parsed_msgs, Some(extras), tool_defs, tool_choice, family)
+            };
+            return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking);
+        }
         let tools_val = if active_tools {
             Some(tools_to_jinja_value(None, tool_defs))
         } else {
@@ -250,14 +330,24 @@ impl ChatRenderConfig {
         req_root: Option<&Json>,
         disable_thinking: bool,
     ) -> Result<EncodedChat> {
-        let (canon_parsed, had_arg_strings) = canonicalize_messages(raw_json_msgs, true);
-        let base_ctx = self.build_base_context(tok, tools_val, req_root, disable_thinking)?;
+        // the Harmony conventions belong to the Harmony template itself, not to a per-tool-use variant
+        let harmony = self.default_harmony && self.default_template.as_ref().is_some_and(|d| std::ptr::eq(d, tmpl));
+        let nemotron = self.default_nemotron && self.default_template.as_ref().is_some_and(|d| std::ptr::eq(d, tmpl));
+        let canon = |parse_args: bool| {
+            let (mut msgs, had_strings) = canonicalize_messages(raw_json_msgs, parse_args);
+            if harmony {
+                super::harmony_effort::fix_messages(&mut msgs);
+            }
+            (msgs, had_strings)
+        };
+        let (canon_parsed, had_arg_strings) = canon(true);
+        let base_ctx = self.build_base_context(tok, tools_val, req_root, disable_thinking, harmony, nemotron)?;
 
         let (mut rendered, used_parse_args) =
             match render_with_msgs(tmpl, &base_ctx, &canon_parsed, true) {
                 Ok(s) => (s, true),
                 Err(first_err) if had_arg_strings => {
-                    let (canon_raw, _) = canonicalize_messages(raw_json_msgs, false);
+                    let (canon_raw, _) = canon(false);
                     match render_with_msgs(tmpl, &base_ctx, &canon_raw, true) {
                         Ok(s) => (s, false),
                         Err(_) => return Err(first_err),
@@ -290,7 +380,7 @@ impl ChatRenderConfig {
         let canon_for_prefixes = if used_parse_args {
             canon_parsed
         } else {
-            canonicalize_messages(raw_json_msgs, false).0
+            canon(false).0
         };
 
         let leading_sys = flat_msgs
@@ -341,12 +431,13 @@ impl ChatRenderConfig {
             }
         }
 
-        let protocol = detect_rendered_protocol(tok, &rendered, disable_thinking);
+        let protocol = detect_rendered_protocol(tok, &rendered, disable_thinking, tmpl.mentions_bracket_think());
         Ok(EncodedChat {
             tokens,
             protocol,
             system_prefix_len,
             cache_control_prefix_len,
+            history_calls: 0,
         })
     }
 
@@ -356,6 +447,8 @@ impl ChatRenderConfig {
         tools_val: Option<Value>,
         req_root: Option<&Json>,
         disable_thinking: bool,
+        harmony: bool,
+        nemotron: bool,
     ) -> Result<HashMap<String, Value>> {
         let mut ctx = HashMap::new();
         let meta = tok.chat_meta();
@@ -430,6 +523,18 @@ impl ChatRenderConfig {
                 ctx.insert("reasoning_strength".into(), Value::Str(eff.to_string()));
             }
         }
+        if is_muse_atem && self.default_reads_effort {
+            super::muse_effort::normalize(&mut ctx, disable_thinking);
+        }
+        if self.default_small4_effort {
+            super::mistral_effort::normalize(&mut ctx);
+        }
+        if harmony {
+            super::harmony_effort::normalize(&mut ctx, disable_thinking);
+        }
+        if nemotron {
+            super::nemotron_effort::normalize(&mut ctx, disable_thinking);
+        }
         if disable_thinking
             && !ctx.contains_key("enable_thinking")
             && !ctx.contains_key("reasoning_effort")
@@ -468,9 +573,58 @@ pub fn encode_cli_chat_prompt(
         ("role".into(), Value::Str("user".into())),
         ("content".into(), Value::Str(user_prompt.to_string())),
     ]));
-    let base_ctx = cfg.build_base_context(tok, None, None, false)?;
+    let base_ctx = cfg.build_base_context(tok, None, None, false, cfg.default_harmony, cfg.default_nemotron)?;
     let rendered = render_with_msgs(tmpl, &base_ctx, &msgs, true)?;
-    Ok(Some(tok.encode_rendered_chat(&rendered)?))
+    Ok(Some(tok.encode_rendered_chat(&crate::vision::expand_media_marker(tok, &rendered))?))
+}
+
+/// Declare tools for a template that never reads `tools`. DeepSeek templates render native
+/// tool history themselves, so only the declaration block is merged into the system message;
+/// any other template gets the whole conversation rewritten by `apply_tools_to_messages`.
+/// Returns the `(Jinja messages, flat messages)` pair to render.
+fn polyfill_tools(
+    json_msgs: &[Json],
+    flat_msgs: &[ChatMessage],
+    raw_messages_json: Option<&Json>,
+    tools: &[ToolDef],
+    choice: &ToolChoice,
+    family: ToolFamily,
+) -> (Vec<Json>, Vec<ChatMessage>) {
+    if family != ToolFamily::DeepSeek {
+        let mutated = apply_tools_to_messages(flat_msgs, raw_messages_json, tools, choice, family);
+        return (synth_json_messages(&mutated), mutated);
+    }
+    let Some(block) = tool_system_block(tools, choice, family) else {
+        return (json_msgs.to_vec(), flat_msgs.to_vec());
+    };
+    let mut flat = flat_msgs.to_vec();
+    merge_system_block(&mut flat, &block);
+    let mut json = json_msgs.to_vec();
+    let sys = json.iter_mut().find(|m| m.get("role").and_then(Json::as_str) == Some("system"));
+    match sys {
+        Some(Json::Object(fields)) => match fields.iter_mut().find(|(k, _)| k == "content") {
+            Some((_, Json::String(c))) => {
+                if !c.is_empty() {
+                    c.push_str("\n\n");
+                }
+                c.push_str(&block);
+            }
+            Some((_, Json::Array(parts))) => parts.push(Json::Object(vec![
+                ("type".into(), Json::String("text".into())),
+                ("text".into(), Json::String(format!("\n\n{block}"))),
+            ])),
+            Some((_, slot)) => *slot = Json::String(block),
+            None => fields.push(("content".into(), Json::String(block))),
+        },
+        _ => json.insert(
+            0,
+            Json::Object(vec![
+                ("role".into(), Json::String("system".into())),
+                ("content".into(), Json::String(block)),
+            ]),
+        ),
+    }
+    (json, flat)
 }
 
 fn render_with_msgs(
@@ -503,11 +657,35 @@ fn replace_msg_content(msg: &Value, new_content: &str) -> Value {
     Value::Map(entries)
 }
 
+/// The request's `reasoning_effort` word (a top-level field or a template kwarg).
+fn effort_word(root: &Json) -> Option<&str> {
+    root.get("reasoning_effort").or_else(|| root.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort"))).and_then(Json::as_str)
+}
+
+/// gpt-oss Harmony framing, when the vocabulary has its message tokens.
+pub fn harmony_protocol(tok: &Tokenizer) -> Option<ThoughtProtocol> {
+    let id = |t: &str| tok.token_to_id(t);
+    tok.token_to_id("<|return|>")?;
+    tok.token_to_id("<|call|>")?;
+    Some(ThoughtProtocol::Harmony {
+        start_id: id("<|start|>")?,
+        channel_id: id("<|channel|>")?,
+        message_id: id("<|message|>")?,
+        end_id: id("<|end|>")?,
+        constrain_id: id("<|constrain|>")?,
+        drop_reasoning: false,
+    })
+}
+
 fn detect_rendered_protocol(
     tok: &Tokenizer,
     rendered: &str,
     disable_thinking: bool,
+    template_has_bracket_think: bool,
 ) -> ThoughtProtocol {
+    if let Some(ThoughtProtocol::Harmony { start_id, channel_id, message_id, end_id, constrain_id, .. }) = harmony_protocol(tok) {
+        return ThoughtProtocol::Harmony { start_id, channel_id, message_id, end_id, constrain_id, drop_reasoning: disable_thinking };
+    }
     if tok.token_to_id("<|start|>").is_some()
         && let (Some(msg_id), Some(eot_id)) =
             (tok.token_to_id("<|message|>"), tok.token_to_id("<|eot|>"))
@@ -544,6 +722,21 @@ fn detect_rendered_protocol(
     }
 
     let trimmed = rendered.trim_end_matches([' ', '\t', '\r', '\n']);
+    if let Some(protocol) = bracket_think_protocol(tok, template_has_bracket_think, rendered) {
+        return protocol;
+    }
     let prefilled_open = trimmed.ends_with("<think>") && !trimmed.ends_with("</think>");
     ThoughtProtocol::XmlThink { prefilled_open }
+}
+
+/// The Mistral `[THINK]` protocol, when the vocabulary has both tags and the chat template
+/// actually uses them (its source spells `[THINK]`, or the rendered prompt ends with one).
+/// Models that share the vocabulary but do not think (Devstral, Small 3.2) and templates that
+/// prefill `<think>` stay on the `<think>` checks.
+pub fn bracket_think_protocol(tok: &Tokenizer, template_has_bracket_think: bool, rendered: &str) -> Option<ThoughtProtocol> {
+    if tok.token_to_id(BRACKET_OPEN).is_none() || tok.token_to_id(BRACKET_CLOSE).is_none() {
+        return None;
+    }
+    let prefilled_open = rendered.trim_end().ends_with(BRACKET_OPEN);
+    (template_has_bracket_think || prefilled_open).then_some(ThoughtProtocol::BracketThink { prefilled_open })
 }

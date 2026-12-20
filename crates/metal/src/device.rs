@@ -109,7 +109,7 @@ impl Device {
             return Err(Error::InvalidArgument(format!("buffer length {len} exceeds device max_buffer_length ({max})")));
         }
         let dealloc = match mem.kind {
-            MemKind::Heap => &block::HOSTMEM_DEALLOC,
+            MemKind::Anon => &block::HOSTMEM_UNMAP_ANON,
             MemKind::Mapped => &block::HOSTMEM_UNMAP,
         };
         // SAFETY: live MTLDevice. `ptr` is PAGE_SIZE-aligned and `len` a multiple of PAGE_SIZE

@@ -58,7 +58,7 @@ impl Array {
             crate::flash::kv_supported(layout.window != 0, quant)?;
         }
         let (qs, ks) = (q.shape(), k.shape());
-        let max_d = if flash { 256 } else { 512 };
+        let max_d = 512; // the exact KV kernels and flash (`flash::MAX_D`) alike
         let shapes = q.ndim() == 4 && k.ndim() == 4 && ks == v.shape() && qs[0] == ks[0] && ks[1] > 0 && qs[1] % ks[1] == 0 && qs[3] <= max_d && qs[3] > 0;
         if !shapes || q.device() != k.device() || q.device() != v.device() || k.dtype() != v.dtype() || !scale.is_finite() {
             return Err(invalid(format!("kv_attention: q {qs:?}, k {ks:?}, v {:?}: need [B, H, Tq, D] and two equal [B, Hkv, rows, E], H % Hkv == 0, 0 < D <= {max_d}", v.shape())));

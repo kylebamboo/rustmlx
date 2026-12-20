@@ -26,7 +26,7 @@ struct DpoAccum {
     wins: usize,
     pairs: usize,
     micro_batches: usize,
-    params: Vec<usize>,
+    params: crate::array::NodeIds,
 }
 
 /// AdamW preference trainer supporting single-pair (`step_pair`), batched (`step_batch`), and

@@ -82,10 +82,12 @@ impl LoraAdapter {
     /// uniform in (-1/sqrt(in), 1/sqrt(in)) from `Key::new(seed).fold_in(layer).fold_in(m)`.
     /// The model's logits are unchanged until B moves. Evaluated on the model's device.
     pub fn new(model: &LlamaModel, config: LoraConfig) -> Result<LoraAdapter> {
+        model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
         }
         let c = &model.config;
+        super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let dev = model.device;
         let key = Key::new(config.seed);
@@ -232,11 +234,17 @@ impl LoraAdapter {
 
     /// Per-parameter LoRA+ learning-rate multipliers matching [`LoraAdapter::params`] order
     /// (`docs/FP_CONTRACT_DORA.md` §1): `loraplus_lr_ratio` on every `lora_B`, `1.0` on `lora_A`,
-    /// DoRA `lora_magnitude_vector` (`m`), IA³ `ia3_l`, and `modules_to_save` masters.
+    /// DoRA `lora_magnitude_vector` (`m`) and `modules_to_save` masters. An IA³ adapter has no
+    /// `lora_B`, so a ratio other than `1.0` is refused rather than ignored.
     pub fn param_lr_mults(&self, loraplus_lr_ratio: f32) -> Result<Vec<f32>> {
         if !(loraplus_lr_ratio.is_normal() && loraplus_lr_ratio > 0.0) {
             return Err(Error::InvalidArgument(format!(
                 "loraplus_lr_ratio {loraplus_lr_ratio} must be a positive normal f32"
+            )));
+        }
+        if self.is_ia3() && loraplus_lr_ratio != 1.0 {
+            return Err(Error::InvalidArgument(format!(
+                "LoRA+ (loraplus_lr_ratio {loraplus_lr_ratio}) needs lora_B matrices: it does not apply to an IA3 adapter"
             )));
         }
         let mut mults = Vec::with_capacity(self.lora_param_count() + self.saved.len());

@@ -1,8 +1,9 @@
 """Zero-dependency Python `ctypes` bindings for `rustmlx` (`librustmlx_capi`).
 
 Exposes Tier-2 bit-exact Metal GPU & CPU reference tensors (`Array`), tokenizers (`Tokenizer`,
-BPE / SentencePiece / WordPiece), causal decoders (`LlamaModel` + `KvCache`), and bidirectional
-encoders (`BertModel`: BERT & `nomic-bert`).
+BPE / SentencePiece / WordPiece), causal decoders (`LlamaModel` + `KvCache`, sampled generation
+with `SamplerParams`, LoRA adapters, `ExecMode`), and bidirectional encoders (`BertModel`: BERT &
+`nomic-bert`).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from ctypes import (
     c_ssize_t,
     c_uint32,
     c_uint64,
+    c_void_p,
 )
 from enum import IntEnum
 import os
@@ -32,6 +34,8 @@ __all__ = [
     "Device",
     "Dtype",
     "Pooling",
+    "ExecMode",
+    "SamplerParams",
     "Array",
     "Tokenizer",
     "KvCache",
@@ -68,6 +72,63 @@ class Pooling(IntEnum):
     MEAN = 1
     CLS = 2
     LAST = 3
+
+
+class ExecMode(IntEnum):
+    EXACT = 0
+    FAST = 1
+
+
+class SamplerParams(ctypes.Structure):
+    """`rx_sampler_params_t`: the `SamplerChainParams` sampler chain plus seed (see `rustmlx.h`).
+
+    Construct with keyword overrides of the library defaults, e.g.
+    `SamplerParams(temperature=0.8, top_k=40, seed=7)`. `max_new_tokens`, stop tokens, DRY
+    breakers and the DRY tokenizer are passed to `LlamaModel.generate` instead.
+    """
+
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("mirostat", c_uint32),
+        ("seed", c_uint64),
+        ("max_new_tokens", c_uint64),
+        ("stop_tokens", POINTER(c_uint32)),
+        ("stop_len", c_uint64),
+        ("dry_tokenizer", c_uint64),
+        ("dry_sequence_breakers", POINTER(c_char_p)),
+        ("dry_sequence_breakers_len", c_uint64),
+        ("temperature", c_float),
+        ("top_k", c_uint32),
+        ("top_p", c_float),
+        ("min_keep", c_uint32),
+        ("repeat_last_n", c_int32),
+        ("repeat_penalty", c_float),
+        ("frequency_penalty", c_float),
+        ("presence_penalty", c_float),
+        ("dry_multiplier", c_float),
+        ("dry_base", c_float),
+        ("dry_allowed_length", c_uint32),
+        ("dry_penalty_last_n", c_int32),
+        ("top_n_sigma", c_float),
+        ("typical_p", c_float),
+        ("min_p", c_float),
+        ("xtc_probability", c_float),
+        ("xtc_threshold", c_float),
+        ("mirostat_tau", c_float),
+        ("mirostat_eta", c_float),
+        ("reserved", c_uint32),
+    ]
+    _PASSED_SEPARATELY = ("struct_size", "max_new_tokens", "stop_tokens", "stop_len", "dry_tokenizer",
+                          "dry_sequence_breakers", "dry_sequence_breakers_len", "reserved")
+
+    def __init__(self, **overrides: float) -> None:
+        super().__init__()
+        _check(_lib().rx_sampler_params_default(byref(self), ctypes.sizeof(self)))
+        names = {f[0] for f in self._fields_}
+        for key, value in overrides.items():
+            if key not in names or key in self._PASSED_SEPARATELY:
+                raise TypeError(f"SamplerParams has no settable field {key!r}")
+            setattr(self, key, value)
 
 
 def _default_lib_candidates() -> list[Path]:
@@ -151,6 +212,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
             [c_uint64, u32_p, c_size_t, c_size_t, u32_p, c_size_t, u32_p, c_size_t, sz_p],
             c_int32,
         ),
+        ("rx_sampler_params_default", [c_void_p, c_size_t], c_int32),
+        ("rx_model_generate", [c_uint64, u32_p, c_size_t, c_void_p, u32_p, c_size_t, sz_p], c_int32),
+        ("rx_model_lora_load", [c_uint64, c_char_p], c_int32),
+        ("rx_model_lora_detach", [c_uint64, POINTER(c_bool)], c_int32),
+        ("rx_model_has_lora", [c_uint64, POINTER(c_bool)], c_int32),
+        ("rx_model_set_exec_mode", [c_uint64, c_int32], c_int32),
+        ("rx_model_exec_mode", [c_uint64, i32_p], c_int32),
         ("rx_model_free", [c_uint64], c_int32),
         ("rx_bert_load_safetensors", [c_char_p, c_int32, u64_p], c_int32),
         ("rx_bert_load_gguf", [c_char_p, c_int32, u64_p], c_int32),
@@ -479,6 +547,61 @@ class LlamaModel:
             )
         )
         return [int(out_buf[i]) for i in range(out_len.value)]
+
+    def generate(
+        self,
+        prompt: Sequence[int],
+        max_new_tokens: int,
+        params: SamplerParams | None = None,
+        stop_tokens: Sequence[int] = (),
+        dry_tokenizer: Tokenizer | None = None,
+        dry_sequence_breakers: Sequence[str] | None = None,
+    ) -> list[int]:
+        """Sampled generation (`rx_model_generate`): equal to the Rust
+        `LlamaModel::generate_with_sampler` for the same parameters and seed."""
+        p = SamplerParams()
+        if params is not None:
+            ctypes.memmove(byref(p), byref(params), ctypes.sizeof(p))
+        c_st = (c_uint32 * len(stop_tokens))(*stop_tokens)
+        p.max_new_tokens, p.stop_tokens, p.stop_len = max_new_tokens, c_st, len(stop_tokens)
+        p.dry_tokenizer = dry_tokenizer._handle if dry_tokenizer is not None else 0
+        c_br = None
+        if dry_sequence_breakers is not None:
+            raw = [b.encode("utf-8") for b in dry_sequence_breakers]
+            c_br = (c_char_p * max(len(raw), 1))(*raw)
+            p.dry_sequence_breakers, p.dry_sequence_breakers_len = c_br, len(raw)
+        c_pr = (c_uint32 * len(prompt))(*prompt)
+        out_buf = (c_uint32 * max(max_new_tokens, 1))()
+        out_len = c_size_t(0)
+        _check(_lib().rx_model_generate(self._handle, c_pr, len(prompt), byref(p), out_buf, max_new_tokens, byref(out_len)))
+        del c_st, c_br
+        return [int(out_buf[i]) for i in range(out_len.value)]
+
+    def load_lora(self, path: str | os.PathLike[str]) -> None:
+        """Attach a PEFT adapter directory or GGUF LoRA file (replacing any attached adapter)."""
+        _check(_lib().rx_model_lora_load(self._handle, os.fsencode(path)))
+
+    def detach_lora(self) -> bool:
+        """Detach the adapter, restoring the base weights; returns whether one was attached."""
+        was = c_bool(False)
+        _check(_lib().rx_model_lora_detach(self._handle, byref(was)))
+        return bool(was.value)
+
+    @property
+    def has_lora(self) -> bool:
+        has = c_bool(False)
+        _check(_lib().rx_model_has_lora(self._handle, byref(has)))
+        return bool(has.value)
+
+    @property
+    def exec_mode(self) -> ExecMode:
+        m = c_int32(0)
+        _check(_lib().rx_model_exec_mode(self._handle, byref(m)))
+        return ExecMode(m.value)
+
+    @exec_mode.setter
+    def exec_mode(self, mode: ExecMode) -> None:
+        _check(_lib().rx_model_set_exec_mode(self._handle, int(mode)))
 
 
 class BertModel:

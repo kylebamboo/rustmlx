@@ -215,8 +215,7 @@ impl PagedKvPool {
 
         // Identify all existing blocks in the write range that are shared (refcount > 1).
         let mut cow_targets: Vec<(usize, u32)> = Vec::new();
-        for blk_idx in first_blk..need_blocks.min(seq.blocks.len()) {
-            let id = seq.blocks[blk_idx];
+        for (blk_idx, &id) in seq.blocks.iter().enumerate().take(need_blocks).skip(first_blk) {
             let rc = self.alloc.refcount(id);
             if rc == 0 {
                 return Err(Error::Internal(format!("prepare_append: unallocated block {id}")));

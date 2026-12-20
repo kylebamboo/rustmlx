@@ -2,7 +2,7 @@
 //! behind zero-copy buffers.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicIsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use crate::{Buffer, Error, Pod, Result, PAGE_SIZE, sys};
 use crate::objc::{NSUInteger, msg};
 
@@ -85,8 +85,13 @@ impl Buffer {
 /// Number of live [`HostMem`] allocations (including ones owned by no-copy buffers).
 pub static HOSTMEM_LIVE: AtomicIsize = AtomicIsize::new(0);
 
-/// Page-aligned host memory that can be handed to [`crate::Device::new_buffer_no_copy`]: either a
-/// zero-initialised heap allocation or a private (copy-on-write) file mapping.
+/// Number of live file mappings ([`HostMem::map_file`]), a subset of [`HOSTMEM_LIVE`]. A mapping
+/// owned by a no-copy buffer is released by Metal's deallocator, which may run on another thread
+/// after the last GPU use, so a test checking release must wait for this to drop.
+pub static HOSTMEM_MAPPED_LIVE: AtomicIsize = AtomicIsize::new(0);
+
+/// Page-aligned host memory that can be handed to [`crate::Device::new_buffer_no_copy`]: either
+/// zero-initialised anonymous memory or a private (copy-on-write) file mapping.
 /// Invariant: `ptr` is PAGE_SIZE-aligned, `len` is a non-zero multiple of PAGE_SIZE, every
 /// byte is initialised, and the memory is uniquely owned (released per `kind`).
 pub struct HostMem {
@@ -97,24 +102,41 @@ pub struct HostMem {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MemKind {
-    /// Global allocator, `Layout(len, PAGE_SIZE)`.
-    Heap,
+    /// Anonymous `mmap(MAP_PRIVATE | MAP_ANON)`; released with `munmap(ptr, len)`. Not the
+    /// global allocator: the system malloc keeps freed large blocks in a cache (dirty pages
+    /// of the process's footprint), which held about 0.8 GB of a GGUF load's freed weights.
+    Anon,
     /// `mmap(MAP_PRIVATE)`; released with `munmap(ptr, len)`.
     Mapped,
 }
 
 impl HostMem {
     /// Allocate at least `bytes` (rounded up to [`PAGE_SIZE`]), zero-initialised.
+    /// The memory is anonymous and zero-filled by the kernel, PAGE_SIZE-aligned on any VM page
+    /// size (over-mapped and trimmed when the page is smaller, e.g. 4 KiB).
     pub fn zeroed(bytes: usize) -> Result<Self> {
+        Self::zeroed_with(bytes, |len| sys::map_anon_aligned(len, PAGE_SIZE))
+    }
+
+    /// [`HostMem::zeroed`] through the over-map-and-trim path that small VM pages take, at
+    /// alignment `align` (tests: on 16 KiB pages a 64 KiB `align` exercises the trimming).
+    #[cfg(test)]
+    pub(crate) fn zeroed_over_mapped(bytes: usize, align: usize) -> Result<Self> {
+        Self::zeroed_with(bytes, |len| sys::map_anon_over(len, align))
+    }
+
+    fn zeroed_with(bytes: usize, map: impl FnOnce(usize) -> Option<*mut u8>) -> Result<Self> {
         let len = bytes.max(1).div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes })?;
-        let layout = std::alloc::Layout::from_size_align(len, PAGE_SIZE).map_err(|_| Error::Allocation { bytes: len })?;
-        // SAFETY: `layout` has non-zero size.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
+        if len > isize::MAX as usize / 2 {
             return Err(Error::Allocation { bytes: len });
         }
+        let ptr = map(len).ok_or(Error::Allocation { bytes: len })?;
+        if !(ptr as usize).is_multiple_of(PAGE_SIZE) {
+            sys::unmap(ptr, len);
+            return Err(Error::Internal(format!("anonymous mapping at {ptr:p} is not {PAGE_SIZE}-aligned")));
+        }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok(HostMem { ptr, len, kind: MemKind::Heap })
+        Ok(HostMem { ptr, len, kind: MemKind::Anon })
     }
 
     /// Map a whole file privately (copy-on-write: writes never reach the file), padded to a
@@ -138,7 +160,21 @@ impl HostMem {
         let len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
         let ptr = sys::map_private(file, len)?;
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
+        HOSTMEM_MAPPED_LIVE.fetch_add(1, Ordering::Relaxed);
         Ok((HostMem { ptr, len, kind: MemKind::Mapped }, file_len))
+    }
+
+    /// Read the first `min(bytes, file length)` bytes of a file into a new allocation; returns it with the number of
+    /// bytes read and the file's length (a header-only read).
+    pub fn read_prefix(file: &mut std::fs::File, bytes: usize) -> Result<(Self, usize, usize)> {
+        use std::io::{Read, Seek};
+        let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        let n = bytes.min(file_len);
+        let mut mem = HostMem::zeroed(n)?;
+        file.seek(std::io::SeekFrom::Start(0)).map_err(|e| Error::Io(format!("seek: {e}")))?;
+        file.read_exact(&mut mem.as_mut_slice::<u8>()[..n]).map_err(|e| Error::Io(format!("read: {e}")))?;
+        Ok((mem, n, file_len))
     }
 
     /// Read a whole file into a new heap allocation at byte `shift` (zero before and after).
@@ -179,16 +215,14 @@ impl HostMem {
 impl Drop for HostMem {
     fn drop(&mut self) {
         match self.kind {
-            MemKind::Heap => {
-                if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, PAGE_SIZE) {
-                    // SAFETY: allocated in `zeroed` with exactly this layout, freed once.
-                    unsafe { std::alloc::dealloc(self.ptr, layout) };
-                    HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
-                }
+            MemKind::Anon => {
+                sys::unmap(self.ptr, self.len);
+                HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
             }
             MemKind::Mapped => {
                 sys::unmap(self.ptr, self.len);
                 HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);
+                HOSTMEM_MAPPED_LIVE.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -201,6 +235,10 @@ pub struct ReadOnlyMap {
     ptr: *const u8,
     map_len: usize,
     file_len: usize,
+    /// The mapped file, kept open to map ranges again in [`ReadOnlyMap::release`].
+    file: std::fs::File,
+    /// Bytes requested by [`ReadOnlyMap::release`] calls that remapped their range.
+    released: AtomicUsize,
 }
 
 impl ReadOnlyMap {
@@ -216,8 +254,9 @@ impl ReadOnlyMap {
             return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
         }
         let map_len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
-        let ptr = sys::map_readonly(file, map_len)?;
-        Ok(Self { ptr, map_len, file_len })
+        let file = file.try_clone().map_err(|e| Error::Io(format!("dup: {e}")))?;
+        let ptr = sys::map_readonly(&file, map_len)?;
+        Ok(Self { ptr, map_len, file_len, file, released: AtomicUsize::new(0) })
     }
 
     /// Exact `[0..file_len]` byte view of the mapped file.
@@ -230,6 +269,22 @@ impl ReadOnlyMap {
     /// Issue an asynchronous `MADV_WILLNEED` kernel page-in hint on `[byte_offset, +byte_len)`.
     pub fn advise_willneed(&self, byte_offset: usize, byte_len: usize) {
         sys::advise_willneed(self.ptr, self.map_len, byte_offset, byte_len);
+    }
+
+    /// Drop this process's resident pages of `[byte_offset, +byte_len)` (whole pages, rounded
+    /// outward) once their bytes have been copied elsewhere, e.g. a quantised tensor after its
+    /// repack. The view is unchanged: the bytes stay readable (from the page cache or the file).
+    /// Only the resident set shrinks; the page cache itself is the kernel's to trim. Advisory:
+    /// a failure leaves the pages resident.
+    pub fn release(&self, byte_offset: usize, byte_len: usize) {
+        if sys::release_readonly(self.ptr, self.map_len, &self.file, byte_offset, byte_len) > 0 {
+            self.released.fetch_add(byte_len, Ordering::Relaxed);
+        }
+    }
+
+    /// Total `byte_len` of the [`ReadOnlyMap::release`] calls that took effect (diagnostics).
+    pub fn released_bytes(&self) -> usize {
+        self.released.load(Ordering::Relaxed)
     }
 }
 

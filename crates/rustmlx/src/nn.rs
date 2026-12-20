@@ -7,9 +7,12 @@
 //! SiLU gate is computed in f32 and rounded once.
 
 mod batch_decode;
+mod generate;
 mod layers;
 mod mixtral_phi;
 mod model;
+mod swa;
+mod weight_bytes;
 mod weights;
 
 use crate::json::Json;
@@ -67,6 +70,14 @@ pub struct Config {
     /// Optional per-layer attention layout override (`None`: uniform `head_dim`/`num_kv_heads`,
     /// `v_proj` present, no separate `self_attn.gate_proj`).
     pub layer_attn: Option<Vec<LayerAttnLayout>>,
+    /// Optional Mistral3 log-position Q temperature scaling `(scale, floor_scale)`:
+    /// multiplies post-RoPE `Q` by `1 + scale * ln(floor(pos / floor_scale) + 1)`.
+    pub attn_temp_scale: Option<(f32, usize)>,
+    /// Uniform sliding window `W` of every attention layer (Mistral / Mixtral v0.1 and Phi-3
+    /// `sliding_window < max_position_embeddings`, GGUF `attention.sliding_window`): query `p`
+    /// sees keys `j` with `p - j < W`.
+    /// `None`: full causal attention.
+    pub sliding_window: Option<usize>,
 }
 
 pub use crate::linear::{HybridConfig, LayerKind};
@@ -143,7 +154,7 @@ impl Config {
             || arch(&|a| matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5MoeForCausalLM"));
         let language_model_prefix = root.get("text_config").is_some_and(|x| !x.is_null()) || arch(&|a| a.ends_with("ForConditionalGeneration")) || (hybrid.is_some() && !causal_35);
         crate::rope::check_config(t, head_dim, hybrid.as_ref().map(|h| h.rotary_dim), &rope_scaling)?;
-        crate::nn_config_checks::check(t, num_layers)?;
+        let sliding_window = crate::nn_config_checks::check(t, num_layers)?;
         let quantization = match root.get("quantization").filter(|q| !q.is_null()) {
             Some(q) => Some(Quantization::from_json(q)?),
             None => None,
@@ -170,6 +181,57 @@ impl Config {
             hybrid,
             language_model_prefix,
             layer_attn: None,
+            attn_temp_scale: None,
+            sliding_window,
         })
+    }
+}
+
+/// Per-position Q temperature scale for Mistral3 (`attention.temperature_scale`):
+/// `1.0 + scale * ln(floor(pos / floor_scale) + 1.0)` (matches the GGUF reference's attention-temperature input).
+/// Returns `None` when disabled or when all queried positions are `< floor_scale` (all `1.0`).
+pub(crate) fn attn_temp_scale_array(
+    cfg: Option<(f32, usize)>,
+    offset: usize,
+    t: usize,
+    dtype: crate::Dtype,
+    dev: crate::Device,
+) -> Result<Option<crate::Array>> {
+    let Some((scale, floor_scale)) = cfg else { return Ok(None) };
+    if scale == 0.0 || floor_scale == 0 || offset + t <= floor_scale {
+        return Ok(None);
+    }
+    let vals: Vec<f32> = (0..t)
+        .map(|i| {
+            let bucket = (((offset + i) / floor_scale) as f64) + 1.0;
+            (bucket.ln() * (scale as f64) + 1.0) as f32
+        })
+        .collect();
+    let arr = crate::Array::from_slice(&vals, &[1, 1, t, 1], dev)?;
+    Ok(Some(if dtype == crate::Dtype::F32 { arr } else { arr.try_astype(dtype)? }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attn_temp_scale_array;
+    use crate::{Device, Dtype};
+
+    #[test]
+    fn mistral3_attn_temp_scale_matches_reference_formula() -> crate::Result<()> {
+        // Below floor_scale: returns None (all 1.0, zero overhead).
+        assert!(attn_temp_scale_array(Some((0.1, 4096)), 0, 4096, Dtype::F32, Device::Cpu)?.is_none());
+        // Straddling floor_scale: pos 4095 -> 1.0, pos 4096 -> 1 + 0.1 * ln(2), pos 8192 -> 1 + 0.1 * ln(3).
+        let Some(a) = attn_temp_scale_array(Some((0.1, 4096)), 4095, 3, Dtype::F32, Device::Cpu)? else {
+            return Err(crate::Error::Internal("expected Some".into()));
+        };
+        let v = a.to_vec()?;
+        assert_eq!(v[0], 1.0);
+        assert!((v[1] - (1.0 + 0.1 * 2.0_f64.ln()) as f32).abs() < 1e-6);
+        assert_eq!(v[2], v[1]);
+        let Some(b) = attn_temp_scale_array(Some((0.1, 4096)), 8192, 1, Dtype::F32, Device::Cpu)? else {
+            return Err(crate::Error::Internal("expected Some".into()));
+        };
+        assert!((b.to_vec()?[0] - (1.0 + 0.1 * 3.0_f64.ln()) as f32).abs() < 1e-6);
+        Ok(())
     }
 }

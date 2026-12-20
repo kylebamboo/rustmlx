@@ -35,7 +35,7 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("qwen3_5_text", 0.25),
     ("qwen3_5_moe", 0.25),
     ("qwen3_5_moe_text", 0.25),
-    // llama.cpp GGUF `general.architecture` names (crate::gguf::Arch)
+    // The GGUF reference's `general.architecture` names (crate::gguf::Arch)
     ("qwen2moe", 1.0),
     ("qwen3moe", 1.0),
     ("qwen35", 0.25),
@@ -48,12 +48,22 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("muse_glimmer", 1.0),
     ("gemma4", 1.0),
     ("gemma4_text", 1.0),
+    // bidirectional EmbeddingGemma: HF `gemma3_text`, GGUF `gemma-embedding` (full-head RoPE)
+    ("gemma3_text", 1.0),
+    ("gemma-embedding", 1.0),
     ("deepseek2", 1.0),
     ("kimi_k2", 1.0),
+    ("mistral4", 1.0),
     ("glm_moe_dsa", 1.0),
     ("glm4_moe_lite", 1.0),
+    ("nemotron_h", 1.0),
+    ("nemotron_h_moe", 1.0),
+    ("nanbeige", 1.0),
+    ("minicpm5_moe", 1.0),
     ("glm5next", 1.0),
     ("glm5-next", 1.0),
+    ("kimi-linear", 1.0),
+    ("gpt-oss", 1.0),
     ("mistral3", 1.0),
     ("ministral3", 1.0),
 ];
@@ -266,6 +276,14 @@ pub fn check_dims(scaling: &Scaling, dims: usize) -> Result<()> {
     if matches!(scaling, Scaling::Dynamic { .. }) && dims <= 2 {
         return Err(cfg_err(format!("rope dynamic needs more than 2 rotary dims, got {dims}")));
     }
+    if let Scaling::FreqDivisors { divisors } = scaling {
+        if divisors.len() != dims / 2 {
+            return Err(cfg_err(format!("rope_freqs has {} entries for {dims} rotary dims (need {})", divisors.len(), dims / 2)));
+        }
+        if let Some(f) = divisors.iter().find(|f| !(f.is_finite() && **f > 0.0)) {
+            return Err(cfg_err(format!("rope_freqs entry {f} must be finite and > 0")));
+        }
+    }
     Ok(())
 }
 
@@ -291,6 +309,35 @@ pub(crate) fn upload(offset: u32, t: usize, inv: &[f64], scale: f64, amp: f64, d
     let (c, s) = reference::rope::tables_from_inv_freq(offset, t, inv, scale, amp);
     let half = inv.len();
     Ok((Array::from_slice(&c, &[t, half], device)?, Array::from_slice(&s, &[t, half], device)?))
+}
+
+/// cos/sin tables `[pos.len() / inv.len(), inv.len()]` (F32 on `device`) in which every (row,
+/// pair) has its own position (`reference::rope::tables_from_positions`, scale 1, amplitude 1):
+/// multi-axis RoPE such as M-RoPE or the vision encoders' 2-D RoPE.
+pub fn position_tables(pos: &[u32], inv: &[f64], device: Device) -> Result<(Array, Array)> {
+    position_tables_amp(pos, inv, 1.0, device)
+}
+
+/// As [`position_tables`], with cos and sin multiplied by `amp` (a scheme's attention factor).
+pub fn position_tables_amp(pos: &[u32], inv: &[f64], amp: f64, device: Device) -> Result<(Array, Array)> {
+    let n = inv.len();
+    if n == 0 || !pos.len().is_multiple_of(n) {
+        return Err(Error::InvalidArgument(format!("rope position table: {} positions for {n} pairs", pos.len())));
+    }
+    if let Some((j, x)) = inv.iter().enumerate().find(|&(_, &x)| !(x.is_finite() && x > 0.0)) {
+        return Err(Error::InvalidArgument(format!("rope inverse frequency {j} is {x}: must be finite and > 0")));
+    }
+    let max_inv = inv.iter().fold(0.0f64, |m, &x| m.max(x));
+    let max_pos = pos.iter().copied().max().unwrap_or(0) as f64;
+    if max_pos * max_inv > reference::rope::SIN_COS_MAX_ARG {
+        return Err(Error::InvalidArgument(format!("rope position {max_pos}: angle out of range (max {})", reference::rope::SIN_COS_MAX_ARG)));
+    }
+    if !(amp.is_finite() && amp > 0.0) {
+        return Err(Error::InvalidArgument(format!("rope attention factor {amp} must be finite and > 0")));
+    }
+    let (c, s) = reference::rope::tables_from_positions(pos, inv, 1.0, amp);
+    let rows = pos.len() / n;
+    Ok((Array::from_slice(&c, &[rows, n], device)?, Array::from_slice(&s, &[rows, n], device)?))
 }
 
 /// RoPE cos/sin tables `[t, dims/2]` (F32 on `device`) of a scaling scheme for positions

@@ -175,7 +175,9 @@ fn ollama_http_shim_discovery_ndjson_chat_generate_format_and_embed() {
     // 1. Discovery endpoints: /api/version, /api/tags, /api/ps
     let (st_v, b_v) = http_req(addr, "GET", "/api/version", "");
     assert_eq!(st_v, 200);
-    assert!(json::parse(&b_v).unwrap().get("version").unwrap().as_str().is_some());
+    let vj = json::parse(&b_v).unwrap();
+    assert_eq!(vj.get("version").unwrap().as_str(), Some(rustmlx::serve::ollama::OLLAMA_COMPAT_VERSION));
+    assert_eq!(vj.get("rustmlx_version").unwrap().as_str(), Some(env!("CARGO_PKG_VERSION")));
 
     let (st_t, b_t) = http_req(addr, "GET", "/api/tags", "");
     assert_eq!(st_t, 200);
@@ -318,6 +320,35 @@ fn ollama_http_shim_discovery_ndjson_chat_generate_format_and_embed() {
         D
     );
 
+    handle.shutdown();
+    server_thread.join().unwrap();
+}
+
+/// `/api/generate` with top-level `"images"` is not silently answered from the text alone:
+/// without a vision projector it is refused, like `/api/chat`.
+#[test]
+fn ollama_generate_images_are_not_ignored() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel::<ShutdownHandle>();
+    let server_thread = std::thread::spawn(move || {
+        let tok = build_test_tokenizer();
+        let model = build_test_model(Device::Gpu);
+        let cfg = ServeConfig { slots: 1, ctx_size: 512, prefill_chunk: 64, default_max_tokens: 4, kv_config: KvCacheConfig::default(), ..ServeConfig::default() };
+        let (_h, res) = serve_with_listener(listener, &model, &tok, cfg, Some(ready_tx)).unwrap();
+        res.unwrap();
+    });
+    let handle = ready_rx.recv().unwrap();
+    let addr = handle.local_addr();
+    for path in ["/api/generate", "/api/chat"] {
+        let body = if path == "/api/generate" {
+            r#"{"model":"m","prompt":"hi","stream":false,"images":["aGk="]}"#
+        } else {
+            r#"{"model":"m","stream":false,"messages":[{"role":"user","content":"hi","images":["aGk="]}]}"#
+        };
+        let (st, b) = http_req(addr, "POST", path, body);
+        assert_eq!(st, 400, "{path}: {b}");
+        assert!(b.contains("image input is not supported"), "{path}: {b}");
+    }
     handle.shutdown();
     server_thread.join().unwrap();
 }

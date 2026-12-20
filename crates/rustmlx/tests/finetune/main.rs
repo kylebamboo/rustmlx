@@ -5,6 +5,10 @@
 //! training (`step`, `step_batch`, `step_accum`, `freeze_embed`, rollback, `F32`/`BF16`/`F16`),
 //! single-file and sharded Hugging Face checkpoint round-trips, and f32-master mutation checks.
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::finetune::{FullTrainConfig, FullTrainer, estimate_memory, save_checkpoint, save_safetensors, save_safetensors_sharded};
@@ -14,7 +18,6 @@ use rustmlx::nn::{Config, FeedForward, Linear, LlamaModel, Projections, Weights}
 use rustmlx::steer::{PositionTarget, ProcrustesMap, ResidualSteer, SteerOp};
 use rustmlx::{Array, AttnImpl, AttnMask, Device, Error, json, quantize, safetensors};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const V: usize = 64;
@@ -30,12 +33,9 @@ pub(crate) const TOKENS: [u32; 10] = [3, 17, 63, 0, 42, 42, 7, 51, 1, 29];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn tmp_dir(tag: &str) -> PathBuf {
+pub(crate) fn tmp_dir(tag: &str) -> TmpPath {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!("rustmlx-full-train-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    TmpPath::dir("rustmlx-full-train", &format!("{tag}-{n}"))
 }
 
 pub(crate) fn bits(a: &Array) -> Vec<u32> {
@@ -180,7 +180,8 @@ fn full_finetune_refusals() {
     let src = tmp_dir("refuse-src");
     std::fs::write(src.join("config.json"), cfg_json(DenseKind::UntiedBf16)).unwrap();
     std::fs::write(src.join("tokenizer.json"), b"{}").unwrap();
-    let fresh = tmp_dir("refuse-fresh").join("new");
+    let fresh_tmp = tmp_dir("refuse-fresh");
+    let fresh = fresh_tmp.join("new");
     assert!(matches!(save_checkpoint(&m, &src, &fresh), Err(Error::InvalidArgument(_))));
     assert!(matches!(save_safetensors(&m, &fresh), Err(Error::InvalidArgument(_))));
     assert!(!fresh.exists(), "a refused save created out_dir");
@@ -207,7 +208,8 @@ fn full_finetune_refusals() {
     assert!(matches!(save_safetensors(&m_vl, tmp_dir("refuse-vl")), Err(Error::Unsupported(_))));
     let vl_no_weights = tmp_dir("refuse-vl-src");
     std::fs::write(vl_no_weights.join("config.json"), cfg_json(DenseKind::VlPrefixBf16)).unwrap();
-    let vl_out = tmp_dir("refuse-vl-out").join("new");
+    let vl_out_tmp = tmp_dir("refuse-vl-out");
+    let vl_out = vl_out_tmp.join("new");
     assert!(matches!(save_checkpoint(&m_vl, &vl_no_weights, &vl_out), Err(Error::Unsupported(_))));
     assert!(!vl_out.exists(), "refused multimodal save_checkpoint created out_dir");
 
@@ -316,7 +318,8 @@ fn full_finetune_refusals() {
     add("model.norm.weight", &[D]);
     let moe_m = LlamaModel::from_weights(moe_cfg, &Weights::from_arrays(ma), Device::Cpu).unwrap();
     assert!(matches!(FullTrainer::new(&moe_m, FullTrainConfig::default()), Err(Error::Unsupported(_))));
-    let refuse_moe_dir = tmp_dir("refuse-moe").join("should-not-exist");
+    let refuse_moe_dir_tmp = tmp_dir("refuse-moe");
+    let refuse_moe_dir = refuse_moe_dir_tmp.join("should-not-exist");
     assert!(matches!(save_safetensors(&moe_m, &refuse_moe_dir), Err(Error::Unsupported(_))));
     assert!(!refuse_moe_dir.exists(), "save_safetensors created out_dir before validating model");
 

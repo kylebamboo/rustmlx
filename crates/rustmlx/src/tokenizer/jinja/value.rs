@@ -425,12 +425,17 @@ fn format_python_float(f: f64) -> String {
     if f.is_infinite() {
         return if f.is_sign_negative() { "-inf".into() } else { "inf".into() };
     }
-    let s = f.to_string();
-    if s.contains(['.', 'e', 'E']) {
-        s
-    } else {
-        format!("{s}.0")
+    // Python `repr(float)`: shortest round-trip digits, scientific form when the decimal exponent
+    // is below -4 or at least 16 (`1e+20`, `1.5e-07`), fixed form otherwise.
+    let sci = format!("{f:e}");
+    let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if !(-4..16).contains(&exp) {
+        let sign = if exp < 0 { '-' } else { '+' };
+        return format!("{mant}e{sign}{:02}", exp.abs());
     }
+    let s = f.to_string();
+    if s.contains('.') { s } else { format!("{s}.0") }
 }
 
 fn python_quote_str(s: &str) -> String {

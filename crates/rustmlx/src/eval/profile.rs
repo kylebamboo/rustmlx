@@ -64,6 +64,12 @@ pub(super) fn region_detail(label: &str, members: &[Array], prims: &[Prim]) -> O
     Some(format!("{label} {:?} [{}]", members.last().map(Array::shape).unwrap_or(&[]), names.join(" ")))
 }
 
+/// Whether `x` is one activation row of a multiple of 256 (the shapes `t1_gguf_q4k_*` / `_q5k_*` / `_q6k_*` take; a
+/// misaligned view still falls back to the generic kernel, labelled the same).
+fn q4k_decode(x: &Array) -> bool {
+    x.ndim() > 0 && x.size() == x.shape()[x.ndim() - 1] && x.size().is_multiple_of(256)
+}
+
 /// Kernel-class label of a GPU node (profile mode).
 pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, inputs: &[Array]) -> String {
     match prim {
@@ -74,7 +80,13 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         }
         Prim::Matmul => super::matmul::label(ctx, inputs, node.dtype()),
         Prim::FastMatmul => "t1_dense_mm".into(),
+        Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q4K) if q4k_decode(&inputs[0]) => "t1_gguf_q4k_qmv".into(),
+        Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q5K) if q4k_decode(&inputs[0]) => "t1_gguf_q5k_qmv".into(),
+        Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q6K) if q4k_decode(&inputs[0]) => "t1_gguf_q6k_qmv".into(),
         Prim::FastGgufMatmul(_) => "t1_gguf_mm".into(),
+        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q4K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q4k_act".into(),
+        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q5K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q5k_act".into(),
+        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q6K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q6k_act".into(),
         Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
@@ -84,6 +96,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),
         Prim::FastRelSinkAttention { .. } => "t1_rel_sink_attn".into(),
         Prim::FastShortConv { .. } => "t1_shortconv".into(),
+        Prim::FastNormAddNorm { .. } => "t1_norm_add_norm".into(),
+        Prim::FastFlashDecodeGated { .. } => "t1_flash_decode_gated".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::FastMhcPreMix => "t1_mhc_pre".into(),

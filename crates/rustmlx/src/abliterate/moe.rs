@@ -231,6 +231,7 @@ pub fn probe_moe_routing(
     if harmful_tokens.is_empty() || harmless_tokens.is_empty() {
         return Err(inv("probe_moe_routing requires non-empty harmful and harmless prompt sets"));
     }
+    model.check_tappable()?;
     let n_layers = model.layers.len();
     let mut seen = HashSet::new();
     let mut moe_layers = Vec::new();

@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use rustmlx::Array;
 use rustmlx::Device;
 use rustmlx::gguf::{ArrayValue, Gguf, Header, Value as GgufVal};
@@ -200,6 +202,25 @@ fn build_synthetic_gguf_tokenizer(chat_template: Option<&str>, add_bos: bool, ad
     .unwrap()
 }
 
+/// The unknown-preset error lists every preset (one canonical name per distinct template).
+#[test]
+fn unknown_preset_error_lists_every_preset() {
+    use rustmlx::tokenizer::jinja::presets::{PRESET_MISTRAL_V7_TEKKEN, resolve_preset};
+    let tok = build_synthetic_gguf_tokenizer(None, false, false);
+    let Err(e) = ChatRenderConfig::build(&tok, false, true, Some("no-such-preset"), None) else {
+        panic!("unknown preset accepted");
+    };
+    let msg = e.to_string();
+    let list = msg.split("preset: ").nth(1).and_then(|r| r.split(')').next()).unwrap();
+    let listed: Vec<&str> = list.split(", ").collect();
+    let templates: Vec<&str> = listed.iter().map(|n| resolve_preset(n).unwrap_or_else(|| panic!("{n} does not resolve"))).collect();
+    assert!(templates.contains(&PRESET_MISTRAL_V7_TEKKEN), "{msg}");
+    for (i, t) in templates.iter().enumerate() {
+        assert!(!templates[..i].contains(t), "{} lists one template twice: {msg}", listed[i]);
+    }
+    assert_eq!(listed.len(), 15, "{msg}");
+}
+
 #[test]
 fn single_bos_deduplication_and_no_stray_eos_on_rendered_chat() {
     // Template emits `{{ bos_token }}` AND GGUF has `add_bos_token = true` + `add_eos_token = true`.
@@ -376,27 +397,27 @@ fn serve_default_on_jinja_pre_deserializes_tool_arguments_and_supports_opt_out()
 fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
     let candidates: &[(&str, bool)] = &[
         (
-            "/Users/kylebamboo/models/qwen4/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf",
+            "qwen4/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf",
             true,
         ),
         (
-            "/Users/kylebamboo/models/Gemma-4-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf",
+            "Gemma-4-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf",
             false,
         ),
         (
-            "/Users/kylebamboo/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q8_0.gguf",
+            "Inkling-2-Mini-GGUF/Inkling-2-Mini-Q8_0.gguf",
             false,
         ),
         (
-            "/Users/kylebamboo/models/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-Q4_K_M.gguf",
+            "Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-Q4_K_M.gguf",
             false,
         ),
         (
-            "/Users/kylebamboo/models/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+            "Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
             false,
         ),
         (
-            "/Users/kylebamboo/models/Llama-4-Scout-17B-16E-Instruct-GGUF/IQ4_XS/Llama-4-Scout-17B-16E-Instruct-IQ4_XS-00001-of-00002.gguf",
+            "Llama-4-Scout-17B-16E-Instruct-GGUF/IQ4_XS/Llama-4-Scout-17B-16E-Instruct-IQ4_XS-00001-of-00002.gguf",
             false,
         ),
     ];
@@ -441,11 +462,10 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
     let (tool_defs, tool_choice) = parse_tools_and_choice(&req).unwrap();
 
     for &(path_str, is_qwen4) in candidates {
-        let p = Path::new(path_str);
-        if !p.exists() {
+        let Some(p) = common::local_model(path_str) else {
             continue;
-        }
-        let g = Gguf::open(p, Device::Cpu).unwrap();
+        };
+        let g = Gguf::open(&p, Device::Cpu).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
         assert!(tok.chat_template().is_some(), "missing chat_template in {path_str}");
 
@@ -534,14 +554,13 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
 
     // Also verify real HF directory `tokenizer.json` + sibling `chat_template.jinja` / `tokenizer_config.json`!
     for hf_tok in [
-        "/Users/kylebamboo/models/DeepSeek-R1-Distill-Qwen-7B/tokenizer.json",
-        "/Users/kylebamboo/models/Qwen3.5-0.8B/tokenizer.json",
+        "DeepSeek-R1-Distill-Qwen-7B/tokenizer.json",
+        "Qwen3.5-0.8B/tokenizer.json",
     ] {
-        let p = Path::new(hf_tok);
-        if !p.exists() {
+        let Some(p) = common::local_model(hf_tok) else {
             continue;
-        }
-        let tok = Tokenizer::from_file(p).unwrap();
+        };
+        let tok = Tokenizer::from_file(&p).unwrap();
         assert!(tok.chat_template().is_some(), "missing HF chat_template in {hf_tok}");
         let cfg = ChatRenderConfig::build(&tok, false, true, None, None).unwrap();
         let family = ToolFamily::detect(&tok, false);

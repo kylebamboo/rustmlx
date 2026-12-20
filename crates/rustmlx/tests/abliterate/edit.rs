@@ -77,8 +77,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
     assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "excised model GPU == CPU");
 
     // 2. excise_and_export writes valid safetensors + abliterate_meta.json
-    let out_dir = std::env::temp_dir().join(format!("rustmlx-abliterate-export-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let out_dir = TmpPath::new("rustmlx-abliterate", "export");
     let mut m_exp = build_dense(Device::Gpu, Dtype::BF16);
     let (_rep, shards) = excise_and_export(&mut m_exp, &bundle, &ecfg, None, &out_dir).unwrap();
     assert!(!shards.is_empty());
@@ -103,8 +102,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
     let mut m_lora = build_dense(Device::Gpu, Dtype::F32);
     let base_logits = m_lora.forward(&harmful[0], &mut m_lora.new_cache(), true).unwrap().to_bits().unwrap();
     let adapter = to_rank1_lora(&m_lora, &bundle, &Rank1LoraConfig::default_for(LAYERS)).unwrap();
-    let lora_dir = std::env::temp_dir().join(format!("rustmlx-abliterate-lora-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&lora_dir);
+    let lora_dir = TmpPath::new("rustmlx-abliterate", "lora");
     adapter.save(&lora_dir).unwrap();
     let reloaded = LoraAdapter::load(&lora_dir, &m_lora).unwrap();
     let _ = std::fs::remove_dir_all(&lora_dir);
@@ -181,6 +179,9 @@ fn phase2_quantized_model_refuses_excise_but_supports_rank1_lora() {
         excise_model(&mut mg, &bundle, &ExciseConfig::dense_default(LAYERS)),
         Err(Error::Unsupported(_))
     ));
+    let out = tmp_path("mlx4-excise-out");
+    let e = check_excise_export_supported(&mg, &ExciseConfig::dense_default(LAYERS), None, &out).unwrap_err().to_string();
+    assert!(e.contains("quantised or GGUF"), "{e}");
 
     // to_rank1_lora works on quantized MLX 4-bit and is T2 GPU == CPU bit-exact!
     let ag = to_rank1_lora(&mg, &bundle, &Rank1LoraConfig::default_for(LAYERS)).unwrap();
@@ -243,6 +244,10 @@ fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
     let mut gc = build_gguf(Device::Cpu);
     let g_bundle = probe_contrastive(&gg, &harmful, &harmless, &[0, 1], &DirectionConfig::default(), 2).unwrap();
     assert!(matches!(excise_model(&mut gg, &g_bundle, &ExciseConfig::dense_default(2)), Err(Error::Unsupported(_))));
+    // ... and the CLI's up-front excise export check refuses it with no bundle or forward
+    let out = tmp_path("gguf-excise-out");
+    let e = check_excise_export_supported(&gg, &ExciseConfig::dense_default(2), None, &out).unwrap_err().to_string();
+    assert!(e.contains("quantised or GGUF"), "{e}");
     gg.adapter = Some(to_rank1_lora(&gg, &g_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
     gc.adapter = Some(to_rank1_lora(&gc, &g_bundle, &Rank1LoraConfig::default_for(2)).unwrap());
     let lg = gg.forward(&harmful[0], &mut gg.new_cache(), true).unwrap();
@@ -623,6 +628,11 @@ fn phase5c_auto_select_window_and_leakage_guard() {
     let mut mg = build_dense(Device::Gpu, Dtype::BF16);
     let mut mc = build_dense(Device::Cpu, Dtype::BF16);
     let bundle = probe_contrastive(&mg, &harmful, &harmless, &[0, 1, 2, 3], &DirectionConfig::default(), 4).unwrap();
+    // the CLI's up-front lora / excise checks accept a dense model
+    rustmlx::abliterate::check_rank1_lora_supported(&mg).unwrap();
+    rustmlx::abliterate::check_excise_supported(&mg, &ExciseConfig::dense_default(LAYERS)).unwrap();
+    let out = tmp_path("dense-excise-out");
+    check_excise_export_supported(&mg, &ExciseConfig::dense_default(LAYERS), None, &out).unwrap();
 
     // Invalid depth bounds rejected fail-closed
     let bad_depth = AutoSelectConfig { min_depth_frac: 0.8, max_depth_frac: 0.2, ..Default::default() };
@@ -641,6 +651,20 @@ fn phase5c_auto_select_window_and_leakage_guard() {
     assert_eq!(res_g, res_c, "auto_select GPU == CPU bit-exact");
     // 2 Single + 1 Window + 1 BroadcastBest = 4 targets * 2 alphas = 8 candidates
     assert_eq!(res_g.candidates.len(), 8);
+
+    // Review fix: the default band of a 4-layer model is layers 1..4, and Window / BroadcastBest must
+    // take their direction from it. With layer 0 made the global best, the sweep still equals the
+    // sweep of a bundle that never had layer 0.
+    assert_eq!(res_g.bundle.layers.iter().map(|ld| ld.layer).collect::<Vec<_>>(), [1, 2, 3]);
+    let mut boosted = bundle.clone();
+    boosted.layers[0].fit.cohens_d = 1e9;
+    assert_eq!(boosted.best_layer().unwrap().layer, 0);
+    let mut in_band = bundle.clone();
+    in_band.layers.remove(0);
+    let res_boost = auto_select(&mut mc, &boosted, &sel_h, &sel_l, &scfg).unwrap();
+    let res_band = auto_select(&mut mc, &in_band, &sel_h, &sel_l, &scfg).unwrap();
+    assert_eq!(res_boost.candidates, res_band.candidates, "an out-of-band best layer must not steer Window / BroadcastBest");
+    assert_eq!(res_boost.bundle, res_band.bundle);
 
     // SteerLayers::Window works across steer, excise, and rank-1 LoRA
     let win = SteerLayers::Window { start: 1, end: 3 };

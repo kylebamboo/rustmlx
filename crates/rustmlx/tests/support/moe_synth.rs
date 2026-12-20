@@ -6,7 +6,7 @@ use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::nn::Weights;
 use rustmlx::{Array, AttnMask, Device, quantize, safetensors};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const D: usize = 64;
 pub const H: usize = 4;
@@ -115,9 +115,13 @@ fn quantised(name: &str, s: &Spec) -> bool {
     s.quant_experts && name.contains(".mlp.")
 }
 
-pub fn write(s: &Synth, name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-moe-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
+#[path = "tmp_path.rs"]
+mod tmp_path;
+#[allow(unused_imports)]
+pub use tmp_path::{TmpDir, TmpPath};
+
+pub fn write(s: &Synth, name: &str) -> TmpDir {
+    let d = TmpDir::dir("rustmlx-moe", name);
     std::fs::write(d.join("config.json"), config(&s.spec)).unwrap();
     let mut arrays: Vec<(String, Array)> = vec![];
     for (n, v, shape) in &s.t {

@@ -4,12 +4,12 @@ use crate::decoder::decode;
 // ---- real GGUF files (ignored; paths from env vars) -----------------------------------------
 //
 // RUSTMLX_GGUF       a GGUF file with Q8_0 tensors (e.g. Qwen3-Embedding-0.6B-Q8_0.gguf)
-// RUSTMLX_GGUF_Q4K   a GGUF file with Q4_K tensors (e.g. `llama-quantize --allow-requantize
+// RUSTMLX_GGUF_Q4K   a GGUF file with Q4_K tensors (e.g. the reference quantiser's `--allow-requantize
 //                    <q8_0 file> <out> Q4_K_M`)
 //                    Q4_K_M files also hold the Q6_K tensors (token_embd, attn_v, some ffn_down)
 // RUSTMLX_GGUF_F32 / RUSTMLX_GGUF_Q4K_F32 (optional): the same files converted to F32 by
-//                    `llama-quantize --allow-requantize <file> <out> F32`, i.e. dequantised by
-//                    llama.cpp's own `dequantize_row_*`; then the agreement is measured.
+//                    the reference quantiser's `--allow-requantize <file> <out> F32`, i.e. dequantised by
+//                    the GGUF reference's own `dequantize_row_*`; then the agreement is measured.
 //
 // cargo test --release -p rustmlx --test gguf_quant -- --ignored --nocapture
 
@@ -102,11 +102,11 @@ mod mini_gguf {
 }
 
 /// Checks every 2-D tensor of the formats `fmts` in the GGUF file `path`: GPU dequant finite
-/// and == the independent decoder, and (with `f32_path`, llama.cpp's F32 copy of the same
-/// file) the number of weights that differ from llama.cpp's `dequantize_row_*`. The tensors
+/// and == the independent decoder, and (with `f32_path`, the GGUF reference's F32 copy of the same
+/// file) the number of weights that differ from the GGUF reference's `dequantize_row_*`. The tensors
 /// of the first and last layers and `output` also run on the CPU stream and through the decode
 /// matvec and a tiled prefill (== the contract's unfused segmented graph, bit for bit). Returns
-/// (format, tensors, weights, weights differing from llama.cpp) per format present.
+/// (format, tensors, weights, weights differing from the GGUF reference) per format present.
 fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(GgufFormat, usize, usize, usize)> {
     let reference = f32_path.map(|p| (mini_gguf::read(p), p));
     let infos = mini_gguf::read(path);
@@ -119,7 +119,7 @@ fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(Gg
             continue;
         }
         names.sort();
-        let (mut weights, mut llama_diff) = (0usize, 0usize);
+        let (mut weights, mut ref_diff) = (0usize, 0usize);
         for name in &names {
             let i = &infos[*name];
             let (k, n) = (i.ne[0] as usize, i.ne[1] as usize);
@@ -133,7 +133,7 @@ fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(Gg
                 let ri = &ref_infos[*name];
                 assert_eq!(ri.ty, 0, "{name}: reference file tensor is not F32");
                 let b = mini_gguf::tensor_bytes(ref_path, ri.offset, n * k * 4);
-                llama_diff += b.chunks(4).zip(&deq).filter(|(c, d)| u32::from_le_bytes((*c).try_into().unwrap()) != **d).count();
+                ref_diff += b.chunks(4).zip(&deq).filter(|(c, d)| u32::from_le_bytes((*c).try_into().unwrap()) != **d).count();
             }
             weights += n * k;
             if !full {
@@ -152,9 +152,9 @@ fn real_file(path: &str, f32_path: Option<&str>, fmts: &[GgufFormat]) -> Vec<(Gg
         }
         eprintln!("{path}: {fmt:?}: {} tensors, {weights} weights: finite, == independent decoder, layers 0/{last}/output also CPU stream and matvec/matmul == unfused", names.len());
         if reference.is_some() {
-            eprintln!("{path}: {fmt:?}: llama.cpp dequantize_row_* (F32 copy) differs in {llama_diff} of {weights} weights");
+            eprintln!("{path}: {fmt:?}: GGUF reference dequantize_row_* (F32 copy) differs in {ref_diff} of {weights} weights");
         }
-        report.push((fmt, names.len(), weights, llama_diff));
+        report.push((fmt, names.len(), weights, ref_diff));
     }
     report
 }
@@ -167,7 +167,7 @@ fn real(fmt: GgufFormat, var: &str, f32_var: &str) {
     let f32_path = std::env::var(f32_var).ok();
     let report = real_file(&path, f32_path.as_deref(), &[fmt]);
     assert!(!report.is_empty(), "no {fmt:?} tensors in {path}");
-    assert!(report.iter().all(|r| r.3 == 0), "f32 dequant is expected to agree with llama.cpp bit for bit");
+    assert!(report.iter().all(|r| r.3 == 0), "f32 dequant is expected to agree with the GGUF reference bit for bit");
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn real_q6_k_tensors() {
 }
 
 /// RUSTMLX_GGUF_MIX: comma-separated `quantised.gguf=f32.gguf` pairs (the F32 copy made by
-/// `llama-quantize --allow-requantize <file> <out> F32`), e.g. Q5_K_M, Q3_K_M, Q2_K, Q4_0,
+/// the reference quantiser's `--allow-requantize <file> <out> F32`), e.g. Q5_K_M, Q3_K_M, Q2_K, Q4_0,
 /// Q4_1, Q5_0, Q5_1, IQ4_NL and IQ4_XS copies of one model. Every supported format in every
 /// file is checked; the per-format totals are printed and must show no difference.
 #[test]
@@ -208,7 +208,7 @@ fn real_mixed_files() {
         }
     }
     for (fmt, (t, w, diff)) in &total {
-        eprintln!("total {fmt}: {t} tensors, {w} weights, {diff} differ from llama.cpp");
+        eprintln!("total {fmt}: {t} tensors, {w} weights, {diff} differ from the GGUF reference");
     }
-    assert!(total.values().all(|v| v.2 == 0), "f32 dequant is expected to agree with llama.cpp bit for bit");
+    assert!(total.values().all(|v| v.2 == 0), "f32 dequant is expected to agree with the GGUF reference bit for bit");
 }

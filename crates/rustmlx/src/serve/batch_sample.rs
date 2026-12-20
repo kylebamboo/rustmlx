@@ -28,7 +28,7 @@ pub(super) fn sample_for_slot(
         }
         let step_idx = act.completion_tokens;
         let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx)?
+        sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?
     };
     if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
         flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
@@ -45,7 +45,8 @@ pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
         let Some(act) = slot.active.as_ref() else { continue };
         if act.prefill_pos < act.job.prompt_tokens.len()
             || act.pending_token.is_some()
-            || act.grammar_session.is_some()
+            || act.grammar_engaged()
+            || act.job.ext.is_active()
             || !act.job.params.is_basic()
             || act.job.params.validate().is_err()
         {
@@ -140,7 +141,7 @@ pub(super) fn parallel_pre_sample(
                 }
                 let step_idx = act.completion_tokens;
                 let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
-                *out_slot = Some(sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx));
+                *out_slot = Some(sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext));
             });
         }
     });
@@ -185,6 +186,7 @@ fn verify_one_mtp_slot(
         let g_step = act_ref.grammar_session.as_mut().zip(vocab_trie);
         let v_tok = sample_one(
             row, &act_ref.job.params, &mut act_ref.sampler, g_step, act_ref.job.seed, act_ref.completion_tokens,
+            &mut act_ref.job.ext,
         )?;
         let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok)?;
         if v_tok == d_tok {

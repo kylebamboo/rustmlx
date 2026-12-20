@@ -1,6 +1,6 @@
 //! The GGUF quantiser end to end: `gguf_quantize::quantize_gguf` on synthetic dense models
 //! (types chosen, bytes, metadata, loading), its error policy, and (ignored, env vars) the
-//! comparison with `llama-quantize` on a real model. docs/QUANTIZE.md.
+//! comparison with the reference quantiser on a real model. docs/QUANTIZE.md.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use reference::gguf::GgufFormat;
@@ -20,10 +20,12 @@ const HD: usize = 64;
 const V: usize = 64;
 const TOKENS: [u32; 5] = [1, 5, 9, 2, 33];
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-quantize-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
+fn tmp(name: &str) -> TmpPath {
+    TmpPath::new("rustmlx-quantize", name)
 }
 
 fn metadata(arch: &str) -> Vec<(String, Value)> {
@@ -95,7 +97,7 @@ fn write_model(path: &Path, md: &[(String, Value)], t: &[(TensorSpec, Vec<f32>)]
     w.finish().unwrap();
 }
 
-/// llama.cpp's Q4_K_M choice for this model: Q6_K for the tied embedding and for attn_v /
+/// The GGUF reference's Q4_K_M choice for this model: Q6_K for the tied embedding and for attn_v /
 /// ffn_down of layers use_more_bits(i, 8) = {0, 3, 6, 7}; Q4_K for the other matrices.
 fn q4_k_m_type(name: &str) -> GgmlType {
     let more = [0, 3, 6, 7].iter().any(|i| name.starts_with(&format!("blk.{i}.")));
@@ -105,6 +107,36 @@ fn q4_k_m_type(name: &str) -> GgmlType {
 fn logits(path: &Path, dev: Device) -> Vec<f32> {
     let m = Gguf::open(path, dev).unwrap().load_model().unwrap();
     m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_vec().unwrap()
+}
+
+/// Loading releases each repacked block-quantised tensor's file pages once it is repacked (the resident
+/// set does not keep both copies), and the file view still reads the same bytes afterwards. A Q4_K tensor
+/// is not repacked (the model views the file's bytes in place, or copies them to stack projections), so
+/// its pages are not released.
+#[test]
+fn loading_releases_quantised_file_pages_and_keeps_the_bytes() {
+    let src = tmp("release-dense.gguf");
+    write_model(&src, &metadata("qwen3"), &model(3));
+    let out = tmp("release-q4_k_m.gguf");
+    quantize_gguf(&src, &out, QuantType::Q4KM, &QuantizeOptions { threads: 2, ..Default::default() }).unwrap();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let g = Gguf::open(&out, dev).unwrap();
+        let before: Vec<Vec<u8>> = g.tensors().iter().map(|t| g.raw_bytes(&t.name).unwrap()).collect();
+        assert_eq!(g.released_bytes(), 0);
+        let m = g.load_model().unwrap();
+        let repacked: usize = g
+            .tensors()
+            .iter()
+            .filter(|t| t.ty.dtype().is_none() && !rustmlx::GgufFormat::from_ggml_type(t.ty.id()).is_some_and(|f| f.verbatim()))
+            .map(|t| t.nbytes)
+            .sum();
+        assert!(repacked > 0, "the Q6_K tensors");
+        assert_eq!(g.released_bytes(), repacked, "{dev:?}");
+        for (t, b) in g.tensors().iter().zip(&before) {
+            assert_eq!(&g.raw_bytes(&t.name).unwrap(), b, "{dev:?}: {} reads back unchanged", t.name);
+        }
+        assert!(m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_vec().unwrap().iter().all(|x: &f32| x.is_finite()));
+    }
 }
 
 #[test]
@@ -128,7 +160,7 @@ fn quantised_files_have_the_right_types_bytes_and_metadata() {
         assert_eq!(got, &want, "{tag}");
         // tensors: same order, names and dims; types by the rules; bytes = the encoder's
         assert_eq!(g.tensors().len(), t.len());
-        // written in llama-quantize's order: by layer (-1 first), then name
+        // written in the reference quantiser's order: by layer (-1 first), then name
         let layer = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1);
         let mut want_order: Vec<&str> = t.iter().map(|(s, _)| s.name.as_str()).collect();
         want_order.sort_by_key(|n| (layer(n), n.to_string()));
@@ -202,7 +234,7 @@ fn errors_and_fallbacks() {
     let tq = one_tensor("blk.0.attn_q.weight", GgmlType::F32, vec![288, 2], ramp(576));
     assert_eq!(run(&md, &tq, QuantType::Q4KM, "fb4").unwrap(), GgmlType::Q5_0);
     assert_eq!(run(&md, &tq, QuantType::Q4K, "fb4p").unwrap(), GgmlType::Q5_0);
-    // row length 40: no block type fits, F16 (as llama.cpp)
+    // row length 40: no block type fits, F16 (as the GGUF reference)
     let t = one_tensor("blk.0.attn_q.weight", GgmlType::F32, vec![40, 2], ramp(80));
     assert_eq!(run(&md, &t, QuantType::Q8_0, "f16").unwrap(), GgmlType::F16);
     // 1-D, [K, 1] (ggml_n_dims 1), norms and non-"weight" tensors are copied
@@ -229,24 +261,24 @@ fn errors_and_fallbacks() {
     assert!(matches!(run(&gemma, &t, QuantType::Q4KM, "arch"), Err(Error::Format(_) | Error::Unsupported(_))));
 }
 
-/// Our quantiser against `llama-quantize` on a real model, per tensor. Set
-/// `RUSTMLX_QUANT_SRC` to an F16/F32 GGUF and `RUSTMLX_QUANT_LLAMA_Q8_0`,
-/// `RUSTMLX_QUANT_LLAMA_Q6_K`, `RUSTMLX_QUANT_LLAMA_Q4_K_M` (any subset) to `llama-quantize`'s
+/// Our quantiser against the reference quantiser on a real model, per tensor. Set
+/// `RUSTMLX_QUANT_SRC` to an F16/F32 GGUF and `RUSTMLX_QUANT_REF_Q8_0`,
+/// `RUSTMLX_QUANT_REF_Q6_K`, `RUSTMLX_QUANT_REF_Q4_K_M` (any subset) to the reference quantiser's
 /// outputs of it.
 #[test]
-#[ignore = "needs RUSTMLX_QUANT_SRC and RUSTMLX_QUANT_LLAMA_* (llama-quantize outputs)"]
+#[ignore = "needs RUSTMLX_QUANT_SRC and RUSTMLX_QUANT_REF_* (reference quantiser outputs)"]
 fn agrees_with_llama_quantize() {
     let src = PathBuf::from(std::env::var("RUSTMLX_QUANT_SRC").expect("RUSTMLX_QUANT_SRC"));
     let mut any = false;
     for (qt, env) in [(QuantType::Q8_0, "Q8_0"), (QuantType::Q6K, "Q6_K"), (QuantType::Q4KM, "Q4_K_M")] {
-        let Ok(theirs) = std::env::var(format!("RUSTMLX_QUANT_LLAMA_{env}")) else { continue };
+        let Ok(theirs) = std::env::var(format!("RUSTMLX_QUANT_REF_{env}")) else { continue };
         any = true;
         let out = tmp(&format!("ours-{env}.gguf"));
         quantize_gguf(&src, &out, qt, &QuantizeOptions::default()).unwrap();
         let (a, b, s) = (Gguf::open(&out, Device::Cpu).unwrap(), Gguf::open(&theirs, Device::Cpu).unwrap(), Gguf::open(&src, Device::Cpu).unwrap());
         let (mut same, mut total, mut quantised, mut weights) = (0, 0, 0, 0usize);
         for ta in a.tensors() {
-            let tb = b.info(&ta.name).unwrap_or_else(|| panic!("{env}: llama.cpp has no {}", ta.name));
+            let tb = b.info(&ta.name).unwrap_or_else(|| panic!("{env}: the GGUF reference has no {}", ta.name));
             assert_eq!((ta.ty, &ta.dims), (tb.ty, &tb.dims), "{env} {}: type or shape differs", ta.name);
             let (ra, rb) = (a.raw_bytes(&ta.name).unwrap(), b.raw_bytes(&ta.name).unwrap());
             total += 1;
@@ -285,16 +317,16 @@ fn agrees_with_llama_quantize() {
         println!("{env}: whole file byte-identical: {whole}");
         assert_eq!(same, total, "{env}");
     }
-    assert!(any, "set at least one RUSTMLX_QUANT_LLAMA_* variable");
+    assert!(any, "set at least one RUSTMLX_QUANT_REF_* variable");
 }
 
-/// Review fixes: `q4_k` is llama-quantize's alias of the Q4_K_M mix; the output may not be the
+/// Review fixes: `q4_k` is the reference quantiser's alias of the Q4_K_M mix; the output may not be the
 /// input file; q4_k_m needs block_count.
 #[test]
 fn quantize_cli_semantics() {
     assert_eq!(QuantType::parse("q4_k"), Some(QuantType::Q4KM));
     assert_eq!(QuantType::parse("Q4_K_PURE"), Some(QuantType::Q4K));
-    let dir = std::env::temp_dir().join(format!("rustmlx-qcli-{}", std::process::id()));
+    let dir = tmp("qcli");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("same.gguf");
     write_model(&p, &metadata("qwen3"), &model(3));
@@ -310,7 +342,7 @@ use rustmlx::gguf_quantize::QuantImatrix;
 use rustmlx::imatrix::{Imatrix, ImatrixEntry, ImatrixFormat};
 
 /// An imatrix for `model`: Σx² per input column for every matrix except `blk.1.attn_q`
-/// (left out) and token_embd (absent, as llama-imatrix never records a get_rows).
+/// (left out) and token_embd (absent, as the reference imatrix tool never records a get_rows).
 fn synthetic_imatrix(t: &[(TensorSpec, Vec<f32>)]) -> Imatrix {
     let mut r = Rng::new(77);
     let mut entries = std::collections::BTreeMap::new();
@@ -340,10 +372,10 @@ fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
     let weights = im.quant_weights();
     for qt in [QuantType::Q4KM, QuantType::Q8_0] {
         let out = tmp(&format!("im-{qt:?}.gguf"));
-        let opts = QuantizeOptions { threads: 2, imatrix: Some(qim.clone()) };
+        let opts = QuantizeOptions { threads: 2, imatrix: Some(qim.clone()), ..Default::default() };
         let report = quantize_gguf(&src, &out, qt, &opts).unwrap();
         let g = Gguf::open(&out, Device::Cpu).unwrap();
-        // metadata: llama-quantize's imatrix keys after general.file_type
+        // metadata: the reference quantiser's imatrix keys after general.file_type
         let keys: Vec<&str> = g.header().metadata.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys[keys.len() - 6..],
@@ -366,7 +398,7 @@ fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
                 _ => GgufFormat::Q6K,
             };
             let w = weights.get(&spec.name);
-            // "weighted" only where the encoder uses the weights (Q8_0 ignores them, as llama.cpp)
+            // "weighted" only where the encoder uses the weights (Q8_0 ignores them, as the GGUF reference)
             assert_eq!(r.imatrix, w.is_some() && fmt != GgufFormat::Q8_0, "{}", spec.name);
             let want: Vec<u8> = match w {
                 Some(w) => v.chunks(spec.dims[0]).flat_map(|row| reference::gguf_quant::quantize(fmt, row, Some(w)).unwrap()).collect(),
@@ -376,7 +408,7 @@ fn imatrix_quantisation_uses_the_weights_and_records_metadata() {
         }
         // the weights change k-quant bytes (not Q8_0's)
         let plain = tmp(&format!("im-plain-{qt:?}.gguf"));
-        quantize_gguf(&src, &plain, qt, &QuantizeOptions { threads: 2, imatrix: None }).unwrap();
+        quantize_gguf(&src, &plain, qt, &QuantizeOptions { threads: 2, imatrix: None, ..Default::default() }).unwrap();
         let p = Gguf::open(&plain, Device::Cpu).unwrap();
         let same = p.raw_bytes("blk.0.ffn_up.weight").unwrap() == g.raw_bytes("blk.0.ffn_up.weight").unwrap();
         assert_eq!(same, qt == QuantType::Q8_0, "{qt:?}");
@@ -394,13 +426,13 @@ fn imatrix_errors() {
     write_model(&src, &metadata("qwen3"), &t);
     let run = |im: Imatrix, tag: &str| {
         let out = tmp(&format!("im-err-{tag}.gguf"));
-        let r = quantize_gguf(&src, &out, QuantType::Q4KM, &QuantizeOptions { threads: 1, imatrix: Some(QuantImatrix { file_name: "x.gguf".into(), imatrix: im }) });
+        let r = quantize_gguf(&src, &out, QuantType::Q4KM, &QuantizeOptions { threads: 1, imatrix: Some(QuantImatrix { file_name: "x.gguf".into(), imatrix: im }), ..Default::default() });
         if r.is_err() {
             assert!(!out.exists(), "{tag}: partial output left behind");
         }
         r
     };
-    // a size mismatch is an error (llama-quantize throws) ...
+    // a size mismatch is an error (the reference quantiser throws) ...
     let mut im = synthetic_imatrix(&t);
     im.entries.get_mut("blk.0.ffn_up.weight").unwrap().in_sum2.pop();
     let e = run(im, "size").unwrap_err().to_string();
@@ -416,18 +448,18 @@ fn imatrix_errors() {
     assert!(run(im, "inf").unwrap_err().to_string().contains("non-finite"));
 }
 
-/// Our quantiser with an imatrix against `llama-quantize --imatrix` on a real model, whole file.
-/// `RUSTMLX_QUANT_SRC` (F16 GGUF), `RUSTMLX_IMATRIX` (llama-imatrix output, GGUF or .dat) and
-/// `RUSTMLX_QUANT_LLAMA_IM_{Q8_0,Q6_K,Q4_K_M}` (any subset): `llama-quantize --imatrix` outputs.
-/// The imatrix file name must be the same as the one llama-quantize was given (it is recorded).
+/// Our quantiser with an imatrix against the reference quantiser's `--imatrix` on a real model, whole file.
+/// `RUSTMLX_QUANT_SRC` (F16 GGUF), `RUSTMLX_IMATRIX` (the reference imatrix tool's output, GGUF or .dat) and
+/// `RUSTMLX_QUANT_REF_IM_{Q8_0,Q6_K,Q4_K_M}` (any subset): the reference quantiser's `--imatrix` outputs.
+/// The imatrix file name must be the same as the one the reference quantiser was given (it is recorded).
 #[test]
-#[ignore = "needs RUSTMLX_QUANT_SRC, RUSTMLX_IMATRIX and RUSTMLX_QUANT_LLAMA_IM_*"]
+#[ignore = "needs RUSTMLX_QUANT_SRC, RUSTMLX_IMATRIX and RUSTMLX_QUANT_REF_IM_*"]
 fn agrees_with_llama_quantize_imatrix() {
     let src = PathBuf::from(std::env::var("RUSTMLX_QUANT_SRC").expect("RUSTMLX_QUANT_SRC"));
     let im = QuantImatrix::open(std::env::var("RUSTMLX_IMATRIX").expect("RUSTMLX_IMATRIX")).unwrap();
     let mut any = false;
     for (qt, env) in [(QuantType::Q8_0, "Q8_0"), (QuantType::Q6K, "Q6_K"), (QuantType::Q4KM, "Q4_K_M")] {
-        let Ok(theirs) = std::env::var(format!("RUSTMLX_QUANT_LLAMA_IM_{env}")) else { continue };
+        let Ok(theirs) = std::env::var(format!("RUSTMLX_QUANT_REF_IM_{env}")) else { continue };
         any = true;
         let out = tmp(&format!("ours-im-{env}.gguf"));
         let report = quantize_gguf(&src, &out, qt, &QuantizeOptions { imatrix: Some(im.clone()), ..Default::default() }).unwrap();
@@ -438,14 +470,14 @@ fn agrees_with_llama_quantize_imatrix() {
         println!("{env}: {same}/{} tensors byte-identical ({weighted} with imatrix weights); whole file identical: {whole}", a.tensors().len());
         assert!(whole, "{env}");
     }
-    assert!(any, "set at least one RUSTMLX_QUANT_LLAMA_IM_*");
+    assert!(any, "set at least one RUSTMLX_QUANT_REF_IM_*");
 }
 
-// ---- llama.cpp's 70B rule and the Q5_0 fallback, against llama-quantize -----------------------
+// ---- the GGUF reference's 70B rule and the Q5_0 fallback, against the reference quantiser -----------------------
 
 /// A synthetic dense GGUF (F16 matrices, F32 norms) with `layers` layers, embedding 256, `kv`
 /// KV heads of 64 (4 query heads), feed-forward 288 (ffn_down rows of 288 are not a multiple of
-/// 256: Q4_K falls back to Q5_0, Q6_K to Q8_0), tied embedding, written in llama-quantize's
+/// 256: Q4_K falls back to Q5_0, Q6_K to Q8_0), tied embedding, written in the reference quantiser's
 /// tensor order.
 fn big_model(path: &Path, arch: &str, layers: usize, kv: usize) {
     const E: usize = 256;
@@ -487,20 +519,20 @@ fn big_model(path: &Path, arch: &str, layers: usize, kv: usize) {
         add(format!("{b}.ffn_norm.weight"), vec![E]);
         add(format!("{b}.ffn_up.weight"), vec![E, FF]);
     }
-    // llama-quantize's order: by layer, then name (the -1 layer first)
+    // The reference quantiser's order: by layer, then name (the -1 layer first)
     t.sort_by_key(|(s, _)| (s.name.strip_prefix("blk.").and_then(|x| x.split('.').next()).and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1), s.name.clone()));
     write_model(path, &md, &t);
 }
 
-/// llama.cpp's LLM_TYPE_70B q4_k_m rule (Q4_K attn_v raised to Q5_K: llama with 80 layers and
+/// The GGUF reference's 70B-model q4_k_m rule (Q4_K attn_v raised to Q5_K: llama with 80 layers and
 /// GQA, qwen2 with 80 layers; not llama 80 layers without GQA, nor qwen3) and the Q4_K -> Q5_0
-/// row-length fallback, on synthetic 80-layer models, against `llama-quantize ... Q4_K_M`
-/// (`RUSTMLX_LLAMA_QUANTIZE`, the binary), whole file. Also pure Q4_K and Q5_0 through the
+/// row-length fallback, on synthetic 80-layer models, against the reference quantiser's `Q4_K_M`
+/// (`RUSTMLX_REF_QUANTIZE`, the binary), whole file. Also pure Q4_K and Q5_0 through the
 /// imatrix-free path.
 #[test]
-#[ignore = "needs RUSTMLX_LLAMA_QUANTIZE (the llama-quantize binary)"]
+#[ignore = "needs RUSTMLX_REF_QUANTIZE (the reference quantiser binary)"]
 fn rule_70b_and_q5_0_fallback_agree_with_llama_quantize() {
-    let lq = std::env::var("RUSTMLX_LLAMA_QUANTIZE").expect("RUSTMLX_LLAMA_QUANTIZE");
+    let lq = std::env::var("RUSTMLX_REF_QUANTIZE").expect("RUSTMLX_REF_QUANTIZE");
     for (arch, layers, kv, bump) in [("llama", 80, 2, true), ("qwen2", 80, 4, true), ("llama", 80, 4, false), ("qwen3", 80, 2, false), ("llama", 8, 2, false)] {
         let tag = format!("{arch}-{layers}-{kv}");
         let src = tmp(&format!("big-{tag}.gguf"));
@@ -529,7 +561,7 @@ fn rule_70b_and_q5_0_fallback_agree_with_llama_quantize() {
                 None => {}
             }
             let st = cmd.arg(&src).arg(&theirs).arg(name).output().unwrap();
-            assert!(st.status.success(), "{tag}: llama-quantize failed: {}", String::from_utf8_lossy(&st.stderr));
+            assert!(st.status.success(), "{tag}: the reference quantiser failed: {}", String::from_utf8_lossy(&st.stderr));
             let ours = tmp(&format!("big-{tag}-{name}-{extra:?}-ours.gguf"));
             let imatrix = (extra == Some("--imatrix")).then(|| QuantImatrix::open(&im_path).unwrap());
             quantize_gguf(&src, &ours, qt, &QuantizeOptions { imatrix, ..Default::default() }).unwrap();
@@ -568,7 +600,7 @@ fn plan_70b_rule_and_fallbacks() {
         let g = Gguf::open(&src, Device::Cpu).unwrap();
         let types = rustmlx::gguf_quantize::plan(&g, QuantType::Q4KM).unwrap();
         let (mut i_v, mut i_down) = (0, 0);
-        for &i in &rustmlx::gguf_quantize::llama_order(g.tensors()) {
+        for &i in &rustmlx::gguf_quantize::reference_order(g.tensors()) {
             let (t, ty) = (&g.tensors()[i], types[i]);
             let more = |i: usize| !(10..70).contains(&i) || (i - 10) % 3 == 2; // use_more_bits(i, 80)
             if t.name.ends_with("attn_v.weight") {
@@ -585,8 +617,8 @@ fn plan_70b_rule_and_fallbacks() {
     }
 }
 
-/// Review fixes: (a) weighted Q4_K/Q5_K with all-zero importance gives llama.cpp's NaN scale,
-/// refused like llama-quantize's validation (not a silent d = 0 block); (b) an
+/// Review fixes: (a) weighted Q4_K/Q5_K with all-zero importance gives the GGUF reference's NaN scale,
+/// refused like the reference quantiser's validation (not a silent d = 0 block); (b) an
 /// imatrix whose counts do not match its sums' matrices is a format error.
 #[test]
 fn review_fixes_degenerate_weights_q8_fallback_imatrix_shape() {
@@ -595,7 +627,7 @@ fn review_fixes_degenerate_weights_q8_fallback_imatrix_shape() {
         let r = reference::gguf_quant::quantize(fmt, &row, Some(&[0.0; 256]));
         assert!(r.is_err(), "{fmt:?}: all-zero importance must be refused, got a block");
     }
-    // (a Q8_0 target with an unfit row length falls back to F16, as the installed llama-quantize
+    // (a Q8_0 target with an unfit row length falls back to F16, as the installed reference quantiser
     // does: covered by `errors_and_fallbacks`)
     // imatrix: in_sum2 [4, 1] with counts [1, 2]
     let md = vec![("general.type".to_string(), Value::String("imatrix".into()))];

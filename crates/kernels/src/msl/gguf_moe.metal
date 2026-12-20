@@ -1,12 +1,19 @@
 // Gathered GGUF matmul over packed block-quantised experts (docs/FP_CONTRACT.md "Mixture of
 // experts", "Quantised matmul family"): y[t, j, :] = x[t, j, :] @ W[idx[t, j]]^T with W the
 // repacked GGUF planes of an [E, N, K] tensor (QS [E*N, K/PER], META [E*N, ..]: expert e's
-// rows are stored rows e*N .. e*N + N-1). Every output is gguf_matmul's (f32 weights,
+// rows are stored rows e*N .. e*N + N-1, or e*S .. e*S + N-1 for a weight viewed with an expert stride S rows). Every output is gguf_matmul's (f32 weights,
 // 256-element segment chains, left fold, one rounding); only the schedule differs. The
 // expert's rows are reached by a row offset c0 = e * N inside the GGUF word sources
 // (RxQmvGguf, RxGgufTile), exactly as `gather_qmatvec` / `gather_qmatmul` offset the MLX
 // planes. An index >= E gives a row of the canonical NaN. Buffers: x 0, QS 1, META 2, Y 4,
 // params 5, idx 6 (decode) or bucket scratch 7 (prefill): fixed, whatever E.
+
+// Stored rows between consecutive experts of a GGUF weight: `w_es` (set by the host from the weight's strides)
+// when the weight is a view that skips rows (the gate or up half of a fused gate_up stack, [E, 2I, K] viewed as
+// [E, I, K]), else the expert's own `own_rows` (0: contiguous).
+static inline uint rx_gg_exp_rows(constant RxGatherParams& P, uint own_rows) {
+    return P.w_es != 0 ? uint(P.w_es) : own_rows;
+}
 
 // Grid (ceil(N / 32), T * kk); 32 * nsg threads: qmatvec's schedule on the row's expert.
 template <typename T, typename F>
@@ -28,7 +35,7 @@ template <typename T, typename F>
         return;
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
-    const RxQmvGguf<T, F> src{QS, MT, P.k, e * P.n}; // the host checks E * N < 2^32
+    const RxQmvGguf<T, F> src{QS, MT, P.k, e * rx_gg_exp_rows(P, P.n)}; // the host checks E * rows < 2^32
     float tot[1];
     Disp::template rows<1>(A, a_base, P.x_cs, &src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if (lt.x < 32u && n0 + lt.x < P.n) C[ulong(r) * P.n + n0 + lt.x] = T::store(tot[0]);
@@ -85,7 +92,7 @@ template <typename T, typename F>
         return;
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
-    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
+    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * rx_gg_exp_rows(P, P.n)}, {UQ, UM, P.k, e * rx_gg_exp_rows(P, P.n)}};
     float tot[2];
     Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if (out) {
@@ -118,7 +125,7 @@ template <typename T, typename F>
         return;
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
-    const RxQmvGguf<T, F> src{QS, MT, P.k, e * P.n};
+    const RxQmvGguf<T, F> src{QS, MT, P.k, e * rx_gg_exp_rows(P, P.n)};
     float tot[1];
     Disp::template rows<1>(A, a_base, P.x_cs, &src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if ((lt.x >> 3) == 0u && n0 + col_l < P.n) C[ulong(r) * P.n + n0 + col_l] = T::store(tot[0]);
@@ -146,7 +153,7 @@ template <typename T, typename F>
         return;
     }
     const long a_base = P.x_off + long(t) * P.x_ts + long(j) * P.x_js;
-    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * P.n}, {UQ, UM, P.k, e * P.n}};
+    const RxQmvGguf<T, F> src[2] = {{GQ, GM, P.k, e * rx_gg_exp_rows(P, P.n)}, {UQ, UM, P.k, e * rx_gg_exp_rows(P, P.n)}};
     float tot[2];
     Disp::template rows<2>(A, a_base, P.x_cs, src, P.n, P.k, n0, lt.x, tpg.x / 32u, sm, tot);
     if (out) {
@@ -172,7 +179,7 @@ template <typename T, typename F, typename C, bool PF = false>
     device const uint* rows;
     if (!rx_gather_item<T, C>(sc, P, Y, tg, lt, e, rows, len)) return;
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
-    RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k, e * P.n};
+    RxGgufTile<T, C, F> lb{QS, MT, P.n, P.k, e * rx_gg_exp_rows(P, P.n)};
     RxGatherEpi<T> epi{Y, rows, P.n};
     rx_mm_tiles<T, C, PF, RX_QSEG>(la, lb, len, P.n, P.k, 0, tg.x * C::BN, lt, sm, epi);
 }
@@ -194,7 +201,7 @@ template <typename T, typename F, typename C>
     if (!rx_gather_item<T, C>(sc, P, Y, tg, lt, e, rows, len)) return;
     const uint n_rows = P.k, k_cols = P.n;
     RxGatherRowsTile<T, C, C::BM> la{A, rows, P, len};
-    RxGgufTileT<T, C, F> lb{QS, MT, n_rows, k_cols, e * n_rows};
+    RxGgufTileT<T, C, F> lb{QS, MT, n_rows, k_cols, e * rx_gg_exp_rows(P, n_rows)};
     RxGatherEpi<T> epi{Y, rows, k_cols};
     rx_mm_tiles<T, C, false, 0>(la, lb, len, k_cols, n_rows, 0, tg.x * C::BN, lt, sm, epi);
 }

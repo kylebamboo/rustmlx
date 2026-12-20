@@ -11,7 +11,7 @@ use super::radix::{
 };
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
-use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
+use crate::mtp::{MtpHeadRef, MtpState};
 use crate::{Array, Device, Error, Result};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -101,7 +101,12 @@ impl CoopChunkPolicy {
         let arch_floor = arch_prefill_floor(model);
         let mem_ceiling = if model.device == Device::Gpu {
             let avail = crate::device_info().map_or(u64::MAX, |i| i.recommended_working_set);
-            let weights = crate::alloc::live_bytes().max(0) as u64;
+            // every owned buffer of the process (other models, draft / projector weights, caches, scratch) plus the
+            // quantised weights every loaded model views in place from a mapped file (`mapped_view_bytes`), or this
+            // model's own mapped bytes if more (float tensors too): `live_bytes` would count each mapped file whole,
+            // next to the tensors copied out of it
+            let mapped = (crate::alloc::mapped_view_bytes().max(0) as u64).max(model.weight_bytes_split().1 as u64);
+            let weights = (crate::alloc::owned_bytes().max(0) as u64).saturating_add(mapped);
             let kv_all = estimate_slot_kv_bytes(model, ctx_size, kv_cfg).saturating_mul(slots as u64);
             memory_headroom_ceiling(avail, weights.saturating_add(kv_all))
         } else {
@@ -202,13 +207,15 @@ pub(super) fn select_piggyback_prefill(
         return None;
     }
     let mut act = slot.active.take()?;
-    late_bind_radix_prefix(radix, clock, slot, &mut act, allow_prefix_reuse);
+    late_bind_radix_prefix(model, radix, clock, slot, &mut act, allow_prefix_reuse);
     let prompt_len = act.job.prompt_tokens.len();
     let start = act.prefill_pos;
     if start >= prompt_len {
         slot.active = Some(act);
         return None;
     }
+    // `forward` splits calls longer than the cache's chunk; the batched forward does not
+    let step_prefill_chunk = slot.cache.config().chunk().map_or(step_prefill_chunk, |c| step_prefill_chunk.min(c.max(1)));
     let end = next_prefill_end(
         start,
         step_prefill_chunk,
@@ -220,7 +227,8 @@ pub(super) fn select_piggyback_prefill(
             act.prompt_anchor_at,
         ],
     );
-    if end <= start {
+    // a non-causal image block runs in the single-slot path, whole
+    if end <= start || (model.whole_images_per_forward() && act.job.prompt_tokens[start..].iter().any(|&t| crate::vision::media::is_media(t))) {
         slot.active = Some(act);
         return None;
     }
@@ -234,13 +242,13 @@ pub(super) fn select_piggyback_prefill(
 /// at `prefill_pos`. Returns the new `mtp_last_hc` to include in `crate::eval(&roots)`.
 pub(super) fn advance_prefill_mtp(
     model: &LlamaModel,
-    q4_mtp: Option<&Qwen4MtpHead>,
+    mtp_head: Option<MtpHeadRef<'_>>,
     slot: &mut EngineSlot,
     prefill_pos: usize,
     chunk: &[u32],
     ch_hc: Option<Array>,
 ) -> Result<Option<Array>> {
-    match (q4_mtp, slot.mtp_state.as_mut(), ch_hc) {
+    match (mtp_head, slot.mtp_state.as_mut(), ch_hc) {
         (Some(mtp), Some(ms), Some(ch_hc))
             if (prefill_pos == 0 && ms.is_empty())
                 || (prefill_pos > 0
@@ -276,10 +284,10 @@ pub(super) fn finish_prefill_chunk(
     slot.mtp_last_hc = new_last_hc;
     slot.cached_tokens.extend_from_slice(&act.job.prompt_tokens[act.prefill_pos..end]);
     act.prefill_pos = end;
-    let export_mtp = |s: &EngineSlot| -> Option<(Qwen4MtpState, Array)> {
+    let export_mtp = |s: &EngineSlot| -> Option<(MtpState, Option<Array>)> {
         match (s.mtp_state.as_ref(), s.mtp_last_hc.as_ref()) {
             (Some(ms), Some(hc)) if ms.len() + 1 == s.cached_tokens.len() => {
-                Some((ms.clone(), hc.clone()))
+                Some((ms.clone(), Some(hc.clone())))
             }
             _ => None,
         }
@@ -294,7 +302,7 @@ pub(super) fn finish_prefill_chunk(
             && act.job.cache_prompt
             && let Ok(shared) = slot.cache.export_shared_prefix()
         {
-            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
+            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
         }
     }
     if act.shared_anchor_at == Some(end) {
@@ -307,7 +315,7 @@ pub(super) fn finish_prefill_chunk(
             && act.job.cache_prompt
             && let Ok(shared) = slot.cache.export_shared_prefix()
         {
-            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock);
+            radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
         }
     }
     if act.body_anchor_at == Some(end) {
@@ -368,10 +376,11 @@ pub(super) fn complete_slot(
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
     let n_gen = act.completion_tokens;
     eprintln!(
-        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{})",
+        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
         slot.id, act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
-        n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix()
+        n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix(), act.spec_stats.log_suffix()
     );
+    sched.metrics.record_completion(act);
     *clock += 1;
     slot.last_used = *clock;
     publish_completed_anchors(

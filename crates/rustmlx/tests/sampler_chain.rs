@@ -1,4 +1,4 @@
-//! Integration tests for the `llama.cpp`-order Philox sampler chain
+//! Integration tests for the reference-order Philox sampler chain
 //! (`docs/FP_CONTRACT_SAMPLING_EXT.md`):
 //! - 0-ULP `GPU == CPU` parity across `F32`, `F16`, and `BF16` logits for every extended filter;
 //! - 100% token-for-token backward seed identity against `random::sample` and `generate_sampled`;
@@ -6,6 +6,10 @@
 //! - `rustmlx serve` HTTP acceptance of extended sampler fields and HTTP `400` refusal of Mirostat v1.
 
 #![allow(clippy::unwrap_used)]
+
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
 
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -92,8 +96,7 @@ fn make_tiny_gguf(path: &std::path::Path) {
 
 #[test]
 fn gpu_eq_cpu_and_backward_seed_identity_on_model_and_arrays() {
-    let dir = std::env::temp_dir().join(format!("rustmlx-sampler-chain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-sampler", "chain");
     let gguf_path = dir.join("tiny.gguf");
     make_tiny_gguf(&gguf_path);
 
@@ -172,7 +175,6 @@ fn gpu_eq_cpu_and_backward_seed_identity_on_model_and_arrays() {
             assert_eq!(got, want);
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn post_raw(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
@@ -192,8 +194,7 @@ fn post_raw(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String)
 
 #[test]
 fn serve_accepts_extended_samplers_and_rejects_mirostat_v1() {
-    let dir = std::env::temp_dir().join(format!("rustmlx-serve-sampler-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-serve", "sampler");
     let gguf_path = dir.join("tiny-serve.gguf");
     make_tiny_gguf(&gguf_path);
 
@@ -247,5 +248,4 @@ fn serve_accepts_extended_samplers_and_rejects_mirostat_v1() {
 
     handle.shutdown();
     let _ = th.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }

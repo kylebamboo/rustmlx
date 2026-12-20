@@ -140,7 +140,16 @@ replica of the tool's arithmetic and file format, unit-tested by `tests/eval_met
 ```
 cargo run --release -p rustmlx --example eval_ppl -- -m MODEL.gguf -f wiki.test.raw [-c 512] [--chunks N]
     [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--logits FILE] [--tokens-from FILE] [--cpu]
+    [--exact|--t2] [--f32-residual]
 ```
+
+- **Execution mode:** like the other inference CLIs, `eval_ppl` (`rustmlx eval-ppl`) defaults to
+  `ExecMode::Fast` (the T1 `simdgroup_matrix` kernels, not equal to the reference). `--exact` / `--t2`
+  selects the bit-exact T2 path; `--cpu` always runs the reference. Every result on this page was
+  measured on the T2 path, before Fast became the default, so reproduce it with `--exact`. The only
+  Fast-vs-Exact quality figure in the docs is README's (Qwen3-8B `Q4_K_M`, 1 020 tokens:
+  `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100 % same top-1).
+- `--f32-residual`: an F16/BF16 file with an f32 residual stream (see "Open issues").
 
 - Without `--kl-divergence`: PPL, printed as llama does (`[i]ppl,` per chunk, then
   `Final estimate: PPL = … +/- …`). `--kl-divergence-base FILE` additionally **writes llama's base
@@ -196,7 +205,7 @@ for t in Q8_0 Q6_K Q4_K_M Q3_K_M Q2_K; do llama-quantize f16.gguf $t.gguf $t; do
 **`-c 512 --chunks 20`**: 20 chunks, 5 100 scored tokens. A base file is then 1.5 GB (llama format)
 or 3.1 GB (ours).
 
-**Commands** (`OV=tokenizer.ggml.add_eos_token=bool:false`; `rx` = `target/release/examples/eval_ppl`):
+**Commands** (`OV=tokenizer.ggml.add_eos_token=bool:false`; `rx` = `target/release/examples/eval_ppl --exact`):
 
 ```
 # bases
@@ -314,12 +323,105 @@ runs, which are 0.000008 apart.
 
 The CPU stream is rustmlx's scalar reference: about 40 minutes per 512-token chunk on the F16 file,
 so it was run on a few chunks only. Each run saved all scored logits with `--save-logits`, and the
-saved files were compared byte for byte with the GPU's:
+saved files were compared byte for byte with the GPU's (the T2 path, `--exact`; the Fast default is
+not expected to match):
 
 | file | setting | result |
 |---|---|---|
 | f32.gguf, f16.gguf, Q4_K_M.gguf | `-c 64 --chunks 2` (62 rows × 151 669 logits each) | **identical bits**, CPU = GPU |
 | f16.gguf | `-c 512 --chunks 2` (510 rows, 309 MB of logits; 80 min on the CPU) | **identical bits** (same SHA-256 as the GPU file's first two chunks); PPL 776.2955 ± 175.36187 on both |
+
+### NVIDIA Nemotron-3 Nano 30B-A3B (`nemotron_h_moe`, llama.cpp master of 2026-12-19)
+
+`unsloth/Nemotron-3-Nano-30B-A3B-GGUF`, `Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf` (24 574 373 664 bytes: Q5_0 / Q8_0 /
+Q5_1 experts and Q4_K / Q5_0 Mamba projections in Unsloth's mix), the README text corpus, `-c 512 --chunks 12`
+(3 060 scored tokens), base file written by `llama-perplexity`, both engines on the same Metal GPU
+(Fast is the default tier, Exact is `--exact`; the K/V cache of its 6 attention layers is bf16 by default).
+
+| llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact | max KLD Fast / Exact |
+|---|---|---|---|---|---|
+| 12.3913 +/- 0.703 | 12.3707 | 12.3756 | 0.00363 / 0.00315 | 97.52 % / 97.45 % | 0.518 / 0.113 |
+
+PPL ratio 0.998 / 0.999 (inside the +/- 0.7 uncertainty). The KLD is several times the gpt-oss figures:
+this is a 4-bit file whose Mamba2 scan and gating are f32 here and in the reference, but whose K/V rows,
+`exp` / `softplus` / `silu` and half-precision tile arithmetic differ between the engines (not isolated further). Peak memory footprint of the
+`eval-ppl` run 27.2 GB (6.1 GB resident, the rest memory-mapped weights).
+
+A tiny random model (hidden 64, 9 blocks; the GGUF reference's converter) against a float64 PyTorch
+reference of the Hugging Face slow path: every block's residual and the logits agree to 2e-5
+(`tests/nemotron_h/ref_files.rs`); GPU == CPU bit for bit.
+
+Speed, `bench-decode 64 128` and `bench-prefill 512,2048 1` x3 against `llama-bench -r 3`, tokens per second
+(other agents' jobs shared the machine; rustmlx prefill as GPU time, wall in parentheses):
+
+| decode rustmlx / llama.cpp | prefill 512 | prefill 2048 |
+|---|---|---|
+| 98 - 102 / 102 | 1 400 - 1 480 (1 030 - 1 320) / 1 675 | 1 580 - 1 640 (1 380 - 1 430) / 1 660 |
+
+A multi-token call is evaluated block by block (about halving the peak memory of a lazy whole-graph call, 4 - 6 % slower prefill); the loaded weights come to 24.25 GiB for the 22.9 GiB file (page-rounded buffers and derived conv taps).
+
+Chat (`serve`, greedy, thinking on / off, a system message, tools `auto` / `required` / named, a tool result in history):
+the same message on both servers in 9 of 11 cases, streamed == non-streamed. The two differences are on purpose: `required` and a named
+`tool_choice` hold the reply to a call (the reference answers in prose or calls every tool). Prompts re-sent to the server reuse the
+Mamba2 state at the stored anchor positions (`reused_kv` 430 of 431 tokens on a repeat).
+
+### gpt-oss 20B / 120B (MXFP4 GGUF, llama.cpp master of 2026-12-19)
+
+`ggml-org/gpt-oss-{20b,120b}-GGUF` (`gpt-oss-*-MXFP4.gguf`, SHA-256 `27cd6c43...5901` / `582bd40f...c622`),
+the README text corpus (60 KB), `-c 512 --chunks 12` (3 060 scored tokens), base file written by
+`llama-perplexity`, both engines on the same Metal GPU. Fast is the default tier, Exact is `--exact`.
+
+| model | llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact |
+|---|---|---|---|---|---|
+| gpt-oss-20b | 11.1066 +/- 0.619 | 11.1244 | 11.1216 | 0.000682 / 0.000698 | 99.31 % / 99.28 % |
+| gpt-oss-120b | 10.0223 +/- 0.554 | 10.0242 | 10.0252 | 0.00210 / 0.00266 | 98.20 % / 97.81 % |
+
+The PPL ratio is within 0.35 % (20B) and 0.03 % (120B), well inside the +/- 0.6 uncertainty, with no
+NaN or overflow in either run. The 120B's larger KLD tail (max 0.09 Fast, 0.35 Exact) is probably tokens where
+the top-4-of-128 expert choice is a near tie (not isolated). The clamped SwiGLU (`min(g, 7)`, `clamp(u, +-7)`) bounds the expert
+activation at 56, so the half-precision overflow Mistral Small 4 showed (SwiGLU outputs above 65 504)
+cannot occur here. Peak memory of the 120B run: 60 GB (`eval-ppl`), 68 GB footprint.
+
+Speed on the same machine while other jobs held short GPU slots (`bench-decode 64 steps, context 128`;
+`bench-prefill 512,2048` with one repetition; llama.cpp `llama-bench -r 3`), tokens per second. rustmlx prefill
+is given as GPU time (wall time, which for one cold repetition includes paging the memory-mapped weights in, in parentheses):
+
+| model | decode rustmlx / llama.cpp | prefill 512 rustmlx / llama.cpp | prefill 2048 rustmlx / llama.cpp |
+|---|---|---|---|
+| gpt-oss-20b (measured under load; see QUANT_MATRIX.md for the quiet-machine figures) | 80 / 120 | 1 690 (1 440) / 1 936 | 1 900 (1 640) / 1 991 |
+| gpt-oss-120b | 69 / 99 | 970 (259) / 1 189 | 1 190 (570) / 1 158 |
+
+Chat requests (greedy, `reasoning_effort` low / high, a system message, tools `auto` / `required` / named,
+a tool result in history) give the same message (finish reason, content, reasoning, calls) on both servers in 6 of 8 cases on the 20B and 5 of 8 on the 120B; streamed and
+non-streamed replies agree in all 16. The differences: the reference ignores a named `tool_choice` and rustmlx holds the
+call to the named tool (both models); a near-tie word choice flips (`Hello` vs `Hello.`, `Hi` vs `Hello!`, both models); on the 120B
+one reply came without the short `analysis` message the reference wrote (same answer text).
+
+### Kimi-Linear 48B-A3B (`kimi-linear`, Q4_0 GGUF, llama.cpp master of 2026-12-19)
+
+`bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF` (`...-Instruct-Q4_0.gguf`, 28 441 221 792 bytes, SHA-256
+`6da0a60d...fe28`), the same 60 KB corpus, `-c 512 --chunks 12` (3 060 scored tokens), base file written by `llama-perplexity`.
+
+| llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact | RMS dp Fast / Exact |
+|---|---|---|---|---|---|
+| 11.7813 +/- 0.648 | 11.7846 | 11.8016 | 0.00185 / 0.00193 | 98.01 % / 98.11 % | 1.01 % / 1.00 % |
+
+The PPL ratio is within 0.03 % (Fast) and 0.17 % (Exact). A tiny random model of the same layout agrees with a
+float64 PyTorch reference of the Hugging Face code to 3e-5 in the logits (docs/FP_CONTRACT_KIMI_LINEAR.md section 3).
+The GGUF tokenizer (`kimi-k2` pre-tokenizer: Han runs, camelCase-aware letters, digit triples) gives the ids
+llama.cpp gives for 56 texts (accents, scripts, CJK, special tokens, whitespace); the chat template renders as Python jinja2.
+
+Chat through `serve` against `llama-server --jinja` (greedy, plain and streamed): the plain, system and multi-turn
+answers are token-identical; a long poem and a tool-result answer diverge after a few tokens (ties between
+near-equal logits); `auto` tool calls give the same content and call. `required` and a named `tool_choice` are
+grammar-forced from the first token here (a call is always returned: `get_time`), llama-server lets prose precede
+them (and, with `required`, answered with prose), the documented difference. Kimi-Linear has no thinking mode.
+
+Speed, same machine with other jobs holding short GPU slots (`bench-decode 64 steps, context 128` three times;
+`bench-prefill 512,2048` three times, GPU time; llama.cpp `llama-bench -r 3`), tokens per second: decode 97.7
+(97.4 to 99.7) against 124.4; prefill 512: 1 358 (wall 1 075 to 1 195; one run under load 550) against 1 723;
+prefill 2048: 1 426 against 1 663. Peak memory of `eval-ppl`: 27 GB resident, 30 GB footprint. So decode runs at
+0.79 of llama.cpp and prefill at 0.79 to 0.86; the prefill's KDA recurrence is token-sequential.
 
 ## What each engine computes in
 
@@ -371,10 +473,14 @@ further from the F32 output than llama.cpp's (KLD 0.000057 against 0.000008).
 - **Model:** an embedding fine-tune with Q8_0-derived weights is a weak stand-in: absolute PPL is
   meaningless and quantisation KLDs are ~10× a chat model's. Re-run on a small chat model with its
   original F16/BF16 weights (e.g. Qwen3-0.6B or Llama-3.2-1B), on more chunks and a longer context.
-- **rustmlx runs F16 files in f16:** right for MLX parity, but it makes F16 the one file type where
-  rustmlx is less accurate than llama.cpp. An option to run F16 weights with f32 activations (as
-  quantised files already do) would make an F16 base as exact as F32. That is a loader change, left
-  to its owners.
+- **rustmlx runs F16 files in f16 by default:** right for MLX parity, but it makes F16 the one file
+  type where rustmlx is less accurate than llama.cpp. **Partly addressed** by the opt-in
+  `--f32-residual` (`GgufLoadOptions { f32_residual: true }`,
+  [FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md)): the residual stream, norms,
+  RoPE, SwiGLU and attention run in f32 and every matmul accumulates into an f32 result, but each
+  matmul's activation operand is still rounded to the weights' 16-bit dtype first (llama.cpp Metal's
+  precision, not the f32 operands quantised files get). It is inference-only, and the table above
+  has not been re-measured with it.
 - **Not implemented:** `--ppl-stride` (strided perplexity, `perplexity_v2`), HellaSwag,
   Winogrande, multiple choice. Only `-c 512` was measured.
 - **llama's base format is lossy:** 16-nat window, u16 codes (KLD floor ~10⁻⁵, of either sign),
@@ -383,3 +489,79 @@ further from the F32 output than llama.cpp's (KLD 0.000057 against 0.000008).
   ~3·10⁻⁴ low). Use the `RXLOGIT1` format whenever both sides can be rustmlx.
 - **Corpus size:** 20 chunks (5 100 tokens) keep base files at 1.5 GB (llama) / 3.1 GB (ours); the
   full test set (584 chunks) would need 45 / 90 GB.
+
+## Structured extraction vs llama.cpp: AMD 2015-04-16 8-K (~10.9k tokens)
+
+Moved from the README. A single document, two engines, greedy and `temperature = 0.3`.
+
+### Byte-identical prefix & warm-cache determinism
+At `temperature = 0.0` (greedy), `llama.cpp` and `rustmlx` produced the **exact same first 199 characters**, agreeing on all 6 closed categorical labels (`6/6` match with `agy-cli`) and identical JSON key order up to `"highlight_count":`, before diverging only on extraction verbosity:
+
+| Engine | After char 200 | Tokens | Chars |
+|---|---|---:|---:|
+| `llama.cpp` | `3,"highlights":[...]` | 918 | 3,641 |
+| `rustmlx` | `5,"highlights":[...]` | 1,741 | 6,283 |
+
+`rustmlx` also verified bit-for-bit internal determinism under non-zero temperature: a warm `temp = 0.3` run importing `10,899` Radix-cached tokens (`48 ms` TTFT) produced **100% byte-identical** output to the earlier cold run.
+
+### Head-to-head scorecard
+
+| Metric | `agy-cli` | `llama.cpp` (`0.0` / `0.3`) | `rustmlx` (`0.0` / `0.3`) | Notes |
+|---|---|---|---|---|
+| Prompt tokens | — | 10,913 | 10,900 | `llama.cpp` adds ~13-tok header |
+| Cold prefill (~10.9k) | — | 1,238 tok/s (`8.81 s`) | 381 tok/s (`28.6 s`) | `llama.cpp` 3.25× faster |
+| Warm TTFT | — | `0.038 s` | `0.048 s` | Both `< 50 ms` |
+| Greedy decode (`temp=0.0`) | — | 121 tok/s (`918` out) | 57 tok/s (`1,741` out) | `llama.cpp` 2.14× faster |
+| Prod decode (`temp=0.3`) | — | 120 tok/s (`1,060` out) | 41 tok/s (`1,612–1,795` out) | `llama.cpp` 2.9× faster |
+| 6 closed ML labels | 6/6 | 6/6 ✅ | 6/6 ✅ | Identical |
+| `highlights` / `lowlights` (net) | 3 / 4 | 3 / 4 ✅ | 5 / 4 ⚠ | `llama.cpp` matched `agy-cli` |
+| `n_quant_signals` (max 8) | 8 | 0 (omitted) ❌ | 8 ✅ | `llama.cpp` dropped the array |
+| `json_object` schema (pass-1) | ok | ok ✅ | `string_too_long` (`346 > 320`) | `rustmlx` ~25 chars over |
+| Factual hallucinations | 0 | 0 | 0 | Both fully grounded |
+| Covenant / GF spend recall | High | Good | Deepest | `rustmlx` extracted ~75% more detail |
+
+- **Correctness**: Both engines are fully grounded (`0` hallucinations) and match `6/6` on the closed categorical labels.
+- **Completeness**: `rustmlx` populated more structured fields (including all 8 `quant_signals`) and extracted deeper covenant detail; `llama.cpp` was more concise and matched the baseline highlight count.
+- **Speed**: `llama.cpp` remains faster on raw prefill and decode for this workload, while both engines achieve `< 50 ms` warm TTFT.
+
+### Nanbeige4.3-3B (`nanbeige`, Q4_K_M GGUF, llama.cpp master of 2026-12-19)
+
+`Nanbeige/Nanbeige4.3-3B-GGUF` (`Nanbeige4.3-3B-Q4_K_M.gguf`, 2 793 675 360 bytes: 22 blocks run twice, 44 KV slots),
+the same 60 KB corpus, `-c 512 --chunks 12` (3 060 scored tokens), base file written by `llama-perplexity`.
+
+| llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact | RMS dp Fast / Exact |
+|---|---|---|---|---|---|
+| 15.0593 +/- 0.951 | 15.0440 | 15.0452 | 0.00047 / 0.00048 | 99.28 % / 99.31 % | 0.58 % / 0.59 % |
+
+The PPL ratio is within 0.1 % in both modes. A tiny random model of the same layout agrees with a float64
+PyTorch reference of the Hugging Face code to 3e-6 in the logits (docs/FP_CONTRACT_NANBEIGE.md section 3). The
+GGUF tokenizer (SentencePiece, `metaspace.prepend_scheme = first`) gives the ids llama.cpp gives for 40 texts in
+three parse modes; the chat template renders as Python jinja2.
+
+`serve` smoke test (greedy): a chat answer with the thought in `reasoning_content`, an XML tool call
+(`get_weather`, `finish_reason: tool_calls`, plain and streamed) and the answer to a tool result.
+
+Speed, other jobs still on the machine (load 2 to 4; `bench-decode 64 steps, context 128` three times, `bench-prefill`
+512 and 2048 three times, `llama-bench -r 3`), tokens per second: decode 70 to 81 against 22.4 (llama.cpp's run was
+noisy); prefill 512: 297 (best 367) against 516 +/- 194; prefill 2048: 779 against 444 +/- 28. Indicative only, not
+an idle-machine measurement.
+
+### MiniCPM5-15B-A2.5B (`minicpm5_moe`, Q4_K_M GGUF, llama.cpp master of 2026-12-19)
+
+`openbmb/MiniCPM5-15B-A2.5B-GGUF` (`MiniCPM5-15B-A2.5B-Q4_K_M.gguf`, 9 115 883 936 bytes), the same 60 KB corpus,
+`-c 512 --chunks 12` (3 060 scored tokens), base file written by `llama-perplexity`.
+
+| llama.cpp PPL | rustmlx Fast PPL | rustmlx Exact PPL | mean KLD Fast / Exact | same top p Fast / Exact | RMS dp Fast / Exact |
+|---|---|---|---|---|---|
+| 8.6486 +/- 0.451 | 8.6604 | 8.6403 | 0.00366 / 0.00378 | 97.19 % / 97.45 % | 1.40 % / 1.47 % |
+
+The PPL ratio is within 0.15 %. The KLD is larger than on a dense model: 16 of 160 experts are chosen per token, and a
+near-tie in the router flips the chosen set between engines. A tiny random model of the same layout agrees with
+transformers' float64 reference to 3e-6 (docs/FP_CONTRACT_MINICPM5.md section 4). The `minicpm5` pre-tokenizer gives
+llama.cpp's ids for 46 texts in three parse modes; the chat template renders as Python jinja2.
+
+`serve` smoke test (greedy): the thought in `reasoning_content`, an `auto` tool call (plain and streamed), a forced
+(`required`) call and the answer to a tool result.
+
+Speed, same conditions: decode 153 tokens/s (6.5 ms per step, three runs within 1.5 %) against 54 +/- 48 (noisy run);
+prefill 512: 568 (best 945) against 1448 +/- 564; prefill 2048: 704 against 743 +/- 8. Indicative only.

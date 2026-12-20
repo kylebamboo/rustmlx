@@ -97,6 +97,13 @@ alpha = lora_config.alpha_pattern.get(alpha_key, lora_config.lora_alpha)
   JSON object order.
 - rank and alpha are looked up independently. `use_rslora` applies to pattern ranks too.
 
+**rustmlx accepts a subset of these keys.** A `rank_pattern` / `alpha_pattern` key may contain only
+`[A-Za-z0-9_.]` with an optional leading `^` (`lora::config::check_pattern_key`); anything else
+(`*`, `|`, `[...]`, `(...)`, `\d`, ...) is refused with `Error::Unsupported` rather than
+approximated. Within that subset the match is PEFT's: `.` matches any one character, the key must
+match a whole trailing run of dotted components, `^` anchors at the start, the first key in
+insertion order wins, and `model.language_model.` paths read as `model.` (`lora::config::pattern_matches`).
+
 The scale is a Python float (f64). It is applied as `tensor * scaling`, and PyTorch converts a
 wrapped Python scalar to the tensor's dtype first. Measured: `x * (8/6)` equals
 `x * torch.tensor(8/6, dtype=float32)` bit for bit, and differs from the f64 product

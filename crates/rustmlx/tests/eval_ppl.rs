@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! The `eval_ppl` example's driver (examples/eval_ppl/main.rs) on tiny synthetic GGUF models:
-//! argument checks, llama-perplexity's tokenisation (parse_special off, the vocabulary's BOS
+//! argument checks, the reference perplexity tool's tokenisation (parse_special off, the vocabulary's BOS
 //! rule), and the modes that take their tokens from a file and so never build the tokenizer.
 
 #[path = "support/gguf_writer.rs"]
@@ -11,11 +11,10 @@ mod eval_ppl;
 
 use eval_ppl::metrics::{Format, Header};
 use eval_ppl::{Args, parse_args, run};
-use gguf_writer::{Md, T, build, strs, tmp};
+use gguf_writer::{Md, T, TmpPath, build, strs, tmp};
 use rustmlx::gguf::{self, GgmlType, Gguf};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Device, Error};
-use std::path::PathBuf;
 
 fn args(s: &str) -> Result<Args, String> {
     parse_args(s.split_whitespace().map(String::from))
@@ -87,7 +86,7 @@ fn byte_tokens() -> Vec<String> {
 
 /// A one-layer Qwen3 model with random F32 weights (tied embeddings) and the given
 /// vocabulary metadata; `n_vocab` rows.
-fn write_model(name: &str, n_vocab: usize, tokenizer: Vec<(&str, Md)>) -> PathBuf {
+fn write_model(name: &str, n_vocab: usize, tokenizer: Vec<(&str, Md)>) -> TmpPath {
     let mut s = 0x2545_f491_4f6c_dd1du64 ^ name.len() as u64;
     let mut t = |name: &str, dims: &[usize], scale: f32, center: f32| {
         let n: usize = dims.iter().product();
@@ -162,7 +161,7 @@ fn llama3_vocab() -> Vec<(&'static str, Md)> {
     ]
 }
 
-/// Plain PPL mode on a Llama-3-style vocabulary without the add_bos key: BOS is added (llama.cpp's
+/// Plain PPL mode on a Llama-3-style vocabulary without the add_bos key: BOS is added (the GGUF reference's
 /// default for that pre-tokenizer, as the tokenizer decides), and the corpus is tokenised with
 /// parse_special off: control-token text stays text, user-defined tokens are split out.
 #[test]
@@ -199,7 +198,7 @@ fn ppl_mode_tokenises_as_llama_perplexity() {
 }
 
 /// KL mode and `--tokens-from` take the tokens from a file: the model's vocabulary need not be
-/// one we can tokenise (here Unigram `"t5"`, which `Tokenizer::from_gguf` refuses); only the BOS
+/// one we can tokenise (here `"rwkv"`, which `Tokenizer::from_gguf` refuses); only the BOS
 /// rule is read.
 #[test]
 fn file_token_modes_do_not_build_the_tokenizer() {
@@ -207,7 +206,7 @@ fn file_token_modes_do_not_build_the_tokenizer() {
     let tokens: Vec<String> = (0..n_vocab).map(|i| format!("t{i}")).collect();
     let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let vocab = vec![
-        ("tokenizer.ggml.model", Md::Str("t5".into())),
+        ("tokenizer.ggml.model", Md::Str("rwkv".into())),
         ("tokenizer.ggml.tokens", strs(&tokens)),
         ("tokenizer.ggml.add_bos_token", Md::Bool(true)),
         ("tokenizer.ggml.bos_token_id", Md::U32(1)),

@@ -11,8 +11,14 @@ e.g. `Inkling-2-Mini`) decoder architectures:
 5. **Looped core schedule** (`[core_start, core_end) x num_passes`) with prelude resets and rank-`R` cross-pass forget/gain message controllers (`loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`, `loop_msg_query`).
 6. **Biased sigmoid top-`k` scaled MoE routing** (`exp_probs_b`, `eps = 1e-20`, `route_scale`), final logit softcapping, and unpadded vocabulary slicing (`0..vocab_size_unpadded`).
 
-Every operation below is composed from existing T2 primitives (`reference::inkling2` / `Array`), so
-`Device::Gpu` and `Device::Cpu` produce bit-identical (`0 ULP`) outputs on every run.
+Every operation below has a pure-Rust reference (`reference::inkling2`) and runs as `Array` graphs of
+contracted T2 primitives plus one dedicated T2 kernel, `Prim::RelSinkAttention`
+(`rel_sink_attention.metal`, §2), so `Device::Gpu` and `Device::Cpu` produce bit-identical (`0 ULP`)
+outputs on every run under `ExecMode::Exact`. Under `ExecMode::Fast` (the `generate` / `serve`
+default) two Tier T1 kernels may replace T2 paths on the GPU: `Prim::FastRelSinkAttention`
+(`fast/rel_sink_attn_t1.metal`: the tile prefill for `Tq >= 16`, and for `Tq <= 4` and `D` 64 / 128 / 256 a split-K decode pair `t1_attn_rel_sink_decode_*` + `_reduce` that merges the splits with the zero sink; gpt-oss uses it for every decode step, Inkling 2's own forward still gates on `Tq >= 16`) and `Prim::FastShortConv` (`fast/shortconv_t1.metal`, §3);
+these are outside the 0-ULP guarantee. The MoE decode node shares `gguf_moe.metal` with the other
+GGUF MoE architectures.
 
 ---
 

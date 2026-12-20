@@ -89,7 +89,7 @@ fn arrays(t: &[(String, Vec<u32>, Vec<usize>)], dt: Dtype) -> Vec<(String, Array
 }
 
 /// The safetensors model directory.
-fn write_safetensors(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, name: &str) -> PathBuf {
+fn write_safetensors(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, name: &str) -> TmpPath {
     let d = tmp(name);
     std::fs::create_dir_all(&d).unwrap();
     let cfg = format!(
@@ -104,7 +104,7 @@ fn write_safetensors(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype
     d
 }
 
-/// llama.cpp's converter permutation of Q/K rows for `llama` (inverse of `unpermute_rows`):
+/// The GGUF reference's converter permutation of Q/K rows for `llama` (inverse of `unpermute_rows`):
 /// Hugging Face row h*hd + j*hd/2 + i is stored at h*hd + 2i + j.
 fn permute_rows(bits: &[u32], shape: &[usize], heads: usize) -> Vec<u32> {
     let cols: usize = shape[1..].iter().product();
@@ -121,8 +121,8 @@ fn permute_rows(bits: &[u32], shape: &[usize], heads: usize) -> Vec<u32> {
     out
 }
 
-/// The same weights as a GGUF file: llama.cpp names, ggml dims, `norm_dt` for 1-D tensors.
-fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str) -> PathBuf {
+/// The same weights as a GGUF file: GGUF reference names, ggml dims, `norm_dt` for 1-D tensors.
+fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str) -> TmpPath {
     write_gguf_with(t, arch, dt, norm_dt, align, name, SMALL, &|_, _| None)
 }
 
@@ -130,7 +130,7 @@ fn write_gguf(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_
 /// order) for tensors stored quantised (Q/K rows are permuted for `llama` like the rest).
 type Quant<'a> = &'a dyn Fn(&str, &[usize]) -> Option<(GgmlType, Vec<u8>)>;
 #[allow(clippy::too_many_arguments)] // test helper
-pub(crate) fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str, dims: Dims, quant: Quant) -> PathBuf {
+pub(crate) fn write_gguf_with(t: &[(String, Vec<u32>, Vec<usize>)], arch: Arch, dt: Dtype, norm_dt: Dtype, align: usize, name: &str, dims: Dims, quant: Quant) -> TmpPath {
     let Dims { d, h, hkv, hd, f } = dims;
     let a = match arch {
         Arch::Qwen3 => "qwen3",
@@ -226,7 +226,7 @@ fn gguf_models_equal_safetensors_models() {
     let cases = [
         (Arch::Qwen3, Dtype::F32, Dtype::F32, 32),
         (Arch::Qwen3, Dtype::F16, Dtype::F16, 32),
-        (Arch::Qwen3, Dtype::F16, Dtype::F32, 32), // llama.cpp's F32 norms in an F16 file
+        (Arch::Qwen3, Dtype::F16, Dtype::F32, 32), // the GGUF reference's F32 norms in an F16 file
         (Arch::Qwen3, Dtype::BF16, Dtype::BF16, 1), // unaligned: copied, same bits
         (Arch::Qwen2, Dtype::F32, Dtype::F32, 64),
         (Arch::Qwen2, Dtype::F16, Dtype::F32, 32),
@@ -338,7 +338,7 @@ fn unsupported_models_are_clear_errors() {
     assert!(matches!(with(&[("qwen3.attention.head_count_kv", Md::U32(3))], "kv3").model_config(), Err(Error::Format(_))));
     assert!(with(&[("qwen3.block_count", Md::U32(3))], "layers").load_model().is_err(), "missing layer");
     assert!(with(&[("qwen3.block_count", Md::U32(1))], "extra").load_model().is_err(), "tensors of an unknown layer");
-    // an unsupported quantised type (IQ1_S): a clear Unsupported naming it, not a misread
+    // an unsupported quantised type (NVFP4): a clear Unsupported naming it, not a misread
     let g = gguf::parse_header(&bytes).unwrap();
     let mut tensors: Vec<T> = g
         .tensors
@@ -346,10 +346,10 @@ fn unsupported_models_are_clear_errors() {
         .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
         .collect();
     let q = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_up.weight").unwrap();
-    q.ty = GgmlType::IQ1_S;
-    q.dims = vec![256, 1];
-    q.data = vec![0; 50];
-    let p = tmp("iq1_s.gguf");
+    q.ty = GgmlType::NVFP4;
+    q.dims = vec![64, 1];
+    q.data = vec![0; 36];
+    let p = tmp("nvfp4.gguf");
     let refs: Vec<(String, Md)> = g
         .metadata
         .iter()
@@ -366,7 +366,7 @@ fn unsupported_models_are_clear_errors() {
     let refs: Vec<(&str, Md)> = refs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
     match Gguf::open(&p, Device::Gpu).unwrap().load_model() {
-        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("IQ1_S") && m.contains("Q5_K"), "{m}"),
+        Err(Error::Unsupported(m)) => assert!(m.contains("blk.0.ffn_up.weight") && m.contains("NVFP4") && m.contains("Q5_K"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("quantised tensor accepted"),
     }

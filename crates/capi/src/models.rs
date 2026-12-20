@@ -1,7 +1,7 @@
 //! C ABI entry points for `Tokenizer`, `LlamaModel` (+ `KvCache`), and `BertModel`.
 
 use super::{
-    FfiError, arrays, bert_models, ffi_guard, kv_caches, llama_models, parse_device, read_cstr,
+    CacheSlot, FfiError, ModelSlot, arrays, bert_models, ffi_guard, kv_caches, llama_models, parse_device, read_cstr,
     read_slice, tokenizers, write_out, write_slice,
 };
 use rustmlx::bert::{BertModel, Pooling};
@@ -11,7 +11,74 @@ use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::Device;
 use std::ffi::c_char;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+const POISONED: &str = "model unusable: an earlier LoRA / exec-mode update panicked and may have left it half-modified; \
+rx_model_lora_detach recovers it when recovery is possible (an install that had not yet swapped weights, or an attached adapter to undo); \
+if that reports the model unrecoverable, rx_model_free is the only way out";
+
+pub(crate) fn new_model_slot(m: LlamaModel) -> Arc<ModelSlot> {
+    Arc::new(ModelSlot { lock: RwLock::new(m), epoch: AtomicU64::new(0) })
+}
+
+/// Run `f` on the model behind `handle` under its shared read lock.
+pub(crate) fn with_model<R>(
+    handle: u64,
+    f: impl FnOnce(&LlamaModel) -> std::result::Result<R, FfiError>,
+) -> std::result::Result<R, FfiError> {
+    let m = llama_models().get_cloned(handle)?;
+    let guard = m.lock.read().map_err(|_| FfiError::Internal(POISONED.into()))?;
+    f(&guard)
+}
+
+/// Run `f` on the model behind `handle` under its exclusive write lock. `f` returns its result and
+/// whether it changed the weights or the execution mode; if so the epoch advances, which makes every
+/// KV cache created before refuse `rx_model_forward`.
+pub(crate) fn with_model_mut<R>(
+    handle: u64,
+    f: impl FnOnce(&mut LlamaModel) -> std::result::Result<(R, bool), FfiError>,
+) -> std::result::Result<R, FfiError> {
+    let m = llama_models().get_cloned(handle)?;
+    let mut guard = m.lock.write().map_err(|_| FfiError::Internal(POISONED.into()))?;
+    let (r, changed) = f(&mut guard)?;
+    if changed {
+        m.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(r)
+}
+
+/// Like [`with_model_mut`] but usable on a poisoned lock (a panic inside an earlier update): the
+/// closure runs on the possibly half-modified model and, if it succeeds, the poison is cleared.
+/// Used by `rx_model_lora_detach`: with an adapter still attached, detaching restores every weight
+/// it installed (slots are checked individually), so the model is consistent again. A poisoned
+/// model whose adapter install panicked after swapping weights (`install_in_progress`) is refused
+/// and stays poisoned.
+pub(crate) fn with_model_mut_recover<R>(
+    handle: u64,
+    f: impl FnOnce(&mut LlamaModel) -> std::result::Result<(R, bool), FfiError>,
+) -> std::result::Result<R, FfiError> {
+    let m = llama_models().get_cloned(handle)?;
+    let mut guard = m.lock.write().unwrap_or_else(|e| e.into_inner());
+    let was_poisoned = m.lock.is_poisoned();
+    if was_poisoned && guard.install_in_progress {
+        // A panic inside `install_into` between the first weight swap and recording the adapter
+        // leaves modules_to_save weights half swapped, and nothing records which: only freeing is
+        // safe. A panic before any weight changed (validation, an exec-mode update) is recoverable.
+        return Err(FfiError::Internal(
+            "model unrecoverable: an adapter install panicked after swapping some weights, so they may be half-installed; \
+             free the model with rx_model_free"
+                .into(),
+        ));
+    }
+    let (r, changed) = f(&mut guard)?;
+    if changed || was_poisoned {
+        m.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+    drop(guard);
+    m.lock.clear_poison();
+    Ok(r)
+}
 
 fn parse_pooling(code: i32) -> std::result::Result<Option<Pooling>, FfiError> {
     match code {
@@ -149,8 +216,14 @@ pub unsafe extern "C" fn rx_tokenizer_decode(
                 bytes.len()
             )));
         }
-        // SAFETY: `write_slice` checks `out_utf8` for non-null and byte bounds (`capacity >= bytes.len()`).
-        unsafe { write_slice(out_utf8.cast::<u8>(), bytes, "out_utf8") }
+        // NUL-terminate when there is room, so a C caller may print the buffer with `%s`.
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        out.extend_from_slice(bytes);
+        if capacity > bytes.len() {
+            out.push(0);
+        }
+        // SAFETY: `write_slice` checks `out_utf8` for non-null and byte bounds (`capacity >= out.len()`).
+        unsafe { write_slice(out_utf8.cast::<u8>(), &out, "out_utf8") }
     })
 }
 
@@ -177,7 +250,13 @@ pub unsafe extern "C" fn rx_model_load_safetensors(
         let dir = unsafe { read_cstr(dir_path, "dir_path")? };
         let m = LlamaModel::load(dir, dev)?;
         // SAFETY: `out_handle` verified non-null above.
-        unsafe { write_out(out_handle, llama_models().insert(Arc::new(m)), "out_handle") }
+        unsafe {
+            write_out(
+                out_handle,
+                llama_models().insert(new_model_slot(m)),
+                "out_handle",
+            )
+        }
     })
 }
 
@@ -197,25 +276,31 @@ pub unsafe extern "C" fn rx_model_load_gguf(
         let g = Gguf::open(path, dev)?;
         let m = g.load_model()?;
         // SAFETY: `out_handle` verified non-null above.
-        unsafe { write_out(out_handle, llama_models().insert(Arc::new(m)), "out_handle") }
+        unsafe {
+            write_out(
+                out_handle,
+                llama_models().insert(new_model_slot(m)),
+                "out_handle",
+            )
+        }
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_model_vocab_size(handle: u64, out_vocab_size: *mut usize) -> i32 {
     ffi_guard(|| {
-        let m = llama_models().get_cloned(handle)?;
+        let v = with_model(handle, |m| Ok(m.config.vocab_size))?;
         // SAFETY: `write_out` checks `out_vocab_size` for null.
-        unsafe { write_out(out_vocab_size, m.config.vocab_size, "out_vocab_size") }
+        unsafe { write_out(out_vocab_size, v, "out_vocab_size") }
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_model_hidden_size(handle: u64, out_hidden_size: *mut usize) -> i32 {
     ffi_guard(|| {
-        let m = llama_models().get_cloned(handle)?;
+        let d = with_model(handle, |m| Ok(m.config.hidden_size))?;
         // SAFETY: `write_out` checks `out_hidden_size` for null.
-        unsafe { write_out(out_hidden_size, m.config.hidden_size, "out_hidden_size") }
+        unsafe { write_out(out_hidden_size, d, "out_hidden_size") }
     })
 }
 
@@ -225,10 +310,15 @@ pub unsafe extern "C" fn rx_cache_new(model: u64, out_handle: *mut u64) -> i32 {
         if out_handle.is_null() {
             return Err(FfiError::InvalidArg("out_handle is null".into()));
         }
-        let m = llama_models().get_cloned(model)?;
-        let cache = m.new_cache();
+        let slot = llama_models().get_cloned(model)?;
+        let guard = slot.lock.read().map_err(|_| FfiError::Internal(POISONED.into()))?;
+        // The epoch is read under the read lock, so no update can interleave with the new cache.
+        let epoch = slot.epoch.load(Ordering::SeqCst);
+        let cache = Mutex::new(guard.new_cache());
+        drop(guard);
+        let entry = Arc::new(CacheSlot { cache, model, epoch });
         // SAFETY: `out_handle` verified non-null above.
-        unsafe { write_out(out_handle, kv_caches().insert(Arc::new(Mutex::new(cache))), "out_handle") }
+        unsafe { write_out(out_handle, kv_caches().insert(entry), "out_handle") }
     })
 }
 
@@ -236,7 +326,7 @@ pub unsafe extern "C" fn rx_cache_new(model: u64, out_handle: *mut u64) -> i32 {
 pub unsafe extern "C" fn rx_cache_len(cache: u64, out_len: *mut usize) -> i32 {
     ffi_guard(|| {
         let c = kv_caches().get_cloned(cache)?;
-        let guard = c.lock().map_err(|_| FfiError::Internal("KvCache mutex poisoned".into()))?;
+        let guard = c.cache.lock().map_err(|_| FfiError::Internal("KvCache mutex poisoned".into()))?;
         // SAFETY: `write_out` checks `out_len` for null.
         unsafe { write_out(out_len, guard.len(), "out_len") }
     })
@@ -263,12 +353,24 @@ pub unsafe extern "C" fn rx_model_forward(
         if out_logits.is_null() {
             return Err(FfiError::InvalidArg("out_logits is null".into()));
         }
-        let m = llama_models().get_cloned(model)?;
         let c = kv_caches().get_cloned(cache)?;
         // SAFETY: `read_slice` validates `tokens` for non-null when `tokens_len > 0`.
         let toks = unsafe { read_slice(tokens, tokens_len, "tokens")? };
-        let mut guard = c.lock().map_err(|_| FfiError::Internal("KvCache mutex poisoned".into()))?;
-        let logits = m.forward(toks, &mut guard, last_only)?;
+        if c.model != model {
+            return Err(FfiError::InvalidArg(format!("cache was created for model handle {}, not {model}", c.model)));
+        }
+        let slot = llama_models().get_cloned(model)?;
+        let logits = with_model(model, |m| {
+            if slot.epoch.load(Ordering::SeqCst) != c.epoch {
+                return Err(FfiError::InvalidArg(
+                    "stale KV cache: the model's LoRA adapter or execution mode changed after this cache was created; \
+                     free it and create a new one with rx_cache_new"
+                        .into(),
+                ));
+            }
+            let mut guard = c.cache.lock().map_err(|_| FfiError::Internal("KvCache mutex poisoned".into()))?;
+            Ok(m.forward(toks, &mut guard, last_only)?)
+        })?;
         // SAFETY: `out_logits` verified non-null above.
         unsafe { write_out(out_logits, arrays().insert(logits), "out_logits") }
     })
@@ -295,12 +397,13 @@ pub unsafe extern "C" fn rx_model_generate_greedy(
                 "out_tokens capacity {capacity} < max_new_tokens {max_new_tokens}"
             )));
         }
-        let m = llama_models().get_cloned(model)?;
         // SAFETY: `read_slice` checks `prompt` and `stop_tokens` for null when lengths > 0.
         let pr = unsafe { read_slice(prompt, prompt_len, "prompt")? };
         // SAFETY: `read_slice` checks `stop_tokens` for null when `stop_len > 0`.
         let st = unsafe { read_slice(stop_tokens, stop_len, "stop_tokens")? };
-        let out = m.generate_greedy(pr, max_new_tokens, st, |_| {})?;
+        let out = with_model(model, |m| {
+            Ok(m.generate_greedy(pr, max_new_tokens, st, |_| {})?)
+        })?;
         // SAFETY: `out_len` verified non-null above.
         unsafe { write_out(out_len, out.len(), "out_len")? };
         // SAFETY: `write_slice` checks `out_tokens` for non-null, alignment, and byte bounds (`capacity >= out.len()`).

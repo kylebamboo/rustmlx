@@ -7,9 +7,13 @@
 //!   intermediate `F16` rounding);
 //! - generated fusion-cache disambiguation across `(F16, F16) -> F32`, `(BF16, BF16) -> F32`,
 //!   and `(F32, F32) -> F32` with fused `Cast(F32 -> T_w)` prologue and `F32` `Add` epilogue;
-//! - GGUF `GgufLoadOptions { f32_residual: true }` preserving native `F16` projection weights
+//! - GGUF `GgufLoadOptions { f32_residual: true, ..Default::default() }` preserving native `F16` projection weights
 //!   while running an `F32` residual stream (`GPU == CPU` 0-ULP), and fail-closed refusals on
 //!   training, merge, and autodiff.
+
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
@@ -104,9 +108,7 @@ fn mixed_output_matmul_matvec_and_gather_matmul_gpu_eq_cpu_0_ulp() {
 
 #[test]
 fn gguf_f32_residual_loads_native_f16_weights_and_runs_f32_residual_gpu_eq_cpu() {
-    let dir = std::env::temp_dir().join(format!("rustmlx-f32-res-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-f32", "res");
     let (l, d, f, h, hkv, hd, v) = (2usize, 64usize, 128usize, 4usize, 2usize, 16usize, 704usize);
     let mut r = Rng::new(909);
     let mut tensors: Vec<(String, Array)> = vec![];
@@ -155,7 +157,7 @@ fn gguf_f32_residual_loads_native_f16_weights_and_runs_f32_residual_gpu_eq_cpu()
     std::fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token":null,"eos_token":"<|im_end|>"}"#).unwrap();
 
     let gguf_path: PathBuf = dir.join("qwen2_f16.gguf");
-    convert_hf_dir(&dir, &gguf_path, &ConvertOptions { outtype: GgmlType::F16, name: None, pre_tokenizer: Some("qwen2".into()) }).unwrap();
+    convert_hf_dir(&dir, &gguf_path, &ConvertOptions { outtype: GgmlType::F16, name: None, pre_tokenizer: Some("qwen2".into()), on_tensor: None }).unwrap();
 
     // Load default (F16 residual) vs --f32-residual on GPU and CPU
     let g_gpu = Gguf::open(&gguf_path, Device::Gpu).unwrap();
@@ -164,8 +166,8 @@ fn gguf_f32_residual_loads_native_f16_weights_and_runs_f32_residual_gpu_eq_cpu()
     assert!(!m_default.is_f32_residual());
     assert_eq!(m_default.activation_dtype(), Dtype::F16);
 
-    let m_f32r_gpu = g_gpu.load_model_with(GgufLoadOptions { f32_residual: true }).unwrap();
-    let m_f32r_cpu = g_cpu.load_model_with(GgufLoadOptions { f32_residual: true }).unwrap();
+    let m_f32r_gpu = g_gpu.load_model_with(GgufLoadOptions { f32_residual: true, ..Default::default() }).unwrap();
+    let m_f32r_cpu = g_cpu.load_model_with(GgufLoadOptions { f32_residual: true, ..Default::default() }).unwrap();
     assert!(m_f32r_gpu.is_f32_residual());
     assert_eq!(m_f32r_gpu.activation_dtype(), Dtype::F32);
 
@@ -197,6 +199,4 @@ fn gguf_f32_residual_loads_native_f16_weights_and_runs_f32_residual_gpu_eq_cpu()
     // Fail-closed training refusals
     assert!(matches!(LoraAdapter::new(&m_f32r_gpu, LoraConfig::default()), Err(Error::Unsupported(_))));
     assert!(matches!(FullTrainer::new(&m_f32r_gpu, FullTrainConfig::default()), Err(Error::Unsupported(_))));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

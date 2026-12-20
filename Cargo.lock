@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "kernels"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "metal",
  "reference",
@@ -12,19 +12,19 @@ dependencies = [
 
 [[package]]
 name = "metal"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "policy"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "reference"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "rustmlx"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "kernels",
  "reference",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "rustmlx-capi"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "rustmlx",
 ]

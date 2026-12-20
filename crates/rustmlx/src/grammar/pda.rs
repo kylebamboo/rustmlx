@@ -3,6 +3,7 @@
 
 use super::dfa::{ACCEPT_ONLY_STATE, CompiledGrammar, DEAD_STATE, UNCOMPUTED};
 use super::vocab_trie::VocabByteTrie;
+use super::walk::{Miss, two_pass};
 use crate::Result;
 use std::sync::Arc;
 
@@ -99,6 +100,9 @@ pub enum PdaOp {
 #[derive(Clone)]
 pub struct Grammar {
     pub(super) inner: Arc<CompiledGrammar>,
+    /// A [`super::GrammarSession`] on it starts over when a tool-call message ends
+    /// ([`Grammar::with_restart`]).
+    restart: bool,
 }
 
 impl std::fmt::Debug for Grammar {
@@ -112,9 +116,10 @@ impl std::fmt::Debug for Grammar {
 
 impl PartialEq for Grammar {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-            || (self.inner.root_entry == other.inner.root_entry
-                && self.inner.ops == other.inner.ops)
+        self.restart == other.restart
+            && (Arc::ptr_eq(&self.inner, &other.inner)
+                || (self.inner.root_entry == other.inner.root_entry
+                    && self.inner.ops == other.inner.ops))
     }
 }
 
@@ -125,7 +130,23 @@ impl Grammar {
     pub fn new(ops: Vec<PdaOp>, root_entry: u32) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(CompiledGrammar::new(ops, root_entry)?),
+            restart: false,
         })
+    }
+
+    /// The same grammar for a format whose calls come one per message (Muse, Inkling): each call
+    /// is matched on its own, and the session starts over when its message ends so that the next
+    /// message can hold another call. The handle shares this grammar's compiled state.
+    #[must_use]
+    pub fn with_restart(mut self, restart: bool) -> Self {
+        self.restart = restart;
+        self
+    }
+
+    /// Whether sessions start over after each tool-call message ([`Grammar::with_restart`]).
+    #[inline]
+    pub fn restarts(&self) -> bool {
+        self.restart
     }
 
     #[inline]
@@ -155,20 +176,14 @@ impl Grammar {
     }
 }
 
-/// Outcome of a zero-allocation singleton-token probe ([`GrammarPdaState::probe_forced_token`]).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ForcedProbe {
-    DeadEnd,
-    Forced(u32),
-    Multiple,
-}
+pub use super::walk::{AllowedOutcome, ForcedProbe, SPARSE_ALLOWED_MAX};
 
 /// Active interned subset-DFA state of a [`Grammar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrammarPdaState {
     grammar: Grammar,
-    state_id: u32,
-    accepting: bool,
+    pub(super) state_id: u32,
+    pub(super) accepting: bool,
 }
 
 impl GrammarPdaState {
@@ -178,23 +193,32 @@ impl GrammarPdaState {
         self.accepting
     }
 
+    #[inline]
+    pub(super) fn compiled(&self) -> &CompiledGrammar {
+        &self.grammar.inner
+    }
+
     /// Advance the PDA by raw byte slice `bytes`, returning `None` if `bytes` is rejected.
     pub fn step_bytes(&self, bytes: &[u8]) -> Result<Option<Self>> {
-        let cg = &*self.grammar.inner;
-        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = self.state_id;
-        for &b in bytes {
-            cur = cache.step_single_byte(cg, cur, b)?;
-            if cur == DEAD_STATE {
-                return Ok(None);
+        let end = two_pass(self.compiled(), |v| {
+            let mut cur = self.state_id;
+            for &b in bytes {
+                let st = &v.dfa().states[cur as usize];
+                let mut next = if st.union_bytes.contains(b) { st.trans[b as usize] } else { DEAD_STATE };
+                if next == UNCOMPUTED {
+                    if !v.fix(Miss::Byte(cur, b))? {
+                        return Ok(None);
+                    }
+                    next = v.dfa().states[cur as usize].trans[b as usize];
+                }
+                if next == DEAD_STATE {
+                    return Ok(Some(None));
+                }
+                cur = next;
             }
-        }
-        let accepting = cache.states[cur as usize].accepting;
-        Ok(Some(Self {
-            grammar: self.grammar.clone(),
-            state_id: cur,
-            accepting,
-        }))
+            Ok(Some(Some((cur, v.dfa().states[cur as usize].accepting))))
+        })?;
+        Ok(end.flatten().map(|(state_id, accepting)| Self { grammar: self.grammar.clone(), state_id, accepting }))
     }
 
     /// Advance the PDA by one token ID `tok_id` using `trie`.
@@ -215,438 +239,5 @@ impl GrammarPdaState {
             return Ok(None);
         }
         self.step_bytes(bytes)
-    }
-
-    /// Fast zero-allocation check returning whether `0`, `1` (`Forced(tok)`), or `>= 2` (`Multiple`)
-    /// vocabulary tokens `< vocab_limit` are allowed from `self`. Aborts immediately on the 2nd token.
-    pub fn probe_forced_token(
-        &self,
-        trie: &VocabByteTrie,
-        vocab_limit: usize,
-    ) -> Result<ForcedProbe> {
-        let mut found: Option<u32> = None;
-        fn record(found: &mut Option<u32>, vocab_limit: usize, tid: u32) -> bool {
-            if (tid as usize) < vocab_limit {
-                if found.is_some() {
-                    return true;
-                }
-                *found = Some(tid);
-            }
-            false
-        }
-
-        if self.accepting {
-            for &sid in &trie.stop_ids {
-                if record(&mut found, vocab_limit, sid) {
-                    return Ok(ForcedProbe::Multiple);
-                }
-            }
-        }
-
-        let cg = &*self.grammar.inner;
-        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.states[self.state_id as usize].has_terms {
-            return Ok(match found {
-                None => ForcedProbe::DeadEnd,
-                Some(t) => ForcedProbe::Forced(t),
-            });
-        }
-
-        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
-        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
-        local_dfs.clear();
-        local_dfs.push((0, self.state_id));
-
-        let res = (|| -> Result<ForcedProbe> {
-            while let Some((node_idx, sid)) = local_dfs.pop() {
-                let union = cache.states[sid as usize].union_bytes;
-                let edges = trie.edges_of(node_idx);
-                if edges.len() > 1 && !cache.states[sid as usize].row_ready {
-                    cache.ensure_full_row(cg, sid)?;
-                }
-                for edge in edges {
-                    if !union.contains(edge.byte) {
-                        continue;
-                    }
-                    let mut next_sid = cache.states[sid as usize].trans[edge.byte as usize];
-                    if next_sid == UNCOMPUTED {
-                        next_sid = cache.step_single_byte(cg, sid, edge.byte)?;
-                    }
-                    if next_sid == DEAD_STATE {
-                        continue;
-                    }
-                    let cn = &trie.nodes[edge.child as usize];
-                    if cn.edge_len == 0 {
-                        for &tid in trie.tokens_at(edge.child) {
-                            if record(&mut found, vocab_limit, tid) {
-                                return Ok(ForcedProbe::Multiple);
-                            }
-                        }
-                        continue;
-                    }
-                    if !cache.states[next_sid as usize].row_ready
-                        || !cache.states[next_sid as usize].utf8_checked
-                    {
-                        cache.ensure_full_row(cg, next_sid)?;
-                    }
-                    let nst = &cache.states[next_sid as usize];
-                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
-                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
-                            (cn.utf8_ok_mask & (1u8 << s)) != 0
-                                && cn.subtree_bytes.ascii_is_subset_of(asc)
-                        });
-                    if bulk {
-                        let sub = trie.subtree_tokens_of(edge.child);
-                        if all_in_bounds && found.is_some() && !sub.is_empty() {
-                            return Ok(ForcedProbe::Multiple);
-                        }
-                        if all_in_bounds && sub.len() >= 2 {
-                            return Ok(ForcedProbe::Multiple);
-                        }
-                        for &tid in sub {
-                            if record(&mut found, vocab_limit, tid) {
-                                return Ok(ForcedProbe::Multiple);
-                            }
-                        }
-                        continue;
-                    }
-                    for &tid in trie.tokens_at(edge.child) {
-                        if record(&mut found, vocab_limit, tid) {
-                            return Ok(ForcedProbe::Multiple);
-                        }
-                    }
-                    if nst.has_terms {
-                        local_dfs.push((edge.child, next_sid));
-                    }
-                }
-            }
-            Ok(match found {
-                None => ForcedProbe::DeadEnd,
-                Some(t) => ForcedProbe::Forced(t),
-            })
-        })();
-        local_dfs.clear();
-        cache.dfs_stack = local_dfs;
-        res
-    }
-
-    /// Populate `keep_u32` (`len <= trie.vocab_size`, `1` for allowed, `0` for rejected) and return
-    /// `(allowed_count, unique_token_if_singleton)`.
-    pub fn fill_allowed_mask(
-        &self,
-        trie: &VocabByteTrie,
-        keep_u32: &mut [u32],
-    ) -> Result<(usize, Option<u32>)> {
-        keep_u32.fill(0);
-        let vocab_limit = keep_u32.len();
-        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
-        let mut count = 0usize;
-        let mut single_tok = None;
-
-        if self.accepting {
-            for &sid in &trie.stop_ids {
-                let idx = sid as usize;
-                if idx < vocab_limit && keep_u32[idx] == 0 {
-                    keep_u32[idx] = 1;
-                    count += 1;
-                    single_tok = if count == 1 { Some(sid) } else { None };
-                }
-            }
-        }
-
-        let cg = &*self.grammar.inner;
-        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.states[self.state_id as usize].has_terms {
-            return Ok((count, single_tok));
-        }
-
-        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
-        local_dfs.clear();
-        local_dfs.push((0, self.state_id));
-
-        let res = (|| -> Result<()> {
-            while let Some((node_idx, sid)) = local_dfs.pop() {
-                cache.ensure_full_row(cg, sid)?;
-                let union = cache.states[sid as usize].union_bytes;
-                let row = cache.states[sid as usize].trans;
-
-                for edge in trie.edges_of(node_idx) {
-                    if !union.contains(edge.byte) {
-                        continue;
-                    }
-                    let next_sid = row[edge.byte as usize];
-                    if next_sid == DEAD_STATE {
-                        continue;
-                    }
-                    let cn = &trie.nodes[edge.child as usize];
-                    if cn.edge_len == 0 {
-                        mark_slice(
-                            trie.tokens_at(edge.child),
-                            keep_u32,
-                            all_in_bounds,
-                            &mut count,
-                            &mut single_tok,
-                        );
-                        continue;
-                    }
-                    if !cache.states[next_sid as usize].row_ready
-                        || !cache.states[next_sid as usize].utf8_checked
-                    {
-                        cache.ensure_full_row(cg, next_sid)?;
-                    }
-                    let nst = &cache.states[next_sid as usize];
-                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
-                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
-                            (cn.utf8_ok_mask & (1u8 << s)) != 0
-                                && cn.subtree_bytes.ascii_is_subset_of(asc)
-                        });
-                    if bulk {
-                        mark_slice(
-                            trie.subtree_tokens_of(edge.child),
-                            keep_u32,
-                            all_in_bounds,
-                            &mut count,
-                            &mut single_tok,
-                        );
-                        continue;
-                    }
-                    mark_slice(
-                        trie.tokens_at(edge.child),
-                        keep_u32,
-                        all_in_bounds,
-                        &mut count,
-                        &mut single_tok,
-                    );
-                    if nst.has_terms {
-                        local_dfs.push((edge.child, next_sid));
-                    }
-                }
-            }
-            Ok(())
-        })();
-        local_dfs.clear();
-        cache.dfs_stack = local_dfs;
-        res?;
-        Ok((count, single_tok))
-    }
-
-    /// Single-pass sparse-or-dense allowed-token collector.
-    ///
-    /// Collects allowed token IDs into `sparse_ids` without touching `keep_u32` (avoiding the
-    /// `993 KiB` memset and double trie walk) as long as the count stays `<= SPARSE_ALLOWED_MAX`.
-    /// Spills to `keep_u32` only when more than `SPARSE_ALLOWED_MAX` tokens are legal.
-    pub fn fill_allowed_sparse_or_mask(
-        &self,
-        trie: &VocabByteTrie,
-        vocab_limit: usize,
-        sparse_ids: &mut Vec<u32>,
-        keep_u32: &mut Vec<u32>,
-    ) -> Result<AllowedOutcome> {
-        sparse_ids.clear();
-        let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
-        let mut dense = false;
-        let mut count = 0usize;
-        let mut single_tok = None;
-
-        if self.accepting {
-            for &sid in &trie.stop_ids {
-                if (sid as usize) < vocab_limit {
-                    sparse_ids.push(sid);
-                }
-            }
-        }
-
-        let cg = &*self.grammar.inner;
-        let mut cache = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.states[self.state_id as usize].has_terms {
-            sparse_ids.sort_unstable();
-            sparse_ids.dedup();
-            return Ok(match sparse_ids.len() {
-                0 => AllowedOutcome::DeadEnd,
-                1 => AllowedOutcome::Forced(sparse_ids[0]),
-                _ => AllowedOutcome::Sparse,
-            });
-        }
-
-        let mut local_dfs: Vec<(u32, u32)> = std::mem::take(&mut cache.dfs_stack);
-        local_dfs.clear();
-        local_dfs.push((0, self.state_id));
-
-        let res = (|| -> Result<()> {
-            while let Some((node_idx, sid)) = local_dfs.pop() {
-                cache.ensure_full_row(cg, sid)?;
-                let union = cache.states[sid as usize].union_bytes;
-                let row = cache.states[sid as usize].trans;
-
-                for edge in trie.edges_of(node_idx) {
-                    if !union.contains(edge.byte) {
-                        continue;
-                    }
-                    let next_sid = row[edge.byte as usize];
-                    if next_sid == DEAD_STATE {
-                        continue;
-                    }
-                    let cn = &trie.nodes[edge.child as usize];
-                    if cn.edge_len == 0 {
-                        collect_slice(
-                            trie.tokens_at(edge.child),
-                            vocab_limit,
-                            all_in_bounds,
-                            &mut dense,
-                            sparse_ids,
-                            keep_u32,
-                            &mut count,
-                            &mut single_tok,
-                        );
-                        continue;
-                    }
-                    if !cache.states[next_sid as usize].row_ready
-                        || !cache.states[next_sid as usize].utf8_checked
-                    {
-                        cache.ensure_full_row(cg, next_sid)?;
-                    }
-                    let nst = &cache.states[next_sid as usize];
-                    let bulk = cn.subtree_bytes.is_subset_of(&nst.self_loop_bytes)
-                        || nst.utf8_loop.is_some_and(|(s, ref asc)| {
-                            (cn.utf8_ok_mask & (1u8 << s)) != 0
-                                && cn.subtree_bytes.ascii_is_subset_of(asc)
-                        });
-                    if bulk {
-                        collect_slice(
-                            trie.subtree_tokens_of(edge.child),
-                            vocab_limit,
-                            all_in_bounds,
-                            &mut dense,
-                            sparse_ids,
-                            keep_u32,
-                            &mut count,
-                            &mut single_tok,
-                        );
-                        continue;
-                    }
-                    collect_slice(
-                        trie.tokens_at(edge.child),
-                        vocab_limit,
-                        all_in_bounds,
-                        &mut dense,
-                        sparse_ids,
-                        keep_u32,
-                        &mut count,
-                        &mut single_tok,
-                    );
-                    if nst.has_terms {
-                        local_dfs.push((edge.child, next_sid));
-                    }
-                }
-            }
-            Ok(())
-        })();
-        local_dfs.clear();
-        cache.dfs_stack = local_dfs;
-        res?;
-
-        if !dense {
-            sparse_ids.sort_unstable();
-            sparse_ids.dedup();
-            return Ok(match sparse_ids.len() {
-                0 => AllowedOutcome::DeadEnd,
-                1 => AllowedOutcome::Forced(sparse_ids[0]),
-                _ => AllowedOutcome::Sparse,
-            });
-        }
-        if count == 0 {
-            Ok(AllowedOutcome::DeadEnd)
-        } else if let Some(tok) = single_tok {
-            Ok(AllowedOutcome::Forced(tok))
-        } else {
-            Ok(AllowedOutcome::Dense)
-        }
-    }
-}
-
-/// Maximum allowed-token count kept in sparse sorted `Vec<u32>` form before spilling to `keep_u32`.
-pub const SPARSE_ALLOWED_MAX: usize = 2048;
-
-/// Outcome of [`GrammarPdaState::fill_allowed_sparse_or_mask`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AllowedOutcome {
-    DeadEnd,
-    Forced(u32),
-    Sparse,
-    Dense,
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn collect_slice(
-    toks: &[u32],
-    vocab_limit: usize,
-    all_in_bounds: bool,
-    dense: &mut bool,
-    sparse_ids: &mut Vec<u32>,
-    keep_u32: &mut Vec<u32>,
-    count: &mut usize,
-    single_tok: &mut Option<u32>,
-) {
-    if toks.is_empty() {
-        return;
-    }
-    if !*dense {
-        if sparse_ids.len().saturating_add(toks.len()) <= SPARSE_ALLOWED_MAX {
-            if all_in_bounds {
-                sparse_ids.extend_from_slice(toks);
-            } else {
-                for &tid in toks {
-                    if (tid as usize) < vocab_limit {
-                        sparse_ids.push(tid);
-                    }
-                }
-            }
-            return;
-        }
-        // Spill to dense `keep_u32`.
-        if keep_u32.len() != vocab_limit {
-            keep_u32.resize(vocab_limit, 0);
-        }
-        keep_u32[..vocab_limit].fill(0);
-        *dense = true;
-        mark_slice(sparse_ids, &mut keep_u32[..vocab_limit], all_in_bounds, count, single_tok);
-        sparse_ids.clear();
-    }
-    mark_slice(toks, &mut keep_u32[..vocab_limit], all_in_bounds, count, single_tok);
-}
-
-#[inline]
-fn mark_slice(
-    toks: &[u32],
-    keep_u32: &mut [u32],
-    all_in_bounds: bool,
-    count: &mut usize,
-    single_tok: &mut Option<u32>,
-) {
-    if toks.is_empty() {
-        return;
-    }
-    if all_in_bounds {
-        let prev = *count;
-        *count = prev + toks.len();
-        if prev == 0 && toks.len() == 1 {
-            *single_tok = Some(toks[0]);
-        } else {
-            *single_tok = None;
-        }
-        for &tid in toks {
-            keep_u32[tid as usize] = 1;
-        }
-    } else {
-        let limit = keep_u32.len();
-        for &tid in toks {
-            let idx = tid as usize;
-            if idx < limit {
-                keep_u32[idx] = 1;
-                *count += 1;
-                *single_tok = if *count == 1 { Some(tid) } else { None };
-            }
-        }
     }
 }

@@ -229,3 +229,179 @@ RX_T1_RELSINK_ALL_D(f16, half, half)
 RX_T1_RELSINK_ALL_D(bf16, bfloat, bfloat)
 RX_T1_RELSINK_ALL_D(f32_kvf16, float, half)
 RX_T1_RELSINK_ALL_D(f32_kvbf16, float, bfloat)
+
+// Decode (`Tq <= 4`): split-K, one simdgroup per key, register-resident (no tile staging). Pass 1
+// `t1_attn_rel_sink_decode_*` writes per (row, split) the running max / sum / weighted V of the
+// scores `scale * q.k + RT[min(q_abs - k, extent)]` over the split's keys (4 simdgroups merged in
+// threadgroup memory); pass 2 `t1_attn_rel_sink_decode_reduce_*` merges the splits together with the
+// implicit zero sink (score 0, no V), exactly the prefill kernel's initialisation `m = 0, l = 1`.
+// Each lane owns EPT = D / 32 contiguous elements of the row (vector loads).
+template <typename QT, typename KVT, uint D>
+[[kernel]] void t1_attn_rel_sink_decode(
+    device const QT*          Q        [[buffer(0)]],
+    device const KVT*         K        [[buffer(1)]],
+    device const KVT*         V        [[buffer(2)]],
+    device const float*       RT       [[buffer(3)]],
+    device float*             partials [[buffer(4)]],
+    constant T1RelSinkParams& P        [[buffer(5)]],
+    constant uint&            splits   [[buffer(6)]],
+    uint3                     tg       [[threadgroup_position_in_grid]],
+    uint                      sg_id    [[simdgroup_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr uint EPT = D / 32u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+
+    const uint sp = tg.x;
+    const uint row = tg.y;
+    if (sp >= splits || row >= P.b * P.h * P.tq) return;
+    const uint qi = row % P.tq;
+    const uint bh = row / P.tq;
+    const uint b = bh / P.h;
+    const uint h = bh % P.h;
+    const uint kv_h = h / (P.h / P.hkv);
+
+    const uint q_abs = P.offset + qi;
+    const uint k_end = min(P.tk, q_abs + 1u);
+    const uint k_start = (P.window > 0u && q_abs + 1u > P.window) ? (q_abs + 1u - P.window) : 0u;
+    const uint vis = (k_end > k_start) ? (k_end - k_start) : 0u;
+    const uint chunk = (vis + splits - 1u) / splits;
+    const uint k_lo = k_start + sp * chunk;
+    const uint k_hi = min(k_end, k_lo + chunk);
+
+    const ulong part_stride = ulong(D) + 2ul;
+    device float* p_out = partials + (ulong(row) * splits + sp) * part_stride;
+    if (k_lo >= k_hi) {
+        if (sg_id == 0u && lane == 0u) {
+            p_out[0] = NEG_LARGE;
+            p_out[1] = 0.0f;
+        }
+        return;
+    }
+
+    const ulong q_base = ulong(row) * D;
+    const ulong kv_idx = ulong(b * P.hkv + kv_h);
+    const ulong k_base = P.k_off + kv_idx * P.kv_hs;
+    const ulong v_base = P.v_off + kv_idx * P.kv_hs;
+    const ulong rt_stride = ulong(P.extent) + 1ul;
+    const ulong rt_base = P.rt_off + ulong(row) * rt_stride;
+
+    float qv[EPT];
+    float o_sg[EPT];
+    _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+        qv[i] = t1_to_f32(Q[q_base + lane * EPT + i]);
+        o_sg[i] = 0.0f;
+    }
+    float m_sg = NEG_LARGE;
+    float l_sg = 0.0f;
+    for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
+        device const vec<KVT, EPT>* k4 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D);
+        device const vec<KVT, EPT>* v4 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D);
+        const vec<KVT, EPT> kr = k4[lane];
+        const vec<KVT, EPT> vr = v4[lane];
+        float d = 0.0f;
+        _Pragma("unroll") for (uint i = 0; i < EPT; ++i) d = fma(qv[i], float(kr[i]), d);
+        const float score = simd_sum(d) * P.scale + RT[rt_base + min(q_abs - kp, P.extent)];
+        const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+        const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+        const float p = fast::exp2((score - new_m) * LOG2E);
+        l_sg = l_sg * a + p;
+        m_sg = new_m;
+        _Pragma("unroll") for (uint i = 0; i < EPT; ++i) o_sg[i] = fma(p, float(vr[i]), o_sg[i] * a);
+    }
+
+    threadgroup float M_s[4];
+    threadgroup float L_s[4];
+    threadgroup float O_s[4][D];
+    if (lane == 0u) {
+        M_s[sg_id] = m_sg;
+        L_s[sg_id] = l_sg;
+    }
+    _Pragma("unroll") for (uint i = 0; i < EPT; ++i) O_s[sg_id][lane * EPT + i] = o_sg[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float m_tot = NEG_LARGE;
+        _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+            if (L_s[s] > 0.0f) m_tot = max(m_tot, M_s[s]);
+        }
+        float w_s[4];
+        float l_tot = 0.0f;
+        _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+            w_s[s] = (L_s[s] > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
+            l_tot += L_s[s] * w_s[s];
+        }
+        if (lane == 0u) {
+            p_out[0] = m_tot;
+            p_out[1] = l_tot;
+        }
+        _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+            const uint dd = lane * EPT + i;
+            float acc = 0.0f;
+            _Pragma("unroll") for (uint s = 0; s < 4u; ++s) acc = fma(w_s[s], O_s[s][dd], acc);
+            p_out[2u + dd] = acc;
+        }
+    }
+}
+
+template <typename QT>
+[[kernel]] void t1_attn_rel_sink_decode_reduce(
+    device const float*       partials [[buffer(0)]],
+    device QT*                O        [[buffer(1)]],
+    constant T1RelSinkParams& P        [[buffer(2)]],
+    constant uint&            splits   [[buffer(3)]],
+    uint3                     tg       [[threadgroup_position_in_grid]],
+    uint                      lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint d_idx = tg.x * 32u + lane;
+    const uint row = tg.y;
+    if (d_idx >= P.d || row >= P.b * P.h * P.tq) return;
+    const ulong part_stride = ulong(P.d) + 2ul;
+    const ulong base = ulong(row) * splits * part_stride;
+
+    float m_tot = 0.0f; // the zero sink
+    for (uint s = 0; s < splits; ++s) {
+        const ulong po = base + ulong(s) * part_stride;
+        if (partials[po + 1ul] > 0.0f) m_tot = max(m_tot, partials[po]);
+    }
+    float l_tot = fast::exp2((0.0f - m_tot) * LOG2E);
+    float o_tot = 0.0f;
+    for (uint s = 0; s < splits; ++s) {
+        const ulong po = base + ulong(s) * part_stride;
+        const float ls = partials[po + 1ul];
+        if (ls > 0.0f) {
+            const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
+            l_tot += ls * w;
+            o_tot = fma(w, partials[po + 2ul + d_idx], o_tot);
+        }
+    }
+    O[ulong(row) * P.d + d_idx] = t1_from_f32<QT>(o_tot / l_tot);
+}
+
+#define RX_T1_RELSINK_DEC_INST(DTAG, QT, KVT, D)                                                   \
+    template [[host_name("t1_attn_rel_sink_decode_d" #D "_" #DTAG)]]                               \
+    [[kernel]] void t1_attn_rel_sink_decode<QT, KVT, D>(                                           \
+        device const QT*, device const KVT*, device const KVT*, device const float*,               \
+        device float*, constant T1RelSinkParams&, constant uint&, uint3, uint, uint);
+
+#define RX_T1_RELSINK_DEC_ALL_D(DTAG, QT, KVT)                                                     \
+    RX_T1_RELSINK_DEC_INST(DTAG, QT, KVT, 64)                                                      \
+    RX_T1_RELSINK_DEC_INST(DTAG, QT, KVT, 128)                                                     \
+    RX_T1_RELSINK_DEC_INST(DTAG, QT, KVT, 256)
+
+RX_T1_RELSINK_DEC_ALL_D(f32, float, float)
+RX_T1_RELSINK_DEC_ALL_D(f16, half, half)
+RX_T1_RELSINK_DEC_ALL_D(bf16, bfloat, bfloat)
+RX_T1_RELSINK_DEC_ALL_D(f32_kvf16, float, half)
+RX_T1_RELSINK_DEC_ALL_D(f32_kvbf16, float, bfloat)
+
+#define RX_T1_RELSINK_RED(DTAG, QT)                                                                \
+    template [[host_name("t1_attn_rel_sink_decode_reduce_" #DTAG)]]                                \
+    [[kernel]] void t1_attn_rel_sink_decode_reduce<QT>(                                            \
+        device const float*, device QT*, constant T1RelSinkParams&, constant uint&, uint3, uint);
+
+RX_T1_RELSINK_RED(f32, float)
+RX_T1_RELSINK_RED(f16, half)
+RX_T1_RELSINK_RED(bf16, bfloat)

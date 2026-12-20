@@ -203,6 +203,31 @@ fn index_kpool_compress_and_dsa_select_topk_kpool_0ulp_and_causal() -> Result<()
         assert_eq!(og, oc, "dsa_sparse_mla kpool GPU != CPU (always_tail={always_tail})");
     }
 
+    // Review fix: without the tail, a prefill query p with no complete pool (p + 1 < kpool) attends
+    // the raw tokens 0..=p, as one-token decode does (never an all-sentinel row, never token 0 only).
+    for offset in [0usize, 1] {
+        let tq = t_kv - offset;
+        let kr = Array::from_slice(&k_raw_v, &[b, t_kv, d_idx], Device::Cpu)?;
+        let kn = Array::from_slice(&kn_w_v, &[d_idx], Device::Cpu)?;
+        let kp = index_kpool_compress(&kr, kpool, Some((&kn, 1e-6)), None)?
+            .ok_or_else(|| rustmlx::Error::Internal("expected Some(k_pool)".into()))?;
+        let qi = Array::from_slice(&q_idx_v[offset * h_idx * d_idx..], &[b, h_idx, tq, d_idx], Device::Cpu)?;
+        let hw = Array::from_slice(&hw_v[offset * h_idx..], &[b, h_idx, tq, 1], Device::Cpu)?;
+        let idx = dsa_select_topk_kpool(&qi, Some(&kp), &hw, t_kv, kpool, top_k, false, offset, true)?;
+        let n_sel = idx.shape()[2];
+        let flat = idx.to_bits()?;
+        for i in 0..tq {
+            let p = offset + i;
+            let mut valid: Vec<u32> = flat[i * n_sel..(i + 1) * n_sel].iter().copied().filter(|&j| (j as usize) < t_kv).collect();
+            valid.sort_unstable();
+            if p + 1 < kpool {
+                assert_eq!(valid, (0..=p as u32).collect::<Vec<_>>(), "offset {offset} query {p}");
+            } else {
+                assert!(!valid.is_empty() && valid.iter().all(|&j| j as usize <= p), "offset {offset} query {p}: {valid:?}");
+            }
+        }
+    }
+
     // 2. Short sequence T_kv = 3 < kpool = 4: index_kpool_compress returns None, tail-only works.
     let kr_short = Array::from_slice(&k_raw_v[..3 * d_idx], &[1, 3, d_idx], Device::Gpu)?;
     assert!(index_kpool_compress(&kr_short, kpool, None, None)?.is_none());

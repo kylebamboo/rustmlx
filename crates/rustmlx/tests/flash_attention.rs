@@ -583,3 +583,138 @@ fn tile_and_vector_boundaries() {
         }
     }
 }
+
+/// Head dims 257..=512 (docs/FP_CONTRACT_FLASH_KV.md "Head dims above 256"): DC = 4 dims per
+/// decode thread and 8-row prefill tiles of one 128-key chunk per segment. Decode (Tq 1..4, up to
+/// 8 rows per GQA group, several segments, windows) and prefill (row tiles wrapping query heads,
+/// partial tiles, D % 4 != 0 and D % 8 != 0) against the oracle, in every dtype and a 16-bit KV
+/// store under f32 queries; NaN / inf inputs; decode rows == prefill rows. GPU == CPU == oracle.
+#[test]
+fn wide_head_dims_decode() {
+    wide_cases(&[
+        c(1, 8, 1, 1, 450, 512, causal(449, 0)),   // decode, G 8 (R 8), 4 segments + combine
+        c(1, 4, 2, 4, 300, 512, causal(296, 0)),   // decode, G 2 x Tq 4, 3 segments
+        c(1, 2, 2, 1, 100, 512, causal(99, 0)),    // decode, one segment (mode 1)
+        c(1, 4, 1, 3, 600, 384, causal(597, 200)), // decode, window, D 384
+        c(1, 4, 4, 2, 200, 300, causal(198, 0)),   // MHA decode, D 300
+    ]);
+}
+
+#[test]
+fn wide_head_dims_prefill() {
+    wide_cases(&[
+        c(1, 8, 2, 21, 300, 512, causal(279, 0)),  // prefill, 8-row tiles wrap query heads
+        c(1, 4, 2, 37, 400, 512, causal(363, 150)), // prefill, window starting inside a block
+        c(2, 2, 1, 9, 140, 512, NONE),             // prefill, no mask, batch 2, partial tile
+        c(1, 2, 1, 20, 300, 257, causal(280, 0)),  // D 257: one dim in the last quad, scalar K tail
+        c(1, 4, 2, 13, 270, 510, causal(257, 33)), // D % 8 != 0, partial dim quad
+    ]);
+}
+
+fn wide_cases(cases: &[Case]) {
+    for (n, cs) in cases.iter().enumerate() {
+        let n = n + cs.tq * 1000;
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let seed = 2100 + n as u64;
+            check(cs, &random(cs, seed, 2.0), dt, 1.0 / (cs.d as f32).sqrt());
+            let mut x = random(cs, seed, 2.0);
+            let mut r = Rng::new(seed ^ 55);
+            for buf in [&mut x.q, &mut x.k, &mut x.v] {
+                let len = buf.len();
+                for (val, count) in [(f32::NAN, 1), (f32::INFINITY, 2), (f32::NEG_INFINITY, 2)] {
+                    for _ in 0..count {
+                        buf[(r.next_u32() as usize) % len] = val;
+                    }
+                }
+            }
+            check(cs, &x, dt, 0.25);
+        }
+        // f32 queries over a bf16 / f16 KV store: the oracle over the store's values in f32
+        for kv in [Dtype::BF16, Dtype::F16] {
+            let mut x = random(cs, 2200 + n as u64, 2.0);
+            for e in x.k.iter_mut().chain(x.v.iter_mut()) {
+                *e = kv.load(kv.store(*e));
+            }
+            let mut out = vec![];
+            for dev in [Device::Gpu, Device::Cpu] {
+                let (q, k, v) = arrays(cs, &x, Dtype::F32, dev);
+                let (k, v) = (k.astype(kv), v.astype(kv));
+                out.push(Array::flash_attention(&q, &k, &v, 0.0625, cs.mask).to_bits().unwrap());
+            }
+            assert_eq!(out[0], out[1], "f32 over {kv:?} GPU != CPU: {cs:?}");
+            assert_eq!(out[0], oracle(cs, 0.0625, Dtype::F32, &x.q, &x.k, &x.v, Mutant::None), "f32 over {kv:?} != oracle: {cs:?}");
+        }
+    }
+}
+
+/// Decode rows (Tq 1) == the matching rows of a long prefill at D 512.
+#[test]
+fn wide_head_dims_decode_rows_equal_prefill_rows() {
+    let (h, hkv, len, d) = (4usize, 1usize, 300usize, 512usize);
+    let full = c(1, h, hkv, len, len, d, causal(0, 0));
+    let x = random(&full, 2300, 2.0);
+    let pre = check(&full, &x, Dtype::BF16, 0.0625);
+    for p in [0usize, 31, 127, 128, 255, 299] {
+        let one = c(1, h, hkv, 1, p + 1, d, causal(p as u32, 0));
+        let mut xs = Data { q: vec![], k: x.k[..(p + 1) * d].to_vec(), v: x.v[..(p + 1) * d].to_vec() };
+        for hh in 0..h {
+            xs.q.extend_from_slice(&x.q[(hh * len + p) * d..(hh * len + p + 1) * d]);
+        }
+        let dec = check(&one, &xs, Dtype::BF16, 0.0625);
+        for hh in 0..h {
+            assert_eq!(dec[hh * d..(hh + 1) * d], pre[(hh * len + p) * d..(hh * len + p + 1) * d], "p {p} head {hh}");
+        }
+    }
+}
+
+/// Every oracle mutant disagrees with the GPU at D 512, decode and prefill.
+#[test]
+fn wide_head_dims_mutants_are_detected() {
+    let cases = [c(1, 4, 1, 1, 450, 512, causal(449, 0)), c(1, 4, 2, 24, 400, 512, causal(376, 0))];
+    let mutants = [Mutant::ReverseBlocks, Mutant::UnfusedRescale, Mutant::RescaleAfterChain, Mutant::Block(16), Mutant::Block(64), Mutant::Segment(256), Mutant::NoDivision];
+    let mut caught = [false; 7];
+    for (n, cs) in cases.iter().enumerate() {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            let mut ramp = random(cs, 2400 + n as u64, 0.1);
+            ramp.q.iter_mut().for_each(|e| *e = e.abs() * 10.0);
+            for (e, kv) in ramp.k.iter_mut().enumerate() {
+                *kv += 0.0002 * ((e / cs.d) % cs.tk) as f32;
+            }
+            for x in [random(cs, 2500 + n as u64, 3.0), ramp] {
+                let gpu = check(cs, &x, dt, 0.5);
+                for (k, &mu) in mutants.iter().enumerate() {
+                    caught[k] |= oracle(cs, 0.5, dt, &x.q, &x.k, &x.v, mu) != gpu;
+                }
+            }
+        }
+    }
+    for (mu, hit) in mutants.iter().zip(caught) {
+        assert!(hit, "mutant {mu:?} not detected at D 512");
+    }
+}
+
+/// `try_fast_flash_attention` calls that the T1 kernels do not take at D 257..=512 (a D outside
+/// {64, 128, 256, 512}) run T2 flash on the GPU: GPU == CPU (`flash::run_cpu`) == the oracle.
+#[test]
+fn wide_fast_flash_fallback_is_flash() {
+    for (n, cs) in [
+        c(1, 4, 2, 20, 300, 300, causal(280, 0)), // D 300: prefill
+        c(1, 8, 2, 1, 400, 384, causal(399, 64)), // D 384: decode, window
+        c(1, 4, 1, 8, 200, 320, causal(192, 0)),  // D 320: Tq 8
+        c(2, 2, 2, 3, 100, 320, NONE),            // D 320: decode, Tk 100
+    ]
+    .iter()
+    .enumerate()
+    {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            let x = random(cs, 2600 + n as u64, 2.0);
+            let mut out = vec![];
+            for dev in [Device::Gpu, Device::Cpu] {
+                let (q, k, v) = arrays(cs, &x, dt, dev);
+                out.push(Array::try_fast_flash_attention(&q, &k, &v, 0.0625, cs.mask).unwrap().to_bits().unwrap());
+            }
+            assert_eq!(out[0], out[1], "{dt:?} GPU != CPU: {cs:?}");
+            assert_eq!(out[0], oracle(cs, 0.0625, dt, &x.q, &x.k, &x.v, Mutant::None), "{dt:?} != oracle: {cs:?}");
+        }
+    }
+}

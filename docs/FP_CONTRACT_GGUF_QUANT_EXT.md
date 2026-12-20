@@ -3,11 +3,11 @@
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("GGUF quantisation (encoder)") and
 [QUANTIZE.md](QUANTIZE.md). Defines the deterministic per-row `reference::gguf_quant` encoders for
 `Q4_0`, `Q5_1`, and `Q3_K` (both the plain `_ref` path without importance weights and the
-`--imatrix` weighted `_impl` path), matching Homebrew `llama.cpp` 1.1.1 / `ggml` 1.2.0 (`1579b02`,
+`--imatrix` weighted `_impl` path), matching Homebrew `llama.cpp` 1.2.0 / `ggml` 1.3.0 (`7b923e60a`; derived from the 1.1.1 / `ggml` 1.2.0 source at `1579b02`,
 AppleClang arm64) byte-for-byte.
 
-All arithmetic runs through `reference::ops` (`add`, `sub`, `mul`, `div`, `fma`, `sqrt`) and
-`reference::fp` (`flush`, `f32_to_f16`, `f16_to_f32`), with non-finite input or importance weights
+All arithmetic runs through `reference::ops::ieee` (`add`, `sub`, `mul`, `div`, `fma`, `sqrt`: plain IEEE-754 binary32, subnormals kept, as llama.cpp on the CPU) and
+`reference::fp` (`f32_to_f16`, `f16_to_f32`), with non-finite input or importance weights
 and `f16` scale overflow rejected fail-closed (`Err`).
 
 ---
@@ -136,7 +136,7 @@ For each 256-element super-block `(x, qw)`:
 
 ## 4. `QuantType` Mixing Rules & 3-D Per-Expert Importance Matrices
 
-Pinned against `llama.cpp` `src/llama-quant.cpp` (`1579b02`, verified against `llama-quantize` and `libllama`):
+Pinned against `llama.cpp` `src/llama-quant.cpp` (source read at `1579b02`, 1.1.1; outputs verified against `llama-quantize` and `libllama`, now 1.2.0 / `7b923e60a`):
 
 1. **Row-length fallbacks (`fallback`):** When `dims[0]` is not a multiple of the target block size, `Q6_K -> Q8_0`, `Q5_K -> Q5_1`, `Q4_K -> Q5_0`, `Q3_K -> Q4_0` (when `dims[0] % 32 == 0`), else `F16`.
 2. **Quantisation exclusions (`allows_quantization`):** Tensors with `< 2` effective dimensions (`n_dims < 2`), names not ending in `weight`, or names containing `_norm.weight`, `ffn_gate_inp.weight`, `ffn_gate_inp_shexp.weight`, `ffn_gate_tid2eid.weight`, `ssm_conv1d.weight`, `rope_freqs.weight`, or `mm.a.code_embd` keep their input dense dtype.

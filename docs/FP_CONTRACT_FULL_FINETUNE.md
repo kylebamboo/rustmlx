@@ -13,7 +13,10 @@ runs.
   layers, gated softmax attention, and zero-centred or `1+w` RMSNorms) with float storage weights
   (`F32`, `BF16`, or `F16`), tied or untied `lm_head`, with or without `q/k/v` biases and
   `q_norm`/`k_norm`, fused or separate projections, under either a plain (`model.`) or multimodal
-  (`config.language_model_prefix == true`, e.g. `model.language_model.`) decoder prefix.
+  (`config.language_model_prefix == true`, e.g. `model.language_model.`) decoder prefix. Mistral
+  (the v0.1 sliding window included: the training forward applies it as inference does) and
+  Phi-4 (`Phi3ForCausalLM`, fused `qkv_proj` / `gate_up_proj`) are dense decoders of this shape
+  and pass the same checks, but no test trains them.
 - **Refused:**
   - Any model with an attached LoRA adapter (`model.adapter.is_some()`, `Error::InvalidArgument`:
     use `rustmlx::lora::LoraTrainer`) or attached residual steering (`model.steer.is_some()`,
@@ -25,7 +28,10 @@ runs.
   - Any quantised (`Linear::Quantized`, `Linear::Gguf`), MoE (`FeedForward::Moe`), GGUF-layout
     linear attention (`A` without `A_log`, or tiled `out_proj`), or non-float weight
     (`Error::Unsupported`).
-  - Flash attention (`model.attn_impl != AttnImpl::Exact`, `Error::Unsupported`).
+  - Qwen4, Llama 4, Inkling 2, Muse-Glimmer and Gemma 4 models, and `--f32-residual` GGUF models
+    (`Error::Unsupported`).
+  - Flash attention (`model.attn_impl != AttnImpl::Exact`) or a non-exact `ExecMode` / `MatmulImpl`
+    (`Error::Unsupported`).
   - Training runs whose upfront estimated peak memory exceeds the budget (`Error::Unsupported`).
 
 ## Upfront memory budget

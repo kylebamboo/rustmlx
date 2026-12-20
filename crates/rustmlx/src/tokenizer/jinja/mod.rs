@@ -2,7 +2,7 @@
 //!
 //! Supports the full chat-template subset used across modern local LLMs (Qwen2/3/3.5/4, Gemma 4,
 //! Inkling 2, Llama 3/4, Muse-Glimmer, DeepSeek-R1, Mistral, Phi-3/4), including:
-//! - Hugging Face / `llama.cpp` whitespace controls (`keep_trailing_newline = false`,
+//! - Hugging Face / GGUF reference whitespace controls (`keep_trailing_newline = false`,
 //!   `lstrip_blocks = true`, `trim_blocks = true`, `{%-`/`-%}`, `{{-`/`-}}`, `{%+`);
 //! - `{% if / elif / else %}`, `{% for %}` (tuple unpacking, loop filter `if`, `else`, `break`,
 //!   `continue`, `loop.*`), `{% set x = ... %}`, `{% set ns.x = ... %}`, block-capture
@@ -33,6 +33,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct ChatTemplate {
     stmts: Vec<ast::Stmt>,
+    mentions_bracket_think: bool,
 }
 
 impl ChatTemplate {
@@ -40,7 +41,12 @@ impl ChatTemplate {
     pub fn parse(source: &str) -> Result<Self> {
         let pieces = lexer::lex_template(source)?;
         let stmts = parser::parse_pieces(&pieces)?;
-        Ok(Self { stmts })
+        Ok(Self { stmts, mentions_bracket_think: source.contains("[THINK]") })
+    }
+
+    /// Whether the template source spells Mistral's `[THINK]` tag (a reasoning template).
+    pub fn mentions_bracket_think(&self) -> bool {
+        self.mentions_bracket_think
     }
 
     /// Render the compiled template against `context`.

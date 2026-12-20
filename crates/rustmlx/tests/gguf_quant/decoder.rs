@@ -15,11 +15,11 @@ fn half(h: u16) -> f64 {
     }
 }
 
-/// llama.cpp `kvalues_iq4nl`, copied here from ggml-common.h.
+/// GGUF reference `kvalues_iq4nl`, copied here from ggml-common.h.
 pub(crate) const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// 6-bit (scale, min) of sub-block j from Q4_K/Q5_K's 12 scale bytes, written out from the
-/// bit layout (arithmetic, not llama.cpp's masks).
+/// bit layout (arithmetic, not the GGUF reference's masks).
 fn sm4(s: &[u8], j: usize) -> (f64, f64) {
     let (sc, m) = if j < 4 { (s[j] % 64, s[j + 4] % 64) } else { (s[j + 4] % 16 + (s[j - 4] / 64) * 16, s[j + 4] / 16 + (s[j] / 64) * 16) };
     (sc as f64, m as f64)
@@ -27,7 +27,7 @@ fn sm4(s: &[u8], j: usize) -> (f64, f64) {
 
 /// Every weight of `raw` (n rows of k) as dtype bits. All products are exact in f64 and every
 /// sum or difference needs < 53 bits, so `as f32` is the only rounding before the dtype store.
-/// Q6_K and the later formats follow llama.cpp's `dequantize_row_*` loops literally.
+/// Q6_K and the later formats follow the GGUF reference's `dequantize_row_*` loops literally.
 pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u32> {
     let mut out = vec![];
     match fmt {
@@ -76,7 +76,7 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
                 out.extend(y);
             }
         }
-        // The rest follow llama.cpp's `dequantize_row_*` loops literally (312cf03), in f64.
+        // The rest follow the GGUF reference's `dequantize_row_*` loops literally (312cf03), in f64.
         GgufFormat::Q5K => {
             for b in raw.chunks(176) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
@@ -231,7 +231,7 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
             }
         }
         GgufFormat::IQ3XXS => {
-            // Literal transcription of llama.cpp dequantize_row_iq3_xxs (ggml-quants.c:2591).
+            // Literal transcription of GGUF reference dequantize_row_iq3_xxs (ggml-quants.c:2591).
             for b in raw.chunks(98) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
                 let mut qs = &b[2..66];
@@ -256,7 +256,7 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
             }
         }
         GgufFormat::IQ3S => {
-            // Literal transcription of llama.cpp dequantize_row_iq3_s (ggml-quants.c:2623).
+            // Literal transcription of GGUF reference dequantize_row_iq3_s (ggml-quants.c:2623).
             for b in raw.chunks(110) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
                 let mut qs = &b[2..66];
@@ -286,8 +286,85 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
                 }
             }
         }
+        GgufFormat::TQ1_0 => {
+            // Literal transcription of GGUF reference dequantize_row_tq1_0 (ggml-quants.c:2281).
+            let pow3 = [1u8, 3, 9, 27, 81, 243];
+            let tri = |b: u8, n: usize| ((((b.wrapping_mul(pow3[n])) as u16 * 3) >> 8) as i32 - 1) as f64;
+            for b in raw.chunks(54) {
+                let d = half(u16::from_le_bytes([b[52], b[53]]));
+                for n in 0..5 {
+                    out.extend((0..32).map(|m| tri(b[m], n) * d));
+                }
+                for n in 0..5 {
+                    out.extend((0..16).map(|m| tri(b[32 + m], n) * d));
+                }
+                for n in 0..4 {
+                    out.extend((0..4).map(|j| tri(b[48 + j], n) * d));
+                }
+            }
+        }
+        GgufFormat::TQ2_0 => {
+            // Literal transcription of GGUF reference dequantize_row_tq2_0 (ggml-quants.c:2320).
+            for b in raw.chunks(66) {
+                let d = half(u16::from_le_bytes([b[64], b[65]]));
+                for j in [0, 32] {
+                    for l in 0..4 {
+                        out.extend((0..32).map(|m| (((b[j + m] >> (2 * l)) & 3) as i32 - 1) as f64 * d));
+                    }
+                }
+            }
+        }
+        GgufFormat::IQ1S | GgufFormat::IQ1M => {
+            // Literal transcriptions of GGUF reference dequantize_row_iq1_s / _iq1_m (ggml-quants.c:2503, 2528).
+            let grid = |idx: usize, j: usize| (reference::gguf::iq1s_grid_u64(idx) >> (8 * j)) as u8 as i8 as f64;
+            for b in raw.chunks(fmt.block_bytes()) {
+                if fmt == GgufFormat::IQ1S {
+                    let d = half(u16::from_le_bytes([b[0], b[1]]));
+                    for ib in 0..8 {
+                        let qh = u16::from_le_bytes([b[34 + 2 * ib], b[35 + 2 * ib]]) as usize;
+                        let dl = d * (2 * ((qh >> 12) & 7) + 1) as f64;
+                        let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
+                        for l in 0..4 {
+                            let idx = b[2 + 4 * ib + l] as usize | (((qh >> (3 * l)) & 7) << 8);
+                            out.extend((0..8).map(|j| dl * (grid(idx, j) + delta)));
+                        }
+                    }
+                } else {
+                    let sc = |i: usize| u16::from_le_bytes([b[48 + 2 * i], b[49 + 2 * i]]) as usize;
+                    let d = half(((sc(0) >> 12) | ((sc(1) >> 8) & 0xf0) | ((sc(2) >> 4) & 0xf00) | (sc(3) & 0xf000)) as u16);
+                    for ib in 0..8 {
+                        let (qs, qh) = (&b[4 * ib..4 * ib + 4], &b[32 + 2 * ib..34 + 2 * ib]);
+                        let dl1 = d * (2 * ((sc(ib / 2) >> (6 * (ib % 2))) & 7) + 1) as f64;
+                        let dl2 = d * (2 * ((sc(ib / 2) >> (6 * (ib % 2) + 3)) & 7) + 1) as f64;
+                        let (h0, h1) = (qh[0] as usize, qh[1] as usize);
+                        let idx = [qs[0] as usize | ((h0 << 8) & 0x700), qs[1] as usize | ((h0 << 4) & 0x700), qs[2] as usize | ((h1 << 8) & 0x700), qs[3] as usize | ((h1 << 4) & 0x700)];
+                        let delta = [h0 & 0x08, h0 & 0x80, h1 & 0x08, h1 & 0x80].map(|v| if v != 0 { -0.125 } else { 0.125 });
+                        for l in 0..4 {
+                            let dl = if l < 2 { dl1 } else { dl2 };
+                            out.extend((0..8).map(|j| dl * (grid(idx[l], j) + delta[l])));
+                        }
+                    }
+                }
+            }
+        }
+        GgufFormat::MXFP4 => {
+            // OCP MX spec, by hand: E2M1 nibble (sign bit 3, 2-bit exponent, 1-bit mantissa;
+            // exponent 0 is subnormal 0.5 * m) times the E8M0 scale 2^(e - 127). As the GGUF
+            // reference: e = 0xff is 2^127 (not NaN) and -0 decodes to +0 (kvalues_mxfp4[8] = 0).
+            // Results below 2^-126 flush to a signed zero (the FTZ of docs/FP_CONTRACT.md).
+            for b in raw.chunks(17) {
+                let scale = 2f64.powi(b[0] as i32 - 127);
+                for j in 0..32 {
+                    let nib = if j < 16 { b[1 + j] & 0xf } else { b[1 + j - 16] >> 4 };
+                    let (exp, man) = ((nib >> 1) & 3, (nib & 1) as f64);
+                    let mag = if exp == 0 { 0.5 * man } else { 2f64.powi(exp as i32 - 1) * (1.0 + 0.5 * man) };
+                    let v = if nib & 8 != 0 && mag != 0.0 { -mag * scale } else { mag * scale };
+                    out.push(if v.abs() < 2f64.powi(-126) { 0f64.copysign(v) } else { v });
+                }
+            }
+        }
         GgufFormat::IQ2XXS => {
-            // Literal transcription of llama.cpp dequantize_row_iq2_xxs (ggml-quants.c:2341).
+            // Literal transcription of GGUF reference dequantize_row_iq2_xxs (ggml-quants.c:2341).
             for b in raw.chunks(66) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
                 let qs = &b[2..66];
@@ -307,7 +384,7 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
             }
         }
         GgufFormat::IQ2XS => {
-            // Literal transcription of llama.cpp dequantize_row_iq2_xs (ggml-quants.c:2369).
+            // Literal transcription of GGUF reference dequantize_row_iq2_xs (ggml-quants.c:2369).
             for b in raw.chunks(74) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
                 let qs = &b[2..66];
@@ -330,7 +407,7 @@ pub(crate) fn decode(fmt: GgufFormat, raw: &[u8], k: usize, dt: Dtype) -> Vec<u3
             }
         }
         GgufFormat::IQ2S => {
-            // Literal transcription of llama.cpp dequantize_row_iq2_s (ggml-quants.c:2396).
+            // Literal transcription of GGUF reference dequantize_row_iq2_s (ggml-quants.c:2396).
             for b in raw.chunks(82) {
                 let d = half(u16::from_le_bytes([b[0], b[1]]));
                 let mut qs = &b[2..34];

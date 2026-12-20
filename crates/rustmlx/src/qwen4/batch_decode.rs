@@ -5,6 +5,9 @@
 //! `head_hc`, QSA indexer `qk_proj`/`q_proj`/`k_proj`, main `a.qkv`/`a.o`, `gdn_batch_decode_step`,
 //! MoE/MLP, and LM head), while running per-slot stateful mixers independently at each slot's
 //! arbitrary context offset (`0-ULP` identical to `B` independent `forward()` calls under `Exact`).
+//! The active LoRA adapter (shared by every slot of the call) adapts the same projections as the
+//! single-slot forward (`q/k/v/o`, the GDN `in_proj_*`/`out_proj`, MLP / MoE experts / shared
+//! expert); its deltas are per row, so the batched rows keep each slot's bits.
 
 use super::{
     PleLayer, QsaIndexer, QsaSelection, Qwen4Extra, append_kv_4d, grouped_rms_norm_with, hc_combine_fused,
@@ -23,6 +26,9 @@ struct SlotSpan {
     end: u64,
     cos: Array,
     sin: Array,
+    /// multi-axis positions of this slot's rows (images in its prompt), else `None`
+    mm: Option<Vec<[u32; 3]>>,
+    sections: [usize; 4],
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -167,6 +173,14 @@ fn qsa_batch_select(
         let k_pre_s = k_all.try_slice(1, sl.lo, sl.hi)?;
         let prev_ik = ca.qwen4_idx_k.get(layer_idx).and_then(Option::as_ref);
         let prev_ip = ca.qwen4_idx_pool.get(layer_idx).and_then(Option::as_ref);
+        let _mm_pool = sl.mm.as_ref().map(|p| {
+            super::mm::MmPoolScope::new(Some(super::mm::MmPool {
+                cached: ca.mm_pos.clone(),
+                cached_len: sl.off,
+                new: p.clone(),
+                sections: sl.sections,
+            }))
+        });
         let (k_pool, next_k, next_pool) = idx.update_caches_and_pool(
             &cur_s,
             Some(k_pre_s),
@@ -273,22 +287,24 @@ pub(crate) fn forward_batch_tokens_selected(
         let off = ca.len();
         let off32 = u32::try_from(off).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let end = (off + m) as u64;
-        let (cos, sin) = crate::rope::scaled_tables(off32, m, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
+        let mm_pos = super::mm::positions(model, Some(&**ca), toks)?;
+        let (cos, sin) = super::mm::rope_for(model, mm_pos.as_deref(), off32, m, rotary, end, dev)?;
         let (lo, hi) = (cursor, cursor + m);
-        slots.push(SlotSpan { lo, hi, m, off, off32, end, cos, sin });
+        slots.push(SlotSpan { lo, hi, m, off, off32, end, cos, sin, mm: mm_pos, sections: q4.config.rope_sections.unwrap_or([0; 4]) });
         slot_ranges.push((lo, hi));
         flat_tokens.extend_from_slice(toks);
         cursor = hi;
     }
 
-    let emb = model.embed.forward(&flat_tokens, dev)?;
+    let emb = if slots.iter().any(|sl| sl.mm.is_some()) { super::mm::embed(model, &flat_tokens, dev)? } else { model.embed.forward(&flat_tokens, dev)? };
+    let slot_model_tokens: Vec<std::borrow::Cow<'_, [u32]>> = slot_tokens.iter().map(|t| super::mm::model_tokens(model, t)).collect::<Result<_>>()?;
     let (dt, hc) = (emb.dtype(), q4.config.hc_count);
     let mut res_hc = emb.try_reshape(&[1, m_tot, 1, c.hidden_size])?.try_broadcast_to(&[1, m_tot, hc, c.hidden_size])?.try_contiguous()?;
 
     let ple_emb = match (&q4.config.ple, &q4.ple_table) {
         (Some(pc), Some(tbl)) => {
             let mut parts = Vec::with_capacity(b);
-            for (&toks, ca) in slot_tokens.iter().zip(caches.iter()) {
+            for (toks, ca) in slot_model_tokens.iter().zip(caches.iter()) {
                 parts.push(tbl.gather(&ca.qwen4_prev_tokens, toks, 1, pc, dt, dev)?);
             }
             let refs: Vec<&Array> = parts.iter().collect();
@@ -335,6 +351,9 @@ pub(crate) fn forward_batch_tokens_selected(
     };
 
     for (i, (layer, ql)) in model.layers.iter().zip(&q4.layers).enumerate() {
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+        use crate::lora::Module as M;
         if let Some(ple) = &ql.ple {
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let (r1, next_cs, step_cs) =
@@ -361,7 +380,8 @@ pub(crate) fn forward_batch_tokens_selected(
         let y_attn = match &layer.mixer {
             Mixer::Linear(la) => {
                 let prev_states: Vec<Option<&crate::linear::LinearState>> = caches.iter().map(|ca| ca.linear_state(i)).collect();
-                let (y, next_sts, all_steps, lazy_keep) = la.batch_tokens_step(&h_attn, &slot_ranges, &prev_states, mm, capture_spec_steps)?;
+                let ads = M::LINEAR_ATTN.map(lora);
+                let (y, next_sts, all_steps, lazy_keep) = la.batch_tokens_step(&h_attn, &slot_ranges, &prev_states, &ads, mm, capture_spec_steps)?;
                 for (s, (st, steps)) in next_sts.into_iter().zip(all_steps).enumerate() {
                     new_kv[s].push(None);
                     new_lin[s].push(Some(st));
@@ -400,7 +420,7 @@ pub(crate) fn forward_batch_tokens_selected(
                         None
                     }
                 };
-                let qkv = a.qkv.forward_with(&h_attn, mm)?;
+                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_attn, mm)?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
                 let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                 let (yq, gate) = if a.output_gate {
                     let qg = yq.try_reshape(&[1, m_tot, c.num_heads, 2 * c.head_dim])?;
@@ -420,7 +440,7 @@ pub(crate) fn forward_batch_tokens_selected(
                     let k_s = k_normed.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?.try_rope(&sl.cos, &sl.sin, false)?;
                     let v_s = v_heads.try_slice(1, sl.lo, sl.hi)?.try_transpose(&[0, 2, 1, 3])?;
                     let need = sl.off + sl.m;
-                    let target = ca.config().rows_at(need);
+                    let target = ca.rows_at(need);
                     let (kn, vn) = (ca.store_rows(&k_s)?, ca.store_rows(&v_s)?);
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                     let (kb, vb) = (append_kv_4d(pk, &kn, sl.off, target)?, append_kv_4d(pv, &vn, sl.off, target)?);
@@ -443,14 +463,14 @@ pub(crate) fn forward_batch_tokens_selected(
                     Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                     None => o,
                 };
-                a.o.forward_with(&o, mm)?
+                crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?
             }
         };
         res_hc = hc_combine_fused(&res_hc, &y_attn, &inj_attn)?;
 
         let (h_ffn, inj_ffn) = ql.hc_ffn.forward_with_unit(&res_hc, mm, Some(&q4.unit_d))?;
         let inj_ffn = inj_ffn.ok_or_else(|| Error::Internal("layer hc_ffn missing inject".into()))?;
-        let y_ffn = layer.mlp.forward_with(&h_ffn, mm)?;
+        let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
         res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
     }
 
@@ -504,13 +524,16 @@ pub(crate) fn forward_batch_tokens_selected(
         if let Some(hc_s) = hc_opt {
             ca.qwen4_last_res_hc = Some(hc_s);
         }
+        if let Some(p) = &slots[s].mm {
+            ca.mm_record(p);
+        }
         ca.commit_qwen4(
             std::mem::take(&mut new_kv[s]),
             std::mem::take(&mut new_lin[s]),
             std::mem::take(&mut new_idx_k[s]),
             std::mem::take(&mut new_idx_pool[s]),
             std::mem::take(&mut new_ple_conv[s]),
-            slot_tokens[s],
+            &slot_model_tokens[s],
             hist_toks,
             std::mem::take(&mut spec_lin[s]),
             std::mem::take(&mut spec_ple[s]),

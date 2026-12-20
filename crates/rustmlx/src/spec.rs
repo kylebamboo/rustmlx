@@ -7,6 +7,7 @@
 
 use crate::kvcache::KvCacheConfig;
 use crate::nn::{KvCache, LlamaModel};
+use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain};
 use crate::{Dtype, Error, Result};
 use reference::rng::Rng;
 
@@ -60,7 +61,8 @@ impl DraftProposer for DraftModelProposer<'_> {
         if prompt.is_empty() {
             return Ok(());
         }
-        let logits = self.model.forward(prompt, &mut self.cache, true)?;
+        let prompt = crate::vision::media::with_placeholder(prompt, None);
+        let logits = self.model.forward(&prompt, &mut self.cache, true)?;
         logits.eval()?;
         self.base_len = self.cache.len();
         self.last_drafted = 0;
@@ -370,6 +372,151 @@ pub fn generate_speculative(
     Ok((generated, stats))
 }
 
+/// Speculative decoding with an external draft model under the full sampler chain
+/// ([`SamplerChainParams`]: penalties, DRY, top-k/p, min-p, typical, XTC, Mirostat, ...), with the
+/// exact verification `serve --draft-model` uses: every target row is sampled with the same
+/// per-step Philox key (`key.fold_in(step)`) and [`SamplerState`] as
+/// [`LlamaModel::generate_with_sampler_in`], and a draft token is kept only if it equals that
+/// sample. Given the same seed and parameters the tokens are identical to plain decoding (greedy
+/// included); the draft only decides how many tokens one target forward verifies. Drafts are the
+/// draft's argmax for plain greedy decoding, else picked through the same chain with the
+/// verifier's keys on a copy of the sampler state (coupled drafting, so penalties and the
+/// sampling draws match). `draft_kv` configures the draft's cache.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_chain(
+    target: &LlamaModel,
+    cache: &mut KvCache,
+    draft: &LlamaModel,
+    draft_kv: KvCacheConfig,
+    prompt: &[u32],
+    max_new: usize,
+    stop: &[u32],
+    params: &SamplerChainParams,
+    state: &mut SamplerState,
+    key: Key,
+    draft_k: usize,
+    mut on_token: impl FnMut(u32),
+) -> Result<(Vec<u32>, SpecStats)> {
+    params.validate().map_err(Error::InvalidArgument)?;
+    let step_key = |s: usize| -> Result<Key> {
+        let s = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
+        Ok(key.fold_in(s))
+    };
+    let coupled = params.temperature > 0.0 || !params.is_basic();
+    // A verify forward of `1 + k` tokens must fit one cache chunk.
+    let chunk_cap = cache.config().chunk().map_or(usize::MAX, |c| c.saturating_sub(1));
+    let mut dcache = draft.new_cache_with(draft_kv)?;
+    let mut dtoks: Vec<u32> = Vec::new();
+    let mut stats = SpecStats::default();
+    let mut out: Vec<u32> = Vec::new();
+    // `logits` holds one row per token of the last target forward; `drafts` are the drafted
+    // tokens fed after the tip in that forward (empty for the prompt and plain 1-token steps).
+    let mut logits = target.forward(prompt, cache, true)?;
+    let mut drafts: Vec<u32> = Vec::new();
+    while out.len() < max_new {
+        {
+            let mut roots = cache.arrays();
+            roots.push(&logits);
+            crate::eval(&roots)?;
+        }
+        let verified_len = cache.len() - drafts.len();
+        let mut done = false;
+        for i in 0..=drafts.len() {
+            let row = if drafts.is_empty() { logits.clone() } else { logits.try_slice(0, i, i + 1)? };
+            let tok = sample_chain(&row, params, state, step_key(out.len())?)?;
+            state.accept(tok);
+            out.push(tok);
+            on_token(tok);
+            let rejected = drafts.get(i).is_some_and(|&d| d != tok);
+            stats.total_accepted += usize::from(drafts.get(i) == Some(&tok));
+            if stop.contains(&tok) || out.len() >= max_new {
+                done = true;
+                break;
+            }
+            if rejected {
+                cache.truncate_stateless(verified_len + i)?;
+                break;
+            }
+        }
+        stats.emitted_tokens = out.len();
+        if done {
+            break;
+        }
+        // The tip (last emitted token) is not in the target cache yet.
+        let tip = out[out.len() - 1];
+        let k = draft_k.min(MAX_SPEC_DRAFT_K).min(max_new - out.len() - 1).min(chunk_cap);
+        drafts = if k == 0 {
+            Vec::new()
+        } else {
+            let hist: Vec<u32> = prompt.iter().chain(&out[..out.len() - 1]).copied().collect();
+            // the draft has no image input: image rows become a placeholder in its vocabulary
+            let hist = crate::vision::media::with_placeholder(&hist, crate::vision::media::draft_placeholder(target, Some(draft))).into_owned();
+            let mut dstate = coupled.then(|| state.clone());
+            draft_tokens(draft, &mut dcache, &mut dtoks, &hist, tip, k, stop, target.config.vocab_size, |row, j| {
+                match dstate.as_mut() {
+                    Some(st) => {
+                        let t = sample_chain(row, params, st, step_key(out.len() + j)?)?;
+                        st.accept(t);
+                        Ok(t)
+                    }
+                    None => Ok(row.try_argmax(-1)?.to_bits()?[0]),
+                }
+            })?
+        };
+        let mut verify_in = Vec::with_capacity(1 + drafts.len());
+        verify_in.push(tip);
+        verify_in.extend_from_slice(&drafts);
+        logits = target.forward(&verify_in, cache, drafts.is_empty())?;
+        if !drafts.is_empty() {
+            stats.verify_steps += 1;
+            stats.total_drafted += drafts.len();
+        }
+    }
+    stats.final_k = draft_k;
+    Ok((out, stats))
+}
+
+/// Draft up to `k` tokens after `tip`: re-sync the draft cache (`dtoks` mirrors it) to `hist` by
+/// longest common prefix, feed the rest plus `tip`, then pick each token with `pick(row, j)`.
+/// Stops early at a stop token or an id outside the target vocabulary.
+#[allow(clippy::too_many_arguments)]
+fn draft_tokens(
+    draft: &LlamaModel,
+    dcache: &mut KvCache,
+    dtoks: &mut Vec<u32>,
+    hist: &[u32],
+    tip: u32,
+    k: usize,
+    stop: &[u32],
+    target_vocab: usize,
+    mut pick: impl FnMut(&crate::Array, usize) -> Result<u32>,
+) -> Result<Vec<u32>> {
+    let lcp = dtoks.iter().zip(hist).take_while(|(a, b)| a == b).count();
+    if lcp < dtoks.len() {
+        dcache.truncate_stateless(lcp)?;
+        dtoks.truncate(lcp);
+    }
+    let mut feed: Vec<u32> = hist[lcp..].to_vec();
+    feed.push(tip);
+    let mut out = Vec::with_capacity(k);
+    for j in 0..k {
+        let row = draft.forward(&feed, dcache, true)?;
+        {
+            let mut roots = dcache.arrays();
+            roots.push(&row);
+            crate::eval(&roots)?;
+        }
+        dtoks.extend_from_slice(&feed);
+        let t = pick(&row, j)?;
+        if stop.contains(&t) || t as usize >= target_vocab {
+            break;
+        }
+        out.push(t);
+        feed = vec![t];
+    }
+    Ok(out)
+}
+
 fn argmax_f32(xs: &[f32]) -> u32 {
     let mut best_i = 0usize;
     let mut best_v = f32::NEG_INFINITY;
@@ -414,14 +561,18 @@ fn sample_categorical(probs: &[f32], rng: &mut Rng) -> u32 {
             return i as u32;
         }
     }
-    probs.len().saturating_sub(1) as u32
+    // f32 rounding can leave the final CDF just below `u`: fall back to the last id that has
+    // probability, never to a zero-probability (masked, `-inf` logit) id.
+    probs.iter().rposition(|&p| p > 0.0).unwrap_or(probs.len().saturating_sub(1)) as u32
 }
 
 fn sample_residual(p_t: &[f32], p_d: &[f32], rng: &mut Rng) -> u32 {
     let mut diff = Vec::with_capacity(p_t.len());
     let mut sum = 0.0f32;
-    for (&pt, &pd) in p_t.iter().zip(p_d.iter()) {
-        let d = (pt - pd).max(0.0);
+    // Ids past the end of a smaller draft vocabulary have draft probability 0 (iterating over
+    // `p_t` rather than zipping keeps them, or the residual would drop them and bias sampling).
+    for (i, &pt) in p_t.iter().enumerate() {
+        let d = (pt - p_d.get(i).copied().unwrap_or(0.0)).max(0.0);
         diff.push(d);
         sum += d;
     }
@@ -433,4 +584,28 @@ fn sample_residual(p_t: &[f32], p_d: &[f32], rng: &mut Rng) -> u32 {
         *d *= inv;
     }
     sample_categorical(&diff, rng)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn categorical_never_returns_a_zero_probability_id() {
+        // CDF ends below 1 in f32; a draw past it must not land on the trailing 0-probability id.
+        let probs = [0.25f32, 0.25, 0.25, 0.2499, 0.0];
+        let mut rng = Rng::new(7);
+        for _ in 0..200_000 {
+            assert_ne!(sample_categorical(&probs, &mut rng), 4);
+        }
+    }
+
+    #[test]
+    fn residual_keeps_ids_past_a_smaller_draft_vocab() {
+        // p_t = [.5, .5], p_d = [1] (draft vocab of 1): residual = [0, .5] normalised -> always id 1.
+        let mut rng = Rng::new(11);
+        for _ in 0..1000 {
+            assert_eq!(sample_residual(&[0.5, 0.5], &[1.0], &mut rng), 1);
+        }
+    }
 }

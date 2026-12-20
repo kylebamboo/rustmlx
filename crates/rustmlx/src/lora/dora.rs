@@ -115,7 +115,7 @@ fn from_linear_slice(
             slice_bias(bias)?,
         )),
         Linear::Gguf { w, bias } => {
-            let (qs, meta) = w.planes();
+            let (qs, meta) = w.try_planes()?;
             Ok((
                 DoraBase::Gguf2d {
                     qs: qs.clone(),
@@ -183,7 +183,7 @@ fn from_experts_slice(ex: &Experts, row_offset: usize, row_len: Option<usize>) -
             let &[num_experts, total_out, cols] = w.shape() else {
                 return Err(Error::Internal(format!("DoRA GGUF experts unexpected shape {:?}", w.shape())));
             };
-            let (qs, meta) = w.planes();
+            let (qs, meta) = w.try_planes()?;
             Ok((
                 DoraBase::ExpertsGguf {
                     qs: qs.clone(),

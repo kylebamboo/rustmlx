@@ -134,7 +134,7 @@ would need more FMAs per operand read, but larger register blocks spill. Beyond 
 MMA units.
 
 Metal reports `maxTotalThreadsPerThreadgroup` = 1024 for every candidate, including the spilling
-ones, so register counts and spills were inferred from the cliffs rather than read. The ROADMAP notes
+ones, so register counts and spills were inferred from the cliffs rather than read. PERFORMANCE.md notes
 that the GPU counters are not reachable headless.
 
 ## Tile grid
@@ -168,7 +168,7 @@ Schedule variants on the shipped tile and its neighbours (bf16 and f32, the same
 |---|---|---|
 | Threadgroup padding (+4 floats, or +1 with scalar reads) | −1 to −2% | no bank-conflict problem to fix: the k-step reads are broadcasts or contiguous float4s |
 | Scalar instead of float4 threadgroup reads | ±0.5% | the compiler already merges them |
-| Register prefetch of the next tile (PF) | −2 to −3% at BK 16; −1 to −2% against BK 32 without it | rejected (as in ROADMAP) |
+| Register prefetch of the next tile (PF) | −2 to −3% at BK 16; −1 to −2% against BK 32 without it | rejected (as in PERFORMANCE.md) |
 | Double-buffered threadgroup tile (one barrier per k tile) | −1 to −2.5% at BK 16; −23 to −32% at BK 32 (32 KiB) | rejected |
 | BK 64 (32 KiB per group) | −37 to −45% | rejected: threadgroup memory caps residency at 32 KiB |
 | Strided ownership (rows ty + i·WY, scalar reads) | −21% (8x4); −23 to −35% on other tiles | rejected: no vector reads, and more read instructions per FMA |
@@ -237,7 +237,7 @@ elementwise class by bytes written per layer.
 | 3 | **qkv layout epilogue**: store q/k/v straight into head-major [1, H, T, D] (bit moves) instead of the slice copy + transpose copy (q/k-norm and RoPE are per row and accept [.., T, D]) | 6 copies, about 48 MB | ~15 ms (0.7%) | yes (bit moves) |
 | 4 | **Residual add into the o / down epilogue** (quantised; dense is already fused) | 2 dispatches, about 60 MB | ~6–7 ms (0.3%) | yes: one op on stored bits, the same rounding |
 | 5 | Attention output stored as [B, T, H·D] (no transpose copy) | 1 copy, 16 MB | ~5 ms (0.25%) | yes (bit moves) |
-| 6 | Residual add + RMSNorm as one kernel (ROADMAP #5; not a matmul epilogue) | 1 dispatch, re-read of 10 MB | ~3–5 ms (0.2%) | yes, if the norm keeps its 256-thread tree and reads the add's stored bits |
+| 6 | Residual add + RMSNorm as one kernel (PERFORMANCE.md #5; not a matmul epilogue) | 1 dispatch, re-read of 10 MB | ~3–5 ms (0.2%) | yes, if the norm keeps its 256-thread tree and reads the add's stored bits |
 | 7 | Bias add on quantised layers (Qwen2-style qkv bias) | 1 dispatch | model-dependent | yes |
 
 Total: about 12 of 32 dispatches per layer, and about 3–3.5% of prefill at 2048 tokens.
@@ -403,7 +403,7 @@ partials, then a fold in pinned segment order. Times include the fold, f32, in �
   M = 16 against the 64x64 tile) and the thin LoRA shapes (a further 1.3–2.2x after the small tiles).
   These are the same latency-bound, few-threadgroup regime as the decode matvec.
 - **Recommendation.** If the matvec split-K option is adopted (pinned segments, e.g. 256 elements,
-  each a chain from +0, folded in segment order; ROADMAP "Contract-level options"), extend that one
+  each a chain from +0, folded in segment order; PERFORMANCE.md "Contract-level options"), extend that one
   definition opt-in to M ≤ 128 and to thin training matmuls. Do not add a separate prefill split-K.
   The small-tile configuration comes first, because it gets 2.4–2.7x with no contract change.
 
@@ -425,7 +425,7 @@ The linear layers are 7.27 GFLOP per token:
 - Our `qmatmul` runs at 8–8.5 TFLOP/s.
 
 Tile tuning plus fusion inside T2 projects to about 0.5 / 0.6x. The rest of the gap is the MMA path
-that T2 excludes (ROADMAP: "`simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1").
+that T2 excludes (roadmap-history.md Phase 6: "`simdgroup_matrix` matmul if it can be made exact, otherwise opt-in T1").
 
 ## Implementation plan (after the matvec agent's `matmul.metal` / `eval.rs` changes land)
 

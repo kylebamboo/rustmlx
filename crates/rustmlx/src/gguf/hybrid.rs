@@ -1,8 +1,8 @@
-//! Qwen3.5 hybrid files (llama.cpp architecture `qwen35`): the Gated DeltaNet configuration
-//! from llama.cpp's keys, the linear-attention tensor names, and undoing the converter's
+//! Qwen3.5 hybrid files (GGUF reference architecture `qwen35`): the Gated DeltaNet configuration
+//! from the GGUF reference's keys, the linear-attention tensor names, and undoing the converter's
 //! value-head reorder (docs/LINEAR_ATTENTION.md, "GGUF files").
 //!
-//! llama.cpp's converter (`convert_hf_to_gguf.py`: `Qwen3NextModel.modify_tensors` and
+//! The reference converter (`Qwen3NextModel.modify_tensors` and
 //! `_LinearAttentionVReorderBase`) widens every tensor to f32 first, then stores
 //! - `A_log` as `ssm_a = -exp(A_log)` (f32), `dt_bias` as `ssm_dt.bias` (f32),
 //! - `conv1d.weight` squeezed to [C, K] (ne `{K, C}`, f32),
@@ -19,7 +19,7 @@
 //! column order.
 
 use super::Gguf;
-use super::model::md_err;
+use super::config::md_err;
 use crate::linear::{HybridConfig, LayerKind, LinearAttnConfig};
 use crate::{Array, Error, Result};
 
@@ -37,7 +37,7 @@ impl Gguf {
         if l.num_k_heads == 0 || !l.num_v_heads.is_multiple_of(l.num_k_heads) || l.k_head_dim == 0 || l.k_head_dim > reference::linear_attention::MAX_DK || l.v_head_dim == 0 || l.conv_kernel == 0 {
             return Err(Error::Unsupported(format!("GGUF linear attention {l:?}: need Hv % Hk == 0, 1 <= Dk <= {}, Dv >= 1, kernel >= 1", reference::linear_attention::MAX_DK)));
         }
-        // `attention.recurrent_layers` (per layer, newer converters), else llama.cpp's rule: layer
+        // `attention.recurrent_layers` (per layer, newer converters), else the GGUF reference's rule: layer
         // i is recurrent iff (i + 1) % full_attention_interval != 0; the tensors must agree
         let interval = self.usize_key(&format!("{arch}.full_attention_interval"))?.unwrap_or(4);
         if interval == 0 {
@@ -59,7 +59,7 @@ impl Gguf {
             layer_types.push(if linear { LayerKind::Linear } else { LayerKind::Full });
         }
         // rope.dimension_count (head_dim * partial_rotary_factor, as the converter writes it),
-        // else the factor llama.cpp's architecture implies (rope::DEFAULT_PARTIAL_FACTORS)
+        // else the factor the GGUF reference's architecture implies (rope::DEFAULT_PARTIAL_FACTORS)
         let factor = crate::rope::default_partial_factor(arch).ok_or_else(|| Error::Internal(format!("no partial RoPE factor for {arch}")))?;
         let rotary_dim = match rotary {
             // used as stored (rd / head_dim * head_dim need not round-trip exactly)
@@ -93,7 +93,7 @@ pub(super) fn hf_module(part: &str, suffix: Option<&str>) -> Option<String> {
     Some(format!("{m}.{}", suffix.unwrap_or("weight")))
 }
 
-/// The projections a newer converter (llama.cpp 1579b02) stacks along the rows of one tensor
+/// The projections a newer converter (GGUF reference 1579b02) stacks along the rows of one tensor
 /// for linear layers: `attn_qkv_gate` = [in_proj_qkv | in_proj_z], `ssm_beta_alpha` =
 /// [in_proj_b | in_proj_a] (each already in tiled value-head order): (part, rows) of each.
 pub(super) fn stacked_parts(part: &str, cfg: &LinearAttnConfig) -> Option<[(&'static str, usize); 2]> {

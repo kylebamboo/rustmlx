@@ -1,42 +1,48 @@
 //! GGUF block quantisation, the encoder: f32 rows in, Q8_0 / Q4_K / Q6_K blocks out.
 //!
 //! Pinned in docs/FP_CONTRACT.md, "GGUF quantisation (encoder)"; derivation in
-//! docs/QUANTIZE.md. Mirrors llama.cpp's `quantize_row_q8_0_ref`, `quantize_row_q4_K_ref` and
-//! `quantize_row_q6_K_ref` (`ggml/src/ggml-quants.c`, the path `llama-quantize` takes without an
+//! docs/QUANTIZE.md. Mirrors the GGUF reference's `quantize_row_q8_0_ref`, `quantize_row_q4_K_ref` and
+//! `quantize_row_q6_K_ref` (`ggml/src/ggml-quants.c`, the path the reference quantiser takes without an
 //! imatrix) and, with importance weights, `quantize_row_q4_K_impl` and `quantize_row_q6_K_impl`
-//! (the `--imatrix` path) op for op, with every `a*b + c` that the Homebrew build of llama.cpp
-//! contracts into an fma written as `ops::fma` and every site it leaves unfused written as `mul`
+//! (the `--imatrix` path) op for op, with every `a*b + c` that the Homebrew build of the GGUF reference
+//! contracts into an fma written as `fma` and every site it leaves unfused written as `mul`
 //! then `add`.
 //!
-//! Deterministic by construction: only `reference::ops` and exact operations (comparisons,
+//! Arithmetic is plain IEEE-754 binary32 with subnormals kept (`reference::ops::ieee`), as
+//! llama.cpp computes on the CPU (macOS arm64 leaves `FPCR.FZ` off), not the GPU-semantics
+//! `reference::ops` (DAZ/FTZ) the rest of the crate uses.
+//!
+//! Deterministic by construction: only `reference::ops::ieee` and exact operations (comparisons,
 //! `abs`, negation, small int <-> f32 conversions, bit extraction). The output is exactly the
-//! GGUF block bytes that `reference::gguf::repack` (and llama.cpp) read.
+//! GGUF block bytes that `reference::gguf::repack` (and the GGUF reference) read.
 
-use crate::fp::{f16_to_f32, f32_to_f16, flush};
+use crate::fp::{f16_to_f32, f32_to_f16};
 use crate::gguf::GgufFormat;
-use crate::ops::{add, div, fma, mul, round, sqrt, sub};
+use crate::ops::ieee::{add, div, fma, mul, round, sqrt, sub};
 
+mod mxfp4;
 mod q2_iq4;
 mod q3_legacy;
 mod weighted;
 #[cfg(test)]
 mod tests;
 
+pub use mxfp4::quantize_mxfp4;
 pub use q2_iq4::{quantize_iq4_nl, quantize_iq4_xs, quantize_q2_k};
-pub use q3_legacy::{quantize_q3_k, quantize_q4_0, quantize_q5_1};
+pub use q3_legacy::{quantize_q3_k, quantize_q4_0, quantize_q4_1, quantize_q5_1};
 use weighted::quantize_q45_k_weighted;
 
-/// llama.cpp `GROUP_MAX_EPS` (1e-15f, bits 0x26901d7d).
+/// GGUF reference `GROUP_MAX_EPS` (1e-15f, bits 0x26901d7d).
 const GROUP_MAX_EPS: f32 = 1e-15;
 /// The `rdelta` of make_qkx2 and the step of make_qx's search grid (0.1f).
 const TENTH: f32 = 0.1;
 
 /// Quantise `row` (a whole number of blocks; rows may be concatenated) to `fmt`'s GGUF blocks.
 ///
-/// `weights` are optional per-value importance weights (llama.cpp's `quant_weights`, one per
+/// `weights` are optional per-value importance weights (the GGUF reference's `quant_weights`, one per
 /// value of `row`, e.g. an imatrix's per-column values repeated for every row). `None` is the
 /// `_ref` path; `Some` is the weighted `_impl` path for Q4_K and Q6_K, and is ignored for Q8_0
-/// exactly as llama.cpp's `quantize_q8_0` ignores it. Both paths are pinned in FP_CONTRACT.
+/// exactly as the GGUF reference's `quantize_q8_0` ignores it. Both paths are pinned in FP_CONTRACT.
 pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     match fmt {
         GgufFormat::Q8_0 => quantize_q8_0(row, weights),
@@ -47,19 +53,21 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::Q2K => quantize_q2_k(row, weights),
         GgufFormat::Q4_0 => quantize_q4_0(row, weights),
         GgufFormat::Q5_0 => quantize_q5_0(row, weights),
+        GgufFormat::Q4_1 => quantize_q4_1(row, weights),
         GgufFormat::Q5_1 => quantize_q5_1(row, weights),
         GgufFormat::IQ4NL => quantize_iq4_nl(row, weights),
         GgufFormat::IQ4XS => quantize_iq4_xs(row, weights),
-        // the other formats (Q4_1) can be read (dequantised) but not yet written
+        GgufFormat::MXFP4 => quantize_mxfp4(row, weights),
+        // the other formats (IQ1/IQ2/IQ3, TQ) can be read (dequantised) but not yet written
         other => Err(format!(
-            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS)",
+            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4)",
             other.name()
         )),
     }
 }
 
-/// Validate optional importance weights: one finite value per input value; subnormals read as
-/// zero (DAZ, as for the input).
+/// Validate optional importance weights: one finite value per input value (subnormals are kept,
+/// IEEE, as in llama.cpp).
 fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Option<Vec<f32>>, String> {
     let Some(w) = weights else { return Ok(None) };
     if w.len() != row.len() {
@@ -68,10 +76,10 @@ fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Res
     if let Some(i) = w.iter().position(|v| !v.is_finite()) {
         return Err(format!("{}: weight {} at index {i} is not finite", fmt.name(), w[i]));
     }
-    Ok(Some(w.iter().map(|&v| flush(v)).collect()))
+    Ok(Some(w.to_vec()))
 }
 
-/// Check the length and finiteness of `row`; return it with subnormals flushed (DAZ).
+/// Check the length and finiteness of `row`; return a copy (subnormals kept, IEEE).
 fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<Vec<f32>, String> {
     let qk = fmt.block_elems();
     if !row.len().is_multiple_of(qk) {
@@ -80,7 +88,7 @@ fn prepare(fmt: GgufFormat, row: &[f32]) -> Result<Vec<f32>, String> {
     if let Some(i) = row.iter().position(|v| !v.is_finite()) {
         return Err(format!("{}: value {} at index {i} is not finite", fmt.name(), row[i]));
     }
-    Ok(row.iter().map(|&v| flush(v)).collect())
+    Ok(row.to_vec())
 }
 
 /// f16 bits of a block scale; an error if it overflows to infinity (or is NaN).
@@ -92,7 +100,7 @@ fn scale16(fmt: GgufFormat, v: f32, block: usize, what: &str) -> Result<u16, Str
     Ok(h)
 }
 
-/// llama.cpp `nearest_int`: `fval + 1.5 * 2^23`, then the low mantissa bits. Round half to even
+/// GGUF reference `nearest_int`: `fval + 1.5 * 2^23`, then the low mantissa bits. Round half to even
 /// for |v| <= 2^22 - 1.
 #[inline]
 pub fn nearest_int(v: f32) -> i32 {
@@ -109,7 +117,7 @@ fn cmax(a: f32, b: f32) -> f32 {
 // ---- Q8_0 -----------------------------------------------------------------------------------
 
 /// Q8_0 blocks of `row` (`quantize_row_q8_0_ref`): 34 bytes per 32 values.
-/// `weights` are accepted and ignored, as in llama.cpp (Q8_0 has no weighted path).
+/// `weights` are accepted and ignored, as in the GGUF reference (Q8_0 has no weighted path).
 pub fn quantize_q8_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     if let Some(w) = weights.filter(|w| w.len() != row.len()) {
         return Err(format!("q8_0: {} weights for {} values", w.len(), row.len()));
@@ -184,7 +192,7 @@ pub fn quantize_q5_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
 
 // ---- Q4_K -----------------------------------------------------------------------------------
 
-/// llama.cpp `make_qkx2_quants` for `N` (`32` for Q4_K/Q5_K, `16` for Q2_K), `rdelta = 0.1`;
+/// GGUF reference `make_qkx2_quants` for `N` (`32` for Q4_K/Q5_K, `16` for Q2_K), `rdelta = 0.1`;
 /// Q2_K passes `(3, -0.5, 15, true)` (L1 `|diff|`), Q4_K `(15, -1, 20, false)`, Q5_K `(31, -0.5, 15, false)`.
 /// Writes `l_out[..N]`, returns `(scale, the_min)`.
 pub(super) fn make_qkx2<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, rmin: f32, nstep: i32, use_mad: bool, l_out: &mut [u8]) -> (f32, f32) {
@@ -325,7 +333,7 @@ fn quantize_q45_k(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Resu
 }
 
 /// The final Q4_K / Q5_K quants (0..=nmax) against the stored scales. A sub-block whose `d*sc`
-/// is zero keeps the search's L, as llama.cpp does (it does not reset L).
+/// is zero keeps the search's L, as the GGUF reference does (it does not reset L).
 fn q45_k_final(x: &[f32; 256], d: u16, dmin: u16, sc: &[u8; 12], nmax: i32, big_l: &mut [u8; 256]) {
     for j in 0..8 {
         let (s6, m6) = crate::gguf::scale_min_k4(j, sc);
@@ -367,7 +375,7 @@ fn q45_k_pack(fmt: GgufFormat, d: u16, dmin: u16, sc: &[u8; 12], big_l: &[u8; 25
 
 // ---- Q6_K -----------------------------------------------------------------------------------
 
-/// llama.cpp `make_qx_quants` with rmse_type = 1 for n = x.len() <= 32 values: Q6_K (n 16,
+/// GGUF reference `make_qx_quants` with rmse_type = 1 for n = x.len() <= 32 values: Q6_K (n 16,
 /// nmax 32) and weighted Q5_0 (n 32, nmax 16). Weights `qw` if given (the imatrix path), else
 /// w = x^2. Writes L (as l + nmax), returns the scale.
 fn make_qx(x: &[f32], nmax: i32, qw: Option<&[f32]>, l_out: &mut [u8]) -> f32 {
@@ -453,7 +461,7 @@ pub fn quantize_q6_k(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, St
         for j in 0..16 {
             let dj = mul(f16_to_f32(d), sc[j] as f32);
             if dj == 0.0 {
-                continue; // keeps make_qx's L, as llama.cpp does
+                continue; // keeps make_qx's L, as the GGUF reference does
             }
             for ii in 0..16 {
                 big_l[16 * j + ii] = (nearest_int(div(x[16 * j + ii], dj)).clamp(-32, 31) + 32) as u8;

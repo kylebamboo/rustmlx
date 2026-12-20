@@ -7,7 +7,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops, quantises or narrows cached keys
 is a different model** from the default: its logits are not the default model's logits, and nothing here promises
 they are close. Each mode is defined below exactly, so its bits are GPU == CPU (T2) under that mode. Quality
-against the default is measured and reported (docs/inference.md, ROADMAP item 3), never assumed.
+against the default is measured and reported (docs/inference.md, docs/roadmap-history-capabilities.md "Long context (item 3)"), never assumed.
 Flash attention over these modes is pinned separately, each combination its own definition (window
 blocks over absolute positions; 8-bit only: flash over the dequantised rows, read packed): [FP_CONTRACT_FLASH_KV.md](../FP_CONTRACT_FLASH_KV.md).
 
@@ -71,7 +71,7 @@ Relation to the full model's masked `attention` (the existing `AttnMask` window 
 **Physical layout (window mode).** Per layer, K and V are buffers of `S + R` rows, `R = W + C`, C = the most tokens
 one forward call writes (`prefill_chunk`, default 512 in window mode). Position j is stored at row j if j < S,
 else at row `S + (j - S) mod R`. The buffer grows by doubling from 256 rows up to `S + R`; below that the map is
-the identity. (Full mode grows the same way: doubling from 256 rows up to 32768, then by 32768 rows.) A call appending positions `P0 .. P0 + T - 1` (T ≤ C) overwrites positions `j - R`, all below
+the identity. (Full mode grows the same way: doubling from 256 rows up to 4096, then by 4096 rows, so a growth step copies at most the cache once per 4096 tokens; capacity never changes a stored value or a result bit.) A call appending positions `P0 .. P0 + T - 1` (T ≤ C) overwrites positions `j - R`, all below
 `P0 - W + 1`, the oldest key its first query still sees, because `R ≥ W + T - 1`. So memory is bounded by
 `S + W + C` rows per layer for any context length, and evicted rows are reused. The kernels read keys through
 this map in logical order (sinks, then the window keys as at most two contiguous ring runs); the map moves bits
@@ -116,7 +116,7 @@ row, the current call's own rows included, replaced by its dequantised copy. Ker
 dequantise in registers; the result is the same bits. In full mode, single-query calls run the KV-cache kernels
 (for one query at the last position they compute exactly `attention`'s decode row: no trailing keys), and
 multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged (every
-row is visible to the call; `kvcache::estimate` counts `ceil(256 MiB / layer) + 1` layers' dense
+row is visible to the call; `kvcache::estimate` counts `ceil(512 MiB / layer) + 1` layers' dense
 K, V: each lives until eval's next flush).
 
 **Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the

@@ -33,10 +33,12 @@ impl Rng {
     }
 }
 
-pub(crate) fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-qext-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
+pub(crate) fn tmp(name: &str) -> TmpPath {
+    TmpPath::new("rustmlx-qext", name)
 }
 
 pub(crate) fn fixtures() -> PathBuf {
@@ -273,6 +275,7 @@ fn end_to_end_quantize_q4_0_q5_1_q3_k_q5_k_gpu_eq_cpu() {
             let opts = QuantizeOptions {
                 threads: 2,
                 imatrix: with_im.then(|| qim.clone()),
+                ..Default::default()
             };
             quantize_gguf(&src, &out, qt, &opts).unwrap();
             let mc = Gguf::open(&out, Device::Cpu).unwrap().load_model().unwrap();

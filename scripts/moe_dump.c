@@ -1,12 +1,12 @@
-// Dev-only oracle (never a dependency): llama.cpp's MoE routing on WikiText chunks, for
+// Dev-only oracle (never a dependency): the GGUF reference's MoE routing on WikiText chunks, for
 // `examples/moe_route_cmp.rs` (docs/moe.md "Why the MoE's KLD is higher"). Links the
-// installed libllama; an eval callback copies each layer's `ffn_moe_logits`, `ffn_moe_probs`
+// installed reference library; an eval callback copies each layer's `ffn_moe_logits`, `ffn_moe_probs`
 // and `ffn_moe_topk` tensors, and the logits of the scored positions (256..510) are saved.
 // Sizes are Qwen3-30B-A3B's (requires NL = 48 layers, all MoE, 128 experts, top-8) and
-// llama-perplexity's -c 512.
+// the reference perplexity tool's -c 512.
 //
 //   cc -O2 -I$(brew --prefix)/include scripts/moe_dump.c -L$(brew --prefix)/lib -lllama -lggml -lggml-base -o moe_dump
-//   ./moe_dump MODEL.gguf wiki.test.raw CHUNKS OUT_DIR   # writes tokens.bin, llama_c{i}_{route,logits}.bin
+//   ./moe_dump MODEL.gguf wiki.test.raw CHUNKS OUT_DIR   # writes tokens.bin, ref_c{i}_{route,logits}.bin
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     if (llama_model_n_layer(m) != NL) die("model must have NL = 48 layers (all MoE):", model);
     const struct llama_vocab *v = llama_model_get_vocab(m);
     FILE *f = open_or_die(corpus, "rb");
-    // a regular file only: a pipe cannot seek, and the size must fit llama_tokenize's int
+    // a regular file only: a pipe cannot seek, and the size must fit the tokenizer call's int
     if (fseek(f, 0, SEEK_END) != 0) die("cannot seek (not a regular file?)", corpus);
     long sz = ftell(f);
     if (sz < 0 || sz > 0x7fffffffL - 16 || fseek(f, 0, SEEK_SET) != 0) die("cannot size (or larger than 2 GB)", corpus);
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
     if (!toks) die("out of memory", NULL);
     int nt = llama_tokenize(v, txt, (int)sz, toks, cap, true, false);
     if (nt < 0) die("tokenization failed (or overflowed the buffer)", corpus);
-    if (nch > nt / CTX) nch = nt / CTX; // whole chunks only, as llama-perplexity
+    if (nch > nt / CTX) nch = nt / CTX; // whole chunks only, as the reference perplexity tool
     if (nch < 1) die("fewer tokens than one chunk in", corpus);
     fprintf(stderr, "tokens %d add_bos %d chunks %d\n", nt, llama_vocab_get_add_bos(v), nch);
     struct llama_context_params cp = llama_context_default_params();
@@ -134,13 +134,13 @@ int main(int argc, char **argv) {
         for (int w = 0; w < 3; w++)
             for (int L = 0; L < NL; L++)
                 if (seen[w][L] != 1) die("a routing tensor was not captured exactly once (stale arrays)", NULL);
-        if (snprintf(path, sizeof path, "%s/llama_c%d_route.bin", out, c) >= (int)sizeof path) die("path too long:", out);
+        if (snprintf(path, sizeof path, "%s/ref_c%d_route.bin", out, c) >= (int)sizeof path) die("path too long:", out);
         f = open_or_die(path, "wb");
         write_or_die(rl, 4, NL * CTX * E, f, path);
         write_or_die(pr, 4, NL * CTX * E, f, path);
         write_or_die(tk, 4, NL * CTX * K, f, path);
         close_or_die(f, path);
-        if (snprintf(path, sizeof path, "%s/llama_c%d_logits.bin", out, c) >= (int)sizeof path) die("path too long:", out);
+        if (snprintf(path, sizeof path, "%s/ref_c%d_logits.bin", out, c) >= (int)sizeof path) die("path too long:", out);
         f = open_or_die(path, "wb");
         for (int i = CTX / 2; i < CTX - 1; i++) write_or_die(llama_get_logits_ith(ctx, i), 4, (size_t)nv, f, path);
         close_or_die(f, path);

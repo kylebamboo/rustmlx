@@ -15,6 +15,7 @@
 #[path = "../support/moe_synth.rs"]
 pub(crate) mod moe_synth;
 
+use moe_synth::TmpPath;
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::kvcache::{KvLayout, KvQuant, set_query_chunk_rows};

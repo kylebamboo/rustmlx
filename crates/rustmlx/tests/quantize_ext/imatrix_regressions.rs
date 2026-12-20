@@ -1,11 +1,11 @@
 use super::*;
 
-/// Byte-for-byte whole-file verification against `llama-quantize` across all new
+/// Byte-for-byte whole-file verification against the reference quantiser across all new
 /// `QuantType`s (`Q4_0`, `Q5_1`, `Q3_K_S`, `Q3_K_M`, `Q5_K_S`, `Q5_K_M`) and 3-D MoE `--imatrix`.
 #[test]
-#[ignore = "needs RUSTMLX_LLAMA_QUANTIZE (the llama-quantize binary)"]
+#[ignore = "needs RUSTMLX_REF_QUANTIZE (the reference quantiser binary)"]
 fn extended_types_and_moe_imatrix_agree_with_llama_quantize() {
-    let lq = std::env::var("RUSTMLX_LLAMA_QUANTIZE").expect("RUSTMLX_LLAMA_QUANTIZE");
+    let lq = std::env::var("RUSTMLX_REF_QUANTIZE").expect("RUSTMLX_REF_QUANTIZE");
     const D: usize = 256;
     const E: usize = 4;
     const V: usize = 32;
@@ -110,11 +110,12 @@ fn extended_types_and_moe_imatrix_agree_with_llama_quantize() {
             let qopts = QuantizeOptions {
                 threads: 2,
                 imatrix: use_im.then(|| QuantImatrix::open(&im_path).unwrap()),
+                ..Default::default()
             };
             quantize_gguf(&src, &ours, qt, &qopts).unwrap();
             assert!(
                 std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap(),
-                "{cli_ty} im={use_im}: whole GGUF file differs from llama-quantize!"
+                "{cli_ty} im={use_im}: whole GGUF file differs from the reference quantiser!"
             );
             let _ = std::fs::remove_file(&ours);
             let _ = std::fs::remove_file(&theirs);
@@ -229,7 +230,7 @@ fn review_regressions_shared_expert_f32_residual_lora_and_hf_conv_guards() {
     let ad = LoraAdapter::new(&m_normal, LoraConfig::for_model(&m_normal.config)).unwrap();
     let ad_dir = tmp("f32res-ad-dir");
     ad.save(&ad_dir).unwrap();
-    let mut m_f32r = Gguf::open(&gg_path, Device::Cpu).unwrap().load_model_with(GgufLoadOptions { f32_residual: true }).unwrap();
+    let mut m_f32r = Gguf::open(&gg_path, Device::Cpu).unwrap().load_model_with(GgufLoadOptions { f32_residual: true, ..Default::default() }).unwrap();
     assert!(matches!(ad.install_into(&mut m_f32r), Err(rustmlx::Error::Unsupported(_))));
     assert!(matches!(LoraAdapter::load_into(&ad_dir, &mut m_f32r), Err(rustmlx::Error::Unsupported(_))));
 
@@ -286,4 +287,29 @@ fn review_regressions_shared_expert_f32_residual_lora_and_hf_conv_guards() {
     )
     .unwrap();
     assert!(matches!(convert_hf_dir(&ovf_dir, &ovf_dir.join("ovf.gguf"), &o), Err(rustmlx::Error::Unsupported(_))));
+}
+
+/// A 3-D expert tensor with one importance vector per expert splits its rows between all the
+/// workers (not one worker per expert): every thread count gives the bytes of encoding each
+/// expert alone with its own weights, including splits that cut an expert in the middle.
+#[test]
+fn moe_imatrix_encode_is_thread_count_invariant() {
+    use rustmlx::gguf_quantize::encode;
+    const K: usize = 256;
+    const E: usize = 6;
+    const ROWS: usize = 5;
+    let mut rng = Rng::new(77);
+    let x = rng.vec(E * ROWS * K, -1.0, 1.0);
+    let w = rng.vec(E * K, 0.01, 4.0);
+    for ty in [GgmlType::Q2_K, GgmlType::Q3_K, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::IQ4_XS, GgmlType::Q4_0, GgmlType::Q8_0] {
+        let mut want = vec![];
+        for e in 0..E {
+            want.extend(encode(ty, &x[e * ROWS * K..(e + 1) * ROWS * K], K, 1, Some(&w[e * K..(e + 1) * K])).unwrap());
+        }
+        for threads in [1, 2, 3, 4, 7, E, 13, 64] {
+            assert_eq!(encode(ty, &x, K, threads, Some(&w)).unwrap(), want, "{ty:?} threads {threads}");
+        }
+    }
+    assert!(encode(GgmlType::Q4_K, &x, K, 4, Some(&w[..4 * K])).is_err(), "30 rows are not divisible by 4 matrices");
+    assert!(encode(GgmlType::Q4_K, &x, K, 4, Some(&w[..K + 1])).is_err());
 }

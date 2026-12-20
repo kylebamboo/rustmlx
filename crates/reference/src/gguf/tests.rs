@@ -50,7 +50,7 @@ fn q4_k_known_block() {
     }
 }
 
-/// Raw Q6_K block whose element e has the 6-bit q(e) (llama.cpp's byte layout, built
+/// Raw Q6_K block whose element e has the 6-bit q(e) (the GGUF reference's byte layout, built
 /// element by element), scales `sc`, f16 bits `d`.
 fn q6k_block(q: impl Fn(usize) -> u8, sc: [i8; 16], d: u16) -> Vec<u8> {
     let (mut ql, mut qh) = ([0u8; 128], [0u8; 64]);
@@ -78,7 +78,7 @@ fn q6_k_known_block() {
     let raw = q6k_block(|e| (e % 64) as u8, sc, 0x3800);
     assert_eq!(raw.len(), 210);
     let p = repack(GgufFormat::Q6K, &raw, 1, 256).unwrap();
-    assert_eq!((p.qs.len(), p.meta.len()), (32, Q6K_META));
+    assert_eq!((p.qs.len(), p.meta.len()), (32 + Q6K_META, 0)); // interleaved: header words, then quants
     for e in 0..256 {
         let want = 0.5 * sc[e / 16] as f32 * ((e % 64) as f32 - 32.0); // exact here
         assert_eq!(dequant_at(GgufFormat::Q6K, Dtype::F32, &p, 256, 0, e), want, "e {e}");
@@ -99,14 +99,48 @@ fn q6_k_known_block() {
 }
 
 #[test]
+fn k_of_qs_row_rejects_malformed_widths() {
+    assert_eq!(GgufFormat::Q4K.k_of_qs_row(0), None);
+    assert_eq!(GgufFormat::Q4K.k_of_qs_row(35), None, "not a whole super-block");
+    assert_eq!(GgufFormat::Q4K.k_of_qs_row(32), None, "a planar K / 8 plane of one block");
+    assert_eq!(GgufFormat::Q4K.k_of_qs_row(72), Some(512));
+    assert_eq!(GgufFormat::Q8_0.k_of_qs_row(8), Some(32));
+    assert_eq!(GgufFormat::Q8_0.k_of_qs_row(usize::MAX), None);
+}
+
+#[test]
+fn q4_0_rows_are_pair_interleaved() {
+    let f = GgufFormat::Q4_0;
+    for (nb, words) in [(1usize, 5usize), (2, 9), (3, 14), (4, 18), (7, 32), (208, 936)] {
+        assert_eq!(f.qs_per_row(nb * 32), words, "{nb} blocks");
+        assert_eq!(f.k_of_qs_row(words), Some(nb * 32), "{nb} blocks");
+    }
+    for bad in [0usize, 1, 4, 6, 8, 10, 13] {
+        assert_eq!(f.k_of_qs_row(bad), None, "{bad} words");
+    }
+    // blocks 0 and 1 share the first word (`d0 | d1 << 16`), each block's 4 quant words follow it
+    let raw: Vec<u8> = (0..2usize).flat_map(|b| (0..18u8).map(move |i| if i < 2 { [0x11, 0x3c][i as usize] + b as u8 } else { 16 * b as u8 + i })).collect();
+    let p = repack(f, &raw, 1, 64).unwrap();
+    assert_eq!((p.qs.len(), p.meta.len()), (9, 0));
+    assert_eq!(p.qs[0], 0x3d12_3c11);
+    assert_eq!(&p.qs[1..5], &repack(GgufFormat::IQ4NL, &raw[..18], 1, 32).unwrap().qs[..]);
+}
+
+#[test]
 fn plane_sizes_and_ids() {
     for f in GgufFormat::ALL {
         let k = f.block_elems();
         let p = repack(f, &vec![0xa5; f.block_bytes()], 1, k).unwrap();
-        assert_eq!((p.qs.len(), p.meta.len()), (k / f.per_word(), f.meta_per_row(k)), "{f:?}");
+        assert_eq!((p.qs.len(), p.meta.len()), (f.qs_per_row(k), f.meta_per_row(k)), "{f:?}");
+        assert_eq!(f.k_of_qs_row(f.qs_per_row(k)), Some(k), "{f:?}");
         let pad = match f {
             GgufFormat::IQ2XXS => 6,
+            GgufFormat::MXFP4 => 1,
+            GgufFormat::IQ1S => 16,
+            GgufFormat::IQ1M => 10,
+            GgufFormat::TQ1_0 => 12,
             GgufFormat::Q5_0
+            | GgufFormat::Q4_0 // a lone block takes the 5-word tail row
             | GgufFormat::Q3K
             | GgufFormat::Q6K
             | GgufFormat::IQ3XXS
@@ -120,4 +154,56 @@ fn plane_sizes_and_ids() {
         assert!(k.is_multiple_of(f.per_word() * 2) && (f.block_elems() == 32 || f.per_word() <= 16), "{f:?}");
     }
     assert_eq!(GgufFormat::from_ggml_type(15), None, "Q8_K");
+}
+
+#[test]
+fn mxfp4_known_block() {
+    // e = 127 (scale 2^-1 after halving: E2M1 values exactly), element j < 16 = low nibble j,
+    // element j + 16 = high nibble 15 - j; OCP E2M1 by hand: 0 0.5 1 1.5 2 3 4 6, sign bit 3
+    let e2m1 = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+    let mut raw = vec![127u8];
+    raw.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+    let p = repack(GgufFormat::MXFP4, &raw, 1, 32).unwrap();
+    for k in 0..32 {
+        let q = if k < 16 { k } else { 15 - (k - 16) };
+        assert_eq!(dequant_at(GgufFormat::MXFP4, Dtype::F32, &p, 32, 0, k), e2m1[q], "k {k}");
+    }
+    // scale bytes: 2^(e - 127) * E2M1; e < 2 is subnormal (flushed by the FTZ product)
+    for (e, want) in [(130u8, 8.0 * 6.0), (255, f32::INFINITY), (254, f32::INFINITY), (2, 12.0 * 2f32.powi(-126)), (1, 12.0 * 2f32.powi(-127)), (0, 12.0 * 2f32.powi(-128))] {
+        let mut r = raw.clone();
+        r[0] = e;
+        let p = repack(GgufFormat::MXFP4, &r, 1, 32).unwrap();
+        let got = dequant_at(GgufFormat::MXFP4, Dtype::F32, &p, 32, 0, 7); // q = 7 (+6)
+        assert_eq!(got, want, "e {e}");
+    }
+    assert_eq!(f32::from_bits(e8m0_to_f32_half_bits(2)), 2f32.powi(-126));
+    assert_eq!(f32::from_bits(e8m0_to_f32_half_bits(0)), 2f64.powi(-128) as f32);
+    assert_eq!(f32::from_bits(e8m0_to_f32_half_bits(255)), 2f32.powi(127));
+}
+
+#[test]
+fn mxfp4_small_scales_keep_normal_results() {
+    // e = 0: 2^-128 * kv is normal for |kv| >= 4, flushed (signed zero) below
+    assert_eq!(mxfp4_value(0, 4), 2f32.powi(-126));
+    assert_eq!(mxfp4_value(0, -12).to_bits(), (-12.0 * 2f64.powi(-128) as f32).to_bits());
+    assert_eq!(mxfp4_value(0, 3).to_bits(), 0);
+    assert_eq!(mxfp4_value(1, -1).to_bits(), 0x8000_0000);
+    assert_eq!(mxfp4_value(1, 2), 2f32.powi(-126));
+    assert_eq!(mxfp4_value(255, -1), -(2f32.powi(127)));
+    assert_eq!(mxfp4_value(255, 3), f32::INFINITY);
+}
+
+/// Q4_K is `verbatim`: the repacked `qs` is the file's bytes as little-endian words (rows back to back), which is
+/// what lets a mapped file serve as the weight; no other format claims it, and `verbatim` implies `interleaved`.
+#[test]
+fn q4k_qs_is_the_files_bytes() {
+    let raw: Vec<u8> = (0..2 * 144).map(|i| (i * 37 + 11) as u8).collect();
+    let p = repack(GgufFormat::Q4K, &raw, 2, 256).unwrap();
+    let words: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    assert_eq!(p.qs, words);
+    assert!(p.meta.is_empty());
+    for f in GgufFormat::ALL {
+        assert_eq!(f.verbatim(), f == GgufFormat::Q4K, "{f:?}");
+        assert!(!f.verbatim() || f.interleaved());
+    }
 }

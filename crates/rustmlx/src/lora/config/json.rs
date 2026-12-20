@@ -62,11 +62,11 @@ impl LoraConfig {
     }
 
     /// Parse a PEFT `adapter_config.json`. Honoured: `r`, `lora_alpha`, `lora_dropout`,
-    /// `use_rslora`, `target_modules` (a list, or `"all-linear"`), `rank_pattern`, `alpha_pattern`,
-    /// `layers_to_transform` (with `layers_pattern` null or `"layers"`), `modules_to_save`,
-    /// `bias: "none"`, `base_model_name_or_path`. Fields that only affect training-time
-    /// initialisation or bookkeeping are ignored; any other field with a non-default value (DoRA,
-    /// `fan_in_fan_out`, ...) is `Unsupported`.
+    /// `use_rslora`, `use_dora`, `target_modules` (a list, or `"all-linear"`), `rank_pattern`,
+    /// `alpha_pattern`, `layers_to_transform` (with `layers_pattern` null or `"layers"`),
+    /// `modules_to_save`, `bias: "none"`, `base_model_name_or_path`. Fields that only affect
+    /// training-time initialisation or bookkeeping are ignored; any other field with a non-default
+    /// value (`fan_in_fan_out`, ...) is `Unsupported`.
     pub fn from_json(j: &Json) -> Result<LoraConfig> {
         let fmt = |m: String| Error::Format(format!("{CONFIG_FILE}: {m}"));
         let obj = j.as_object().ok_or_else(|| fmt("not a JSON object".into()))?;

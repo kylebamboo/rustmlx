@@ -5,6 +5,10 @@
 //!    `ExecMode::Fast` (T1 `flash_decode_t1` 12:1 GQA) parity.
 //! 3. Tekken (`tokenizer.ggml.pre = "tekken"`) BPE tokenizer load & round-trip encode/decode.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::gguf::{Arch, ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -116,7 +120,7 @@ fn mistral3_12to1_gqa_yarn64_and_tekken_end_to_end() -> Result<()> {
     assert_eq!(Arch::check_supported("ministral3")?, Arch::Llama);
 
     let bytes = build_synthetic_mistral3_gguf("mistral3")?;
-    let path = std::env::temp_dir().join(format!("rustmlx_test_mistral3_{}.gguf", std::process::id()));
+    let path = TmpPath::new("rustmlx_test", "mistral3.gguf");
     std::fs::write(&path, &bytes).map_err(|e| rustmlx::Error::Io(format!("write temp gguf: {e}")))?;
 
     let g_gpu = Gguf::open(&path, Device::Gpu)?;

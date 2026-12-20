@@ -1,7 +1,10 @@
 //! Multi-family chat prompt template encoding (`ChatML`, `DeepSeek-R1`, `Llama 3/4`,
 //! `Muse-Glimmer`, `Gemma 4`, `Inkling 2`, and raw fallback) with prefix-cache boundary tracking.
 
+use super::harmony_effort;
 use super::{ChatMessage, EncodedChat, ThoughtProtocol};
+use crate::serve::tools::format::{HARMONY_CALL_MARK, HARMONY_FIELD_MARK};
+use crate::tokenizer::jinja::Value;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 
@@ -14,11 +17,14 @@ enum TemplateKind {
     MuseAtem,
     Gemma4,
     Inkling2,
+    Harmony,
     RawFallback,
 }
 
 fn detect_template(tok: &Tokenizer) -> TemplateKind {
-    if tok.token_to_id("<|im_start|>").is_some() {
+    if super::harmony_protocol(tok).is_some() {
+        TemplateKind::Harmony
+    } else if tok.token_to_id("<|im_start|>").is_some() {
         TemplateKind::ChatMl
     } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
         TemplateKind::DeepSeekR1
@@ -139,11 +145,17 @@ fn push_msg_content(
 /// Encode multi-turn `messages` using `tok`'s chat template. Structural tags are encoded with
 /// `parse_special = true`; on GGUF tokenizers, message bodies use `parse_special = false` to
 /// prevent control-token injection (`tokenizer.json` checkpoints fall back to `encode(body, false)`).
-pub fn encode_chat_messages(
+pub fn encode_chat_messages(tok: &Tokenizer, messages: &[ChatMessage], is_qwen4: bool, disable_thinking: bool) -> Result<EncodedChat> {
+    encode_chat_messages_with(tok, messages, is_qwen4, disable_thinking, None)
+}
+
+/// [`encode_chat_messages`] with the request's `reasoning_effort` word (read by the Harmony layout).
+pub fn encode_chat_messages_with(
     tok: &Tokenizer,
     messages: &[ChatMessage],
     is_qwen4: bool,
     disable_thinking: bool,
+    effort: Option<&str>,
 ) -> Result<EncodedChat> {
     let mut ids = Vec::new();
     let kind = detect_template(tok);
@@ -462,6 +474,65 @@ pub fn encode_chat_messages(
                 push_tag(tok, &mut ids, "<|message_model|><|content_text|>")?;
             }
         }
+        TemplateKind::Harmony => {
+            // The built-in layout (`--no-jinja`) of the Harmony template, tool namespace aside: a system
+            // message, the first system / developer message as instructions, final-channel answers, and
+            // calls and results the way the template writes them for history.
+            let word = effort.map(|w| harmony_effort::level(w).unwrap_or(w));
+            let effort = word.unwrap_or(if disable_thinking { "low" } else { "medium" });
+            push_tag(tok, &mut ids, "<|start|>system<|message|>")?;
+            push_body(tok, &mut ids, &format!("You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\n\nReasoning: {effort}\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message."))?;
+            push_tag(tok, &mut ids, "<|end|>")?;
+            let mut rest = messages;
+            if let Some((first, tail)) = messages.split_first().filter(|(m, _)| m.role == "system" || m.role == "developer") {
+                push_tag(tok, &mut ids, "<|start|>developer<|message|>")?;
+                push_body(tok, &mut ids, &format!("# Instructions\n\n{}\n\n", first.content))?;
+                push_tag(tok, &mut ids, "<|end|>")?;
+                rest = tail;
+            }
+            system_prefix_len = ids.len();
+            for (i, m) in rest.iter().enumerate() {
+                if m.role == "functions" {
+                    let (name, body) = m.content.split_once(HARMONY_FIELD_MARK).unwrap_or(("tool", &m.content));
+                    push_tag(tok, &mut ids, &format!("<|start|>functions.{name} to=assistant<|channel|>commentary<|message|>"))?;
+                    push_body(tok, &mut ids, &Value::Str(body.to_string()).to_json_with(None, None, false)?)?;
+                    push_tag(tok, &mut ids, "<|end|>")?;
+                } else if m.role == "assistant" && m.content.contains(HARMONY_CALL_MARK) {
+                    let (text, calls) = m.content.split_once(HARMONY_CALL_MARK).unwrap_or((&m.content, ""));
+                    // its analysis message (reasoning, then the text before the call) is dropped once an answer follows
+                    let analysis = [m.reasoning.as_str(), text.trim_end_matches('\n')].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
+                    let answered = rest[i + 1..].iter().any(|n| n.role == "assistant" && !n.content.contains(HARMONY_CALL_MARK));
+                    if !analysis.is_empty() && !answered {
+                        push_tag(tok, &mut ids, "<|start|>assistant<|channel|>analysis<|message|>")?;
+                        push_body(tok, &mut ids, &analysis)?;
+                        push_tag(tok, &mut ids, "<|end|>")?;
+                    }
+                    for call in calls.split(HARMONY_CALL_MARK).filter(|c| !c.is_empty()) {
+                        let (name, args) = call.split_once(HARMONY_FIELD_MARK).unwrap_or((call, "{}"));
+                        let args = crate::json::parse(args).map_or_else(|_| args.to_string(), |j| Value::from_json(&j).to_json_with(None, None, false).unwrap_or_else(|_| args.to_string()));
+                        push_tag(tok, &mut ids, &format!("<|start|>assistant to=functions.{name}<|channel|>commentary json<|message|>"))?;
+                        push_body(tok, &mut ids, &args)?;
+                        push_tag(tok, &mut ids, "<|call|>")?;
+                    }
+                } else {
+                    let head = if m.role == "assistant" { "<|start|>assistant<|channel|>final<|message|>".to_string() } else { format!("<|start|>{}<|message|>", m.role) };
+                    push_tag(tok, &mut ids, &head)?;
+                    if push_msg_content(tok, &mut ids, m, &mut cache_tok_len)? {
+                        cache_tok_len = Some(ids.len());
+                    }
+                    push_tag(tok, &mut ids, "<|end|>")?;
+                }
+            }
+            push_tag(tok, &mut ids, "<|start|>assistant")?;
+            if let Some(p) = super::harmony_protocol(tok) {
+                protocol = match p {
+                    ThoughtProtocol::Harmony { start_id, channel_id, message_id, end_id, constrain_id, .. } => {
+                        ThoughtProtocol::Harmony { start_id, channel_id, message_id, end_id, constrain_id, drop_reasoning: disable_thinking }
+                    }
+                    other => other,
+                };
+            }
+        }
         TemplateKind::RawFallback => {
             for m in messages {
                 if m.role != "system" {
@@ -499,5 +570,6 @@ pub fn encode_chat_messages(
         protocol,
         system_prefix_len,
         cache_control_prefix_len,
+        history_calls: 0,
     })
 }

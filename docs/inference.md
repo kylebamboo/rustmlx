@@ -7,8 +7,8 @@
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
 - **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
   `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
-  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
-  dequantises bit for bit as llama.cpp does. A file with any other type (IQ1_S/IQ1_M, TQ, MXFP4, NVFP4) is
+  Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
+  dequantises bit for bit as llama.cpp does. A file with any other type (NVFP4) is
   refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
   Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustmlx::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
@@ -25,7 +25,7 @@ cargo run --release -p rustmlx --example generate -- <model-dir-or.gguf> "<promp
 
 | Flag | Effect |
 |---|---|
-| (default) | greedy decoding; the prompt is wrapped in the model's chat format (ChatML for Qwen, header tokens for Llama 3) |
+| (default) | greedy decoding; the prompt is wrapped in the model's chat template (the embedded Jinja template, else a preset detected from special tokens; see [CLI_REFERENCE.md](CLI_REFERENCE.md) §1.1) |
 | `--raw` | feed the prompt as is, without the chat wrapper |
 | `--add-special` | with `--raw`: apply the tokenizer's BOS/EOS rules, as llama.cpp's `llama-simple` does (needed to compare with it on files that set `add_eos_token`) |
 | `--temperature T --top-k K --top-p P --seed N` | seeded sampling; the same seed gives the same text on every run and on `--cpu` |
@@ -36,6 +36,46 @@ cargo run --release -p rustmlx --example generate -- <model-dir-or.gguf> "<promp
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 `generate_sampled(prompt, max_new, stop, &SamplingParams { temperature, top_k, top_p }, Key::new(seed), on_token)`
 (`rustmlx::random`).
+
+## Multi-token prediction (MTP) speculative decoding
+
+`generate --mtp[=K]` (off by default) and `serve` (on by default; `--no-mtp` or `--mtp 0` turns it
+off) draft up to `K` tokens per step (`1..=3`, bare `--mtp` = 3) with the checkpoint's own NextN/MTP
+head and verify them with one forward of the main model. A drafted token is kept only if it equals
+the token the main model samples at that position with the request's full sampler chain and the
+same per-step Philox key, so greedy and seeded sampled output is identical to decoding without MTP
+(and GPU == CPU in `--exact`).
+
+Heads:
+- Qwen4 (`qwen4exp`): the single `blk.40` head ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §5).
+- DeepSeek-V3 / R1 / Kimi K2 (`deepseek2`), GLM-4.7 (`glm4_moe_lite`), GLM-5 (`glm_moe_dsa`): the
+  `nextn_predict_layers` MLA + dense/MoE modules `blk.{L+m}.nextn.*`; `Glm5Next` (`glm5next`): DSA
+  modules with the KPool indexer. Files whose `nextn` tensors were stripped load without a head.
+
+DeepSeek-family heads:
+- Module 0 reads `eh_proj([enorm(embed(t_{i+1})); hnorm(h_i)])` with `h_i` the main model's hidden
+  after the final `output_norm`, as the GGUF reference implementation feeds its `h_nextn` (for
+  `glm5next`, the mean of the residual streams, then `output_norm`; a per-stream `[H_c, D]` `hnorm`
+  instead reads the raw streams). Deeper modules and chained draft steps read the previous
+  module's output after its `shared_head_norm` (or `output_norm`), which also feeds the LM head.
+- Several modules run as a cascade (DeepSeek-V3's sequential MTP): module `m` keeps exactly
+  `len - m` verified positions of its own latent KV, carrying module `m - 1`'s last output across
+  calls. Draft depth `d` below the module count runs module `d` over its pending positions; deeper
+  steps chain the last module. With one module (every released checkpoint) each step chains it.
+- `index_share_for_mtp_iteration` (GLM-5): repeated runs of one module within a draft reuse that
+  module's first top-k indices; verified positions always run the module's own indexer.
+- The MTP blocks are loaded only when MTP can run (`GgufLoadOptions::skip_mtp`: `generate` without
+  `--mtp K > 0`, which it refuses with `--adapter` or `--draft-model`; `serve --mtp 0` /
+  `--draft-model`). Loaded blocks count towards `LlamaModel::weight_bytes`.
+- `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
+  dynamic-NTK RoPE (the MTP state could not follow the cache).
+
+Adaptive depth (`generate` for the DeepSeek-family heads, single-slot `serve` steps for all heads):
+the first 16 verify steps draft `K`; then the depth follows the acceptance EMA (`alpha = 0.1`):
+`>= 0.45` gives `K`, `>= 0.25` gives `min(K, 2)`, `>= 0.12` gives 1, and below that no drafting
+except a one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`), so acceptance
+can recover. `serve`'s Qwen4 batched (`B >= 2`) depth uses stricter tiers but the same probe. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
+[SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding).
 
 ## Flash attention (opt-in)
 
@@ -55,6 +95,9 @@ What it means:
   computation, bit for bit as before.
 - Training and autodiff use the default attention: a gradient through flash attention
   returns `Error::Unsupported`.
+- It implements no attention mask but the causal one (optionally windowed):
+  `AttnMask::BidirectionalWindow` (the encoders' local attention) returns
+  `Error::Unsupported` on every device.
 
 ## Qwen3.5 (hybrid linear attention)
 
@@ -73,7 +116,8 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
   parallel over heads and state columns.
 - Supported on GGUF too (`qwen35` dense, `qwen35moe` MoE, and `qwen4exp` Qwen4-35B-A3B with 4-stream hyper-connections, QSA lightning-indexer sparse attention, and sliced memory-mapped N-gram `per_layer_token_embd`, single-file or multi-shard `*-00001-of-0000N.gguf`, including the `"qwen35"` and `"qwen4"` GGUF pre-tokenizers) and with LoRA / QLoRA ([lora.md](lora.md#hybrid-models-qwen35)). Not supported: `qwen3_5_moe` / `qwen4` HF v5 safetensors (fused `gate_up_proj` experts) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). These are refused early with a clear error.
 - Speed and agreement with Hugging Face transformers: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Dense bf16
-  decode is slow (9B: 5.3 tok/s) because dense matmuls have no matrix-vector schedule yet.
+  decode was slow (9B: 5.3 tok/s) before the dense matrix-vector schedule (`matvec.metal`), which took it
+  to 26.6 tok/s (historical figures from LINEAR_ATTENTION.md "Open issues").
 
 ## Speed (M3 Ultra, Qwen3-VL-4B 4-bit unless noted)
 
@@ -81,10 +125,10 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
 |---|---|
 | Decode | about 95 tok/s at short context (65 before the split-K quantised matmuls, 50 before the qmatvec and scheduling work of December 2026), about 30 tok/s at 8k |
 | Prefill | about 200 tok/s for 20 tokens, about 1000 tok/s at 2k, an 8k prompt in about 10 s |
-| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see ROADMAP, "Performance analysis" (split-K round) |
+| GGUF Qwen3 0.6B (Q8_0 / Q4_K_M) | about 186 / 177 tok/s decode at short context, 136 / 131 at 2k, 69 / 68 at 8k; about 5300 / 5200 tok/s prefill at 512 tokens (on a quiet GPU; the previous build ran 160 / 153 decode and 5650 / 5530 prefill in the same session). That is 0.58-0.66x llama.cpp's exact-attention (fa 0) decode and 0.47x its prefill on the same files: see [PERFORMANCE.md](PERFORMANCE.md#performance-analysis-t2-safe-optimisations-first-llamacpp-baseline) (split-K round) |
 | Qwen3-VL-30B-A3B MoE 4-bit | about 71 tok/s decode (56 before the split-K quantised matmuls), about 650 tok/s prefill at 512 tokens |
 | Qwen3.5-0.8B / 9B bf16 (hybrid) | 25.8 / 5.3 tok/s decode, 3750 / 496 tok/s prefill at 512 tokens |
-| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k; at 128k (Qwen3-8B Q4_K_M, chunk 2048) flash measured 73 tok/s on an interim f32 tile, while the default exact path now runs about 100 tok/s since its prefill fix, so exact is the faster prefill there. With a window or `--kv-quant q8` (8B, 32k): decode 53 vs 40 tok/s (window) and 27 vs 10 (q8), prefill same (window) or 27% slower (q8): [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md), "Status". Details: ROADMAP, "Flash attention (opt-in)" |
+| `--attn flash` (opt-in) | decode 1.1x the default at 2k context and 1.4-1.55x at 8k (4B: 24.8 -> 38.5 tok/s at 8k on a busy GPU); same speed at short context; prefill: same speed up to 8k; at 128k (Qwen3-8B Q4_K_M, chunk 2048) flash measured 73 tok/s on an interim f32 tile, while the default exact path now runs about 100 tok/s since its prefill fix, so exact is the faster prefill there. With a window or `--kv-quant q8` (8B, 32k): decode 53 vs 40 tok/s (window) and 27 vs 10 (q8), prefill same (window) or 27% slower (q8): [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md), "Status". Details: [PERFORMANCE.md](PERFORMANCE.md#performance-analysis-t2-safe-optimisations-first-llamacpp-baseline), "Flash attention (opt-in)" |
 
 `examples/bench_decode.rs` and `bench_prefill.rs` measure these on your machine
 (`bench_decode ... --attn flash` for the opt-in flash attention; `bench_flash` times one
@@ -117,6 +161,16 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
 
 - Weights are memory-mapped where alignment allows. MLX files with unpadded headers get one aligned
   copy at load.
+- GGUF Q4_K tensors are used in place from the mapped file (no repack; [MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md): flags
+  `--prefetch` and `--no-mmap`, accounting, `SIGBUS` on a vanishing volume). The other GGUF block-quantised tensors
+  are repacked into their own storage at load; once a tensor is
+  repacked, its pages of the read-only file view are released (`ReadOnlyMap::release`: the range is
+  mapped again, so the bytes stay readable), so the resident set holds the repacked copy, not both.
+  Float tensors stay zero-copy views of the file. `Gguf::released_bytes()` reports the bytes
+  released. Measured with `/usr/bin/time -l`, load plus one token, 2026-12-18: Qwen3-8B Q4_K_M
+  (5.0 GB) maximum resident set 10.13 -> 5.12 GB, Gemma 4 26B-A4B Q4_0 (14.6 GB) 29.3 -> 15.0 GB;
+  peak footprint unchanged (7.87 / 15.76 GB), load time unchanged within noise. The footprint
+  still counts the repacked copy: see [moe.md](moe.md#memory-what-the-repack-costs).
 - Freed GPU buffers are kept for reuse up to a cap: `min(4 GiB, RAM / 16)` by default (3 GiB on a
   48 GB machine, 4 GiB from 64 GB up). `rustmlx::device_info()` reports physical memory and the cap
   in effect, and `rustmlx::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
@@ -131,7 +185,7 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 
 | Flag (`generate`) | API (`KvCacheConfig`) | Effect |
 |---|---|---|
-| (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 32768, then grow by 32768 |
+| (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 4096, then grow by 4096 |
 | `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
 | `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
 | `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) is unquantised (dtype names such as `bf16` are refused here: a 16-bit store is `--kv-dtype`) |
@@ -168,9 +222,11 @@ steps after the prompt; 128k with `--yarn 4`; KV = stored bytes, measured, equal
 
 (128k exact with the f32 store, measured earlier on main: 1315 s prefill; exact with bf16 and f16 at
 128k were not run.) The store halves KV memory in every mode (peak live 49.3 → 29.9 GB at 128k flash).
-With flash, bf16 makes decode attention 31–37% faster and prefill 12–16% faster; f16 speeds up flash
-prefill but makes flash decode 17% slower than f32 (an open follow-up), so **bf16 is the store to use
-for speed** and is the default. Exact attention changes little (its decode schedule is not bound by
+With flash, bf16 makes decode attention 31–37% faster and prefill 12–16% faster; in this table f16
+speeds up flash prefill but its decode attention is 17% slower than f32. That was a register-occupancy
+cliff in the flash decode body (`rx_fl_body`), since fixed with identical bits: 32k f16 flash decode
+attention went from 502.9 to 241.8 µs (`bench_flash`; bf16 253.3 µs, f32 404.6 µs; PLAN_NEXT.md,
+"Next"). The table rows were not re-measured after the fix. **bf16 stays the default store**. Exact attention changes little (its decode schedule is not bound by
 K/V reads).
 
 Quality of the bf16 default against the f32 store, same model, wikitext-2 test, 8k context, 3 chunks
@@ -188,8 +244,14 @@ Before generating, `generate` estimates the peak KV memory for the prompt plus m
 working set (or of physical memory, if smaller; `kvcache::check_memory`). The peak is the stored rows plus:
 - the growth overlap, only if the cache grows after its first allocation (a prompt in one call allocates its
   rows at once; a chunked prompt grows from its first chunk; decode grows step by step): an old store is
-  released at eval's next batch flush (256 MiB of outputs), so at most `ceil(256 MiB / new store)` old stores
-  are alive together (two of 128 MiB for the 4B growing past 65536 rows), never more than every layer's;
+  released at eval's next batch flush. The flush starts at 256 MiB of outputs but waits for the oldest command
+  buffer only once a newer one is queued behind it (the waited-for, the queued and the open buffer are all alive: up to
+  about twice the limit with node-sized outputs), so 512 MiB is counted: at most `ceil(512 MiB / new store)` old
+  stores are alive together (four of 128 MiB for the 4B growing past 65536 rows), never more than every layer's.
+  `generate` reserves `prompt + max-tokens` before its first forward and estimates with
+  `LlamaModel::kv_estimate_reserved`: the stores are allocated whole at their final size, nothing grows, the overlap is
+  0 (Qwen4 does not honour the hint and keeps it). `serve` reserves per request only `prompt + min(max_tokens, 512)`
+  rows (never above `--ctx-size`), within its per-slot estimate;
 - window mode with `KvUse::MultiTurn`: the rollback copies of a later chunked call (below), at most `W - 1`
   rows per layer, one page-rounded buffer per layer and chunk (on the CPU stream: the call's starting stores,
   held whole, exactly as allocated; a growth's old buffers are these). `generate` and `bench_long` pass
@@ -198,7 +260,7 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   none): in full q8 mode a multi-token call dequantises every cached row of a layer (dense K and V at the
   context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered dense, and its
   scores and probabilities run in blocks of at most 128 MiB each (one query row when a row is larger). A layer's temporaries live until eval's next flush after its attention, so
-  `ceil(256 MiB / per layer) + 1` layers' are counted (two for the 4B in q8 at 100k), at most every layer;
+  `ceil(512 MiB / per layer) + 1` layers' are counted (three for the 4B in q8 at 100k), at most every layer;
 - the attention scratch (full and q8-full modes): exact multi-row attention on the GPU runs its query rows
   in passes of at least 256 rows (fewer when the call has fewer, or when one buffer of the device's
   `maxBufferLength` holds fewer), with a [query heads, rows, keys] score block per pass:
@@ -208,7 +270,7 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   node's copies of q, k, v and its output, K and V over the stores' capacity.) With 32 query heads the score block
   is 32 KiB per cached key in f32 (GGUF models run in f32) or 16 KiB in bf16: for a 2048-token chunk at
   32k / 64k / 128k keys, 1.1 / 2.1 / 4.3 GB in f32 (0.5 / 1.1 / 2.1 GB in bf16), about 11% of the 8B's or
-  the 4B's KV cache. Blocks count towards eval's 256 MiB flush, so one past 256 MiB is alone; smaller ones
+  the 4B's KV cache. Blocks count towards eval's flush (256 MiB, counted as 512), so one past 512 MiB is alone; smaller ones
   are counted as alive together until the flush (per prompt chunk, at most one per layer). A
   refused context names them ("attention buffers") in the error. Example: Qwen3-8B Q4_K_M (f32 KV),
   130k-token prompt in chunks of 2048: KV peak 43.3 GB (38.7 stored, 0.4 growth, 4.3 scratch; the weights,
@@ -242,7 +304,7 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 [LONG_CONTEXT_BENCH.md](LONG_CONTEXT_BENCH.md) (`examples/long_context.rs`).
 
 **Measured** (M3 Ultra, 4B model; full table, MoE numbers and method in
-[ROADMAP.md](ROADMAP.md) "Long context"; `examples/bench_long.rs`, `kv_quality.rs`):
+[roadmap-history-capabilities.md](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log); `examples/bench_long.rs`, `kv_quality.rs`):
 
 | Context | full | q8 | window 32k + 4 sinks |
 |---|---|---|---|
@@ -266,7 +328,7 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 
 - **"GGUF tensor ... is IQ2_XXS: supported quantised types are ..."**: the file uses a quantisation
   type rustmlx does not read yet. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
-  or `llama-quantize ... Q4_K_M`, or see ROADMAP for the remaining gaps.
+  or `llama-quantize ... Q4_K_M`, or see [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities) for the remaining gaps.
 - **The first run is slow, later runs are fast:** the first use of each fused-kernel pattern compiles
   it, and Metal caches compiled shaders on disk. The first run after an upgrade pays this again.
 - **Output differs from llama.cpp:** compare with the same input ids. Use `--raw --add-special`
@@ -276,6 +338,26 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
   approximately. Model directories (`config.json`) support the `rope_type`s `default`, `linear`,
   `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); Phi-3/4 LongRoPE checkpoints (`rope_factors_{long,short}.weight`) are refused fail-closed. Positions stop at 1.6 million (the range of the RoPE tables).
+- **Mistral / Mixtral v0.1 and Phi-3 sliding window:** a Mistral, Mixtral or Phi-3 `config.json`
+  whose `sliding_window` is non-null and smaller than `max_position_embeddings` (Mistral-7B v0.1:
+  4096; Phi-3-mini-4k: 2047), or a `llama` (also `mistral3` / `ministral3`) or `phi3` GGUF file
+  whose `{arch}.attention.sliding_window` is smaller than its `context_length` (the reference
+  converter writes it for `phi3`, not for Mistral), loads
+  and runs every layer windowed: position `p` sees keys `j` with `p - j < sliding_window`, in
+  one-shot, chunked and cached decode, exact, flash and fast modes
+  ([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md) §1.1). The GGUF reference ignores
+  this key (it runs `llama` and `phi3` with full attention), so its output differs past the window.
+  The default cache still keeps every row (memory grows with the context, as on Gemma 4's window
+  layers); `--kv-window N` with `N <= sliding_window` and no `--kv-sinks` bounds it. Refused, because
+  they would show keys the window hides: a wider `--kv-window`, `--kv-sinks`, `--kv-quant` without a
+  `--kv-window`, and `serve --context-shift`. Qwen GGUF files (`qwen2`, `qwen3`, `qwen2moe`,
+  `qwen3moe`, `qwen35`, `qwen35moe`) ignore `attention.sliding_window` and run full attention: HF
+  treats their `sliding_window` as inactive unless `use_sliding_window` is set, which GGUF does not
+  record (the reference runs them with full attention too). An active window elsewhere (Qwen2/3
+  `use_sliding_window: true`, `layer_types` with
+  `sliding_attention`, a GGUF `sliding_window_pattern`, a GGUF window on `qwen4exp` or the MLA
+  architectures) is still refused at load. `--kv-window` alone is a cache-side window you opt into
+  on any model.
 
 ## Bidirectional embeddings: BERT & `nomic-bert` (`rustmlx::bert`)
 
@@ -290,5 +372,10 @@ let bert = BertModel::from_gguf(&g)?; // or BertModel::load("path/to/bert-dir", 
 let ids = tok.encode("search_query: bit-exact Metal runtime", true)?;
 let emb = bert.embed_truncated(&ids, Pooling::Mean, Some(256), true)?; // 256-D Matryoshka + L2 norm
 ```
+
+The GELU follows the checkpoint: HF `bert` directories with `hidden_act: "gelu"` (or none) use the owned
+`erf` GELU, `gelu_new` / `gelu_pytorch_tanh` / `gelu_fast` the `tanh` GELU, and **every GGUF `bert` file
+uses the `tanh` GELU** (as llama.cpp does), so a GGUF conversion of an erf-GELU model differs slightly from
+its safetensors original. `rustmlx serve` does not serve these encoders ([SERVE_REFERENCE.md](SERVE_REFERENCE.md)).
 
 For C11 (`include/rustmlx.h`) and zero-dependency Python `ctypes` (`import rustmlx`) embedding and causal-decoder APIs, see [capi.md](capi.md).

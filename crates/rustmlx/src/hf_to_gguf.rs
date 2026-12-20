@@ -1,15 +1,18 @@
-//! Hugging Face safetensors model directory -> GGUF (F32, F16 or BF16), the way llama.cpp's
-//! `convert_hf_to_gguf.py` writes it, for dense `LlamaForCausalLM`, `Qwen2ForCausalLM` and
-//! `Qwen3ForCausalLM` checkpoints with a byte-level BPE `tokenizer.json`.
+//! Hugging Face safetensors model directory -> GGUF (F32, F16 or BF16), the way the reference
+//! converter writes it, for `LlamaForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, the
+//! Qwen2/Qwen3 MoE (`Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM`) and Qwen3.5 hybrid / hybrid-MoE
+//! (`Qwen3_5[Moe]ForCausalLM` / `...ForConditionalGeneration`, see `hybrid_moe`) and Mistral Small 4
+//! (`Mistral4ForCausalLM`, `Mistral3ForConditionalGeneration` with a `mistral4` text config, see
+//! `mistral4`) checkpoints with a byte-level BPE `tokenizer.json`.
 //!
 //! What is reproduced (docs/QUANTIZE_SAFETENSORS.md, "Safetensors input", has the derivation with
-//! `convert_hf_to_gguf.py` / `conversion/*.py` / `gguf-py` line references at llama.cpp
+//! the reference converter / `conversion/*.py` / `gguf-py` line references at the GGUF reference
 //! 1579b02):
 //! - **Tensors**: shards in sorted file-name order (the index's file set, else
 //!   `model*.safetensors`), each shard's tensors sorted by name; Hugging Face names mapped to
-//!   llama.cpp's (`model.embed_tokens` -> `token_embd`, `model.layers.N.self_attn.q_proj` ->
+//!   the GGUF reference's (`model.embed_tokens` -> `token_embd`, `model.layers.N.self_attn.q_proj` ->
 //!   `blk.N.attn_q`, ...); `lm_head.weight` becomes `output.weight` when present (a tied
-//!   checkpoint has none); `llama` Q/K weights and biases permuted for llama.cpp's interleaved
+//!   checkpoint has none); `llama` Q/K weights and biases permuted for the GGUF reference's interleaved
 //!   RoPE (`LlamaModel.permute`). 1-D tensors, `*_norm.weight` and non-`.weight` tensors
 //!   (biases) are F32; the other matrices take the output type: F16 by round to nearest even
 //!   (numpy `astype(float16)`), BF16 by round to nearest even, F32 exactly.
@@ -24,9 +27,10 @@
 //!   check text, encoded with this crate's tokenizer.json implementation), tokens, token types,
 //!   merges, special token ids, `add_*_token`, chat template, normalizer and clean-spaces flags.
 //!
-//! Anything outside the supported
-//! subset is refused with an error: other architectures, MoE, RoPE scaling, sentencepiece
-//! tokenizers, unknown tensors, non-finite weights, pre-tokenizers other than llama-bpe/qwen2.
+//! Anything outside the supported subset is refused with an error: other architectures, MoE
+//! fields on a dense architecture, RoPE scaling, sentencepiece tokenizers, unknown tensors,
+//! non-finite weights, and pre-tokenizers whose fingerprint is not llama-bpe, qwen2, qwen35 or pixtral
+//! (unless [`ConvertOptions::pre_tokenizer`] names llama-bpe, qwen2, qwen35, deepseek-r1-qwen or pixtral).
 
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{GgufWriter, TensorSpec};
@@ -37,6 +41,8 @@ use std::path::{Path, PathBuf};
 
 mod hybrid_moe;
 mod metadata;
+mod mistral4;
+mod rope_freqs;
 mod tensors;
 mod tokenizer;
 
@@ -53,6 +59,8 @@ pub enum HfArch {
     Qwen3Moe,
     Qwen35,
     Qwen35Moe,
+    /// Mistral Small 4 (DeepSeek MLA + fused experts), converted by `mistral4`.
+    Mistral4,
 }
 
 impl HfArch {
@@ -66,6 +74,7 @@ impl HfArch {
             HfArch::Qwen3Moe => "qwen3moe",
             HfArch::Qwen35 => "qwen35",
             HfArch::Qwen35Moe => "qwen35moe",
+            HfArch::Mistral4 => "mistral4",
         }
     }
 
@@ -93,16 +102,31 @@ pub struct ConvertOptions {
     /// `general.name` (`--model-name`; default: from the model card, `_name_or_path` or the
     /// directory name, as the converter derives it).
     pub name: Option<String>,
-    /// `tokenizer.ggml.pre` for a tokenizer whose fingerprint is not one of llama.cpp's
-    /// (`llama-bpe` or `qwen2`; the converter itself has no such option and refuses). Ignored
+    /// `tokenizer.ggml.pre` for a tokenizer whose fingerprint is not one of the GGUF reference's
+    /// (`llama-bpe`, `qwen2`, `qwen35`, `deepseek-r1-qwen` or `pixtral`; the converter itself has no such
+    /// option and refuses). Ignored
     /// when the fingerprint is known.
     pub pre_tokenizer: Option<String>,
+    /// Called with the plan index of each tensor just before [`convert_hf_dir`] reads it (after
+    /// the stop check of the previous one): progress reporting, or a deterministic place for a
+    /// test to call [`crate::gguf_write::request_interrupt`].
+    pub on_tensor: Option<TensorHook>,
+}
+
+/// A callback taking a tensor's plan index ([`ConvertOptions::on_tensor`]).
+#[derive(Clone)]
+pub struct TensorHook(pub std::sync::Arc<dyn Fn(usize) + Send + Sync>);
+
+impl std::fmt::Debug for TensorHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TensorHook")
+    }
 }
 
 impl ConvertOptions {
     /// Convert to `outtype` with the converter's defaults.
     pub fn new(outtype: GgmlType) -> ConvertOptions {
-        ConvertOptions { outtype, name: None, pre_tokenizer: None }
+        ConvertOptions { outtype, name: None, pre_tokenizer: None, on_tensor: None }
     }
 }
 
@@ -188,7 +212,7 @@ fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(names.into_iter().map(|n| dir.join(n)).collect())
 }
 
-/// llama.cpp's name of a Hugging Face tensor (`None`: dropped, as the converter drops
+/// The GGUF reference's name of a Hugging Face tensor (`None`: dropped, as the converter drops
 /// rotary inverse frequencies).
 fn gguf_tensor_name(hf: &str, arch: HfArch, layers: usize) -> Result<Option<String>> {
     if hf.ends_with(".rotary_emb.inv_freq") || hf.ends_with(".attention.masked_bias") || hf.ends_with(".attention.bias") {
@@ -257,13 +281,19 @@ struct Hparams {
     /// `{arch}.attention.key_length` / `value_length`, if written.
     head_dim: Option<usize>,
     vocab_size: usize,
+    /// Llama `rope_type: "llama3"` parameters (the converter generates `rope_freqs.weight`).
+    llama3: Option<rope_freqs::Llama3Rope>,
 }
 
 fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Result<Hparams> {
     let int = |k: &str| cfg.get(k).filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or_else(|| ferr(format!("config.json {k} is not a non-negative integer"))));
     let need = |k: &str| int(k).unwrap_or_else(|| Err(ferr(format!("config.json lacks {k}")))).map(|v| v as usize);
     let float = |k: &str, d: f64| cfg.get(k).filter(|v| !v.is_null()).map_or(Ok(d), |v| v.as_f64().ok_or_else(|| ferr(format!("config.json {k} is not a number"))));
-    hybrid_moe::check_rope_config(cfg, arch)?;
+    let rope_theta = float("rope_theta", cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(Json::as_f64).unwrap_or(10000.0))?;
+    let llama3 = if arch == HfArch::Llama { rope_freqs::llama3_rope(cfg, rope_theta)? } else { None };
+    if llama3.is_none() {
+        hybrid_moe::check_rope_config(cfg, arch)?;
+    }
     if !arch.is_moe() && cfg.get("num_experts").is_some_and(|v| !v.is_null()) {
         return Err(unsup("config.json key \"num_experts\""));
     }
@@ -295,6 +325,7 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         HfArch::Qwen3 | HfArch::Qwen3Moe | HfArch::Qwen35 | HfArch::Qwen35Moe => {
             Some(raw_head_dim.ok_or_else(|| ferr("config.json lacks head_dim"))?)
         }
+        HfArch::Mistral4 => return Err(unsup("Mistral Small 4 has its own planner")),
     };
     let ctx = match int("max_position_embeddings") {
         Some(v) => v?,
@@ -316,10 +347,11 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         ff,
         heads,
         kv_heads,
-        rope_theta: float("rope_theta", cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(Json::as_f64).unwrap_or(10000.0))?,
+        rope_theta,
         eps: float("rms_norm_eps", 1e-6)?,
         head_dim,
         vocab_size: need("vocab_size")?,
+        llama3,
     })
 }
 
@@ -354,31 +386,42 @@ fn sampling_metadata(dir: &Path) -> Result<Vec<(String, Value)>> {
     Ok(md)
 }
 /// Convert the Hugging Face model directory `dir` to a GGUF file at `output`. Returns the
-/// plan (tensor names and types). On error, a partly written `output` is removed.
+/// plan (tensor names and types). `output` (symlinks resolved) is checked first, and replaced
+/// only when the new file is complete (`gguf_write::check_output`): on error an existing
+/// `output` is kept.
 pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Result<Vec<PlannedTensor>> {
+    // a stop requested before the call is honoured; whatever the outcome, none outlives the run
+    let _end = crate::gguf_write::InterruptScope::enter();
+    let out = crate::gguf_write::ReplacingFile::create(output)?;
+    // never truncate an input (the shards are memory-mapped: a truncated mapping faults on read)
+    if input_files(dir)?.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
+        return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
+    }
     let c = Conversion::plan(dir, opts)?;
     let specs: Vec<TensorSpec> = c.tensors.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
-    // never truncate an input (the shards are memory-mapped: a truncated mapping faults on read)
-    if let Ok(out) = std::fs::canonicalize(output) {
-        let mut inputs = shard_paths(dir)?;
-        inputs.extend(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "README.md"].iter().map(|n| dir.join(n)));
-        if inputs.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out)) {
-            return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
-        }
-    }
-    let file = std::fs::File::create(output).map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
-    let run = || -> Result<()> {
+    // an error midway (a non-finite weight, a full disk) leaves an existing `output` as it was
+    out.finish(|file| {
         let mut w = GgufWriter::new(std::io::BufWriter::new(file), &c.metadata, specs)?;
         for i in 0..c.tensors.len() {
+            crate::gguf_write::check_interrupt()?;
+            if let Some(h) = &opts.on_tensor {
+                (h.0)(i);
+                crate::gguf_write::check_interrupt()?;
+            }
             w.write_tensor(&c.tensor_bytes(i)?)?;
         }
         w.finish()?;
         Ok(())
-    };
-    run().inspect_err(|_| {
-        let _ = std::fs::remove_file(output);
     })?;
     Ok(c.tensors)
+}
+
+/// The files a conversion of `dir` reads: the safetensors shards, then the JSON / model-card
+/// files (whether or not they exist).
+pub(crate) fn input_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut inputs = shard_paths(dir)?;
+    inputs.extend(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "README.md"].iter().map(|n| dir.join(n)));
+    Ok(inputs)
 }
 
 /// The output type that keeps every source value exactly: F16 if every matrix is F16, BF16 if
@@ -420,9 +463,7 @@ mod tests {
 
     #[test]
     fn shard_paths_follow_the_loader() {
-        let d = std::env::temp_dir().join(format!("rustmlx-shard-paths-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::tmp_path::TmpPath::dir("rustmlx-shard-paths", "loader");
         let touch = |n: &str| std::fs::write(d.join(n), b"").unwrap();
         let names = || shard_paths(&d).unwrap().iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_string()).collect::<Vec<_>>();
         touch("model-00001-of-00002.safetensors");
@@ -442,7 +483,6 @@ mod tests {
             idx(bad);
             assert!(shard_paths(&d).is_err(), "{bad}");
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

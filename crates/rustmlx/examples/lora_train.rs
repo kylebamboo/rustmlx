@@ -126,8 +126,8 @@ adapter rank, targets & PEFT options:
   --alpha A                        LoRA alpha > 0 (default: 16.0; typically 2 * rank)
   --rslora                         Rank-stabilised scaling alpha / sqrt(r) (recommended for rank >= 32)
   --dora                           Weight-Decomposed LoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
-  --ia3                            Train lightweight IA3 scaling vectors (PEFT peft_type = IA3, ia3_l)
-  --feedforward-modules LIST       IA3 input-scaled feedforward modules (default: down_proj, or o_proj on MoE)
+  --ia3                            Train IA3 scaling vectors (PEFT IA3, ia3_l; refuses rank/alpha/rslora/dropout/seed/pattern/LoRA+ flags)
+  --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
   --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
                                    attn+shared-expert | linear-attn | a,b
@@ -163,8 +163,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
+    let mut seen_flags = Vec::<String>::new();
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
+        if a.starts_with("--") {
+            seen_flags.push(a.clone());
+        }
         let mut val = |what: &str| -> String {
             args.next().unwrap_or_else(|| {
                 eprintln!("{a} needs {what}");
@@ -251,6 +255,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
+    rustmlx::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
     if merged_dtype.is_some() && save_merged.is_none() {
         eprintln!("--merged-dtype requires --save-merged <dir>");
         usage();

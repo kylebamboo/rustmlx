@@ -2,7 +2,7 @@
 //! (docs/FP_CONTRACT_QWEN4.md): Hyper-Connections (`hc_*`, `output_hc_*`), Lightning-Indexer
 //! Sparse Attention (`indexer.*`), and N-gram Per-Layer Embeddings (`ple_*`, `per_layer_token_embd`).
 
-use super::model::md_err;
+use super::config::md_err;
 use super::{GgmlType, Gguf, SUPPORTED_QUANT};
 use crate::linear::LayerKind;
 use crate::moe::{Experts, SharedExpert, SparseMoe};
@@ -11,7 +11,7 @@ use crate::qwen4::{
     HcMixer, PleConfig, PleLayer, PleTable, QsaIndexer, Qwen4Config, Qwen4Extra, Qwen4Layer,
     Qwen4MtpHead,
 };
-use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
+use crate::{Array, Dtype, Error, GgufFormat, Result};
 
 /// Whether `gguf` is a `qwen4exp`-only tensor (handled by [`Gguf::load_qwen4_extra`] rather than
 /// [`LlamaModel::from_weights`]).
@@ -192,6 +192,11 @@ impl Gguf {
             None => None,
         };
 
+        // interleaved M-RoPE sections, in rotary pairs; only image positions read them (checked there,
+        // `qwen4::mm::check_sections`), so any layout loads for text
+        let rope_sections = self
+            .u64_array_key(&k("rope.dimension_sections"), 4)?
+            .map(|v| [v[0], v[1], v[2], v[3]].map(|x| usize::try_from(x).unwrap_or(usize::MAX)));
         Ok(Qwen4Config {
             hc_count,
             hc_low_rank,
@@ -201,6 +206,7 @@ impl Gguf {
             compress_ratios,
             mtp_compress_ratio,
             ple,
+            rope_sections,
         })
     }
 
@@ -246,8 +252,7 @@ impl Gguf {
             let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                 Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
             })?;
-            let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-            Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[out_f, in_f], self.device)?, bias: None })
+            Ok(Linear::Gguf { w: self.gguf_weight(name, fmt, &[out_f, in_f])?, bias: None })
         };
 
         let norm_f32 = |name: &str, shape: &[usize]| -> Result<Array> {
@@ -544,9 +549,8 @@ impl Gguf {
                         t.ty.name()
                     ))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
                 Ok(Experts::Gguf {
-                    w: GgufWeight::from_blocks(raw, fmt, &[e, out_f, in_f], self.device)?,
+                    w: self.gguf_weight(name, fmt, &[e, out_f, in_f])?,
                 })
             };
 

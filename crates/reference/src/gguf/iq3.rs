@@ -1,9 +1,9 @@
 //! Pinned D4-lattice grids for GGUF `IQ3_XXS` (256 entries, 3.0625 bpw) and `IQ3_S`
-//! (512 entries, 3.4375 bpw), verbatim from llama.cpp `ggml/src/ggml-common.h`
+//! (512 entries, 3.4375 bpw), verbatim from GGUF reference `ggml/src/ggml-common.h`
 //! (`iq3xxs_grid`, `iq3s_grid`). Each `u32` packs four unsigned 8-bit magnitudes in
 //! little-endian byte order (`(entry >> (8 * j)) & 0xff` for `j in 0..4`).
 
-/// llama.cpp `iq3xxs_grid[256]`: 4 x uint8 magnitudes `{4, 12, 20, 28, 36, 44, 52, 62}` per `u32`.
+/// GGUF reference `iq3xxs_grid[256]`: 4 x uint8 magnitudes `{4, 12, 20, 28, 36, 44, 52, 62}` per `u32`.
 pub const IQ3XXS_GRID: [u32; 256] = [
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
@@ -39,7 +39,7 @@ pub const IQ3XXS_GRID: [u32; 256] = [
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 ];
 
-/// llama.cpp `iq3s_grid[512]`: 4 x uint8 magnitudes `{1, 3, 5, 7, 9, 11, 13, 15}` per `u32`.
+/// GGUF reference `iq3s_grid[512]`: 4 x uint8 magnitudes `{1, 3, 5, 7, 9, 11, 13, 15}` per `u32`.
 pub const IQ3S_GRID: [u32; 512] = [
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,

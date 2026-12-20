@@ -242,7 +242,7 @@ share a key-source abstraction; otherwise a separate kernel to maintain.
 Q8 stores 136 instead of 256 bytes per (token, KV head) at D 128 bf16, so for a 36-layer, 8-KV-head,
 D-128 model with W = 4096, C = 512 the cache drops from about 680 MB to 360 MB. Decode reads at most
 `S + W` keys, where attention is a small share of decode time at W ≤ 8k (flash vs exact is +10% at 2k
-context: ROADMAP "Flash attention (opt-in)"), so Q8's halved KV traffic is expected to gain a few percent
+context: PERFORMANCE.md "Flash attention (opt-in)"), so Q8's halved KV traffic is expected to gain a few percent
 at most there, minus the dequantisation ALU.
 
 **Triggers.** Implement it only if a measurement shows one of:
@@ -252,9 +252,40 @@ at most there, minus the dequantisation ALU.
   that Q8 fixes;
 - a user request for the combination with flash (exact window + Q8 remains available meanwhile).
 
+## Head dims above 256
+
+Flash takes D ≤ 512 (`flash::MAX_D`) in every cache mode: full, window + sinks, 8-bit. The definition
+does not depend on D (FP_CONTRACT.md "Flash attention": one dot chain over the D dims per key, one
+value chain per dim), so D 257..512 has no rules of its own; only the schedules are wider.
+
+- Decode: thread t owns dims t + 128c, c < DC, with DC = 1, 2, 4 for D ≤ 128, 256, 512 (kernels
+  `flash_decode{,_q8}_r{1,2,4,8}_d4_{dt}`); the threadgroup q tile is 128 · DC floats per row.
+- Prefill: 8 rows per threadgroup (`RX_FT_R_WIDE`, 256 threads) over one 128-key chunk per segment
+  (`RX_FT_KC_WIDE`; kernels `flash_prefill{,_q8}_r8_t256_d4_{dt}`). A 16-row q tile of 512 dims would
+  fill the 32 KiB of threadgroup memory alone. Any tile gives the same bits.
+- Callers: `KvCache` runs flash at every D ≤ 512 when flash is asked for (earlier builds ran
+  D > 256 as exact), so Gemma 4's 512-dim global layers run flash in flash mode. A
+  `try_fast_flash_attention` call the T1 kernels do not take falls back to T2 flash at every D ≤ 512,
+  which is what the CPU stream computes (earlier builds used exact attention there for D > 256: GPU
+  != CPU).
+
+**Measured** (not part of the contract; `bench_flash 16 2 N --d=512`, bf16, H 16, Hkv 2, GPU µs,
+min / median; M3 Ultra shared with other jobs, load average 50 to 70 during the runs):
+
+| Call | exact | flash |
+|---|---|---|
+| decode, Tk 8192 | 809.9 / 836.8 | 159.0 / 168.1 |
+| decode, Tk 32768 | 3039.0 / 3234.2 | 609.5 / 639.4 |
+| 2048-row prefill chunk at depth 8192 (Tk 10240) | 81428 / 81851 | 174808 / 177308 |
+| 2048-row prefill chunk at depth 32768 (Tk 34816) | 308628 / 317911 | 633285 / 643601 |
+
+Decode is about 5x faster than exact. Prefill chunks take 2.15x as long as exact, the same ratio as
+D 256 with the 16-row tile (93891 vs 42750 µs at depth 8192): 3.5 TFLOP/s against exact's 7.4.
+
 ## Evidence: tests and mutants
 
-Tests: `rustmlx/tests/flash_kv.rs` unless named otherwise.
+Tests: `rustmlx/tests/flash_kv/` (`main.rs`: window; `q8.rs`; `wide.rs`: D above 256; `models.rs`) unless
+named otherwise.
 
 **Exactness oracles (host references).**
 - Flash + window: an independent hand-written oracle of the steps above (absolute blocks,
@@ -269,7 +300,12 @@ Tests: `rustmlx/tests/flash_kv.rs` unless named otherwise.
   (31, 33, -), (32, 128, 200), (33, 127, 160), (133, 129, 170), (1, 1, 1), (3, 1, 9), (0, 500, -) at
   positions up to 5000 (rings wrapped many times; gaps straddling blocks and segments, inside one block, and
   empty), decode (1 to 4 rows) and prefill (6 to 40 rows), H/Hkv 1, 2, 4, 8, D 32, 64, 128, 256; flash + Q8
-  at groups 32 and 64.
+  at groups 32 and 64. D above 256 (`wide.rs`): window + sinks at D 300, 384, 512 on six of those
+  layouts, every dtype, with the S = 0 cross-oracle at D 512; Q8 at D 512, groups 32 and 64, decode and
+  prefill, == the oracle and == dequantise then flash; the window and tile oracle mutants and the Q8
+  dequantisation mutants detected at D 512. `flash_attention.rs` covers the full cache at D 257 to 512
+  and the T1 fallback; `gemma4/flash.rs`: a Gemma 4 model with 264-dim global layers in flash mode
+  builds one `FlashAttention` node per layer, GPU == CPU over a prefill and decode steps.
 - Decode rows == prefill rows at the same positions (both modes); 2500 single-row steps on a ring of 53
   rows (S 5, W 37), every step against the oracle (GPU every step, CPU every fifth).
 - Model level (a tiny Qwen3): GPU == CPU and one call == calls of 1, 5, 7, 32, 33, 128 tokens (every
@@ -313,13 +349,17 @@ Tests: `rustmlx/tests/flash_kv.rs` unless named otherwise.
 | dequantise as `s·q + b`: f32 rows (for f16/bf16 it equals the fma: a 16-bit scale times an 8-bit code is exact in f32, an equivalent mutant) | f32 rows |
 | no dtype rounding of the dequantised value (16-bit rows; the identity in f32) | bf16 rows |
 
-**Kernel and host mutants, run by hand** (`flash_attention.metal`, `flash.rs`; each made `flash_kv.rs` fail):
+**Kernel and host mutants, run by hand** (`flash_attention.metal`, `flash.rs`; each made `flash_kv/` fail):
 the ring map without the sink offset; prefill skipping the sink segments; decode's dispatched segment x
 taken as segment x (no sink/window map); the sinks dropped from a row's visible keys; the decode and the
 prefill row tables holding positions instead of storage rows; the "every key of the block visible"
 shortcut widened by a block, at either end (killed once the last block of the non-finite test is whole);
 the Q8 reader's scale/bias swapped, group index of 32 in `run` and in `at`, `s·q + b`, and no dtype
 rounding; the 8-bit-only check dropped; the every-segment knob's prefill path cut short (it is live).
+D above 256 ([MUTATION.md](MUTATION.md), "Flash attention above D 256"): the decode q tile 256 wide at
+DC 4; decode chains for dims t + 128 (c & 1); decode's store skipping dims ≥ 256; the prefill q tile
+loading dims ≥ 256 as 0; DC 2 kernels selected for D 257..512. Each made `flash_attention.rs` and
+`flash_kv/wide.rs` fail.
 
 **Not tested (yet).** The −0 corner of a chained trailing key (the NaN case above covers chained trailing
 keys); a flash-specific autodiff test (the KV cache prims refuse gradients as a whole).

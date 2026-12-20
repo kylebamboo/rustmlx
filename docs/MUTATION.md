@@ -219,6 +219,22 @@ Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax
 | the last element of each block skipped | 4 tests |
 | block stage without the bit flush | **survives: equivalent on this GPU**, which flushes subnormal compare operands itself (as for the comparison ops, FP_CONTRACT.md); the flush keeps the result chip-independent |
 
+## Flash attention above D 256 (hand-applied mutants)
+
+Head dims 257 to 512 run the DC 4 decode kernels and the 8-row, 128-key-chunk prefill tile
+(`flash_attention.metal`, `flash_attention_prefill.metal`, `flash.rs`; FP_CONTRACT_FLASH_KV.md "Head
+dims above 256"). A script applied each mutant below, ran `cargo test --release -p rustmlx --test
+flash_attention wide` and `--test flash_kv wide`, and restored the file (2026-12, M3 Ultra). Each
+compiled and each made both runs fail:
+
+| mutant | killed by |
+|---|---|
+| decode q tile 256 floats wide at DC 4 (rows overlap) | `wide_head_dims_decode`, `wide_fast_flash_fallback_is_flash`, `wide_head_dims_decode_rows_equal_prefill_rows`, `wide_head_dims_mutants_are_detected`; `wide::*` (3 tests) |
+| decode chains for dims t + 128 (c & 1) (DC 4 recomputes dims 0..255) | the same |
+| decode's single-segment store skips dims ≥ 256 | `wide_head_dims_decode`, `wide_fast_flash_fallback_is_flash`, `wide_head_dims_decode_rows_equal_prefill_rows`; `wide::wide_flash_window_*`, `wide::wide_flash_q8_*` |
+| prefill q tile loads dims ≥ 256 as 0 | `wide_head_dims_prefill`, `wide_fast_flash_fallback_is_flash`, `wide_head_dims_mutants_are_detected`, ...; `wide::*` (3 tests) |
+| host: DC 2 kernels selected for D 257..512 (`dims_per_thread`) | `wide_head_dims_prefill`, `wide_head_dims_decode`, `wide_fast_flash_fallback_is_flash`, ...; `wide::*` (3 tests) |
+
 ## DeepSeek-R1-Distill-Qwen dense LoRA & QLoRA
 
 Automated order, rounding, and architecture mutants run on every `make check` in
@@ -268,7 +284,7 @@ central finite differences, and single-file + sharded safetensors checkpoint rou
 
 ## MoE expert LoRA (`FP_CONTRACT_MOE_LORA.md`)
 
-Automated mutants and parity gates in `crates/rustmlx/tests/moe_lora.rs` and `crates/rustmlx/src/moe/vjp.rs`:
+Automated mutants and parity gates in `crates/rustmlx/tests/moe_lora/` and `crates/rustmlx/src/moe/vjp.rs`:
 `GatherMatmul` `dW` row-order permutation (`(1e8 + 1.0) - 1e8` vs `(1e8 - 1e8) + 1.0`), chunked vs
 unchunked `dW` bit-identity (`chunk = 1, 2, 3, 5, 13` vs `M` across `F32`/`BF16`/`F16`),
 active-primal pruning asserting zero `ScatterAddRows` nodes in `graph_stats` when experts are frozen,

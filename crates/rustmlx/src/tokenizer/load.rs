@@ -26,6 +26,9 @@ impl Tokenizer {
         if let Some(wp) = super::wordpiece::WordPiece::from_hf_json(j)? {
             return Ok(wp);
         }
+        if let Some(ug) = super::unigram::Unigram::from_hf_json(j)? {
+            return Ok(ug);
+        }
         let get = |k: &str| j.get(k).unwrap_or(&Json::Null);
         // normalizer
         let nfc = match get("normalizer") {
@@ -131,9 +134,11 @@ impl Tokenizer {
         for t in get("added_tokens").as_array().unwrap_or(&[]) {
             let content = t.get("content").and_then(Json::as_str).ok_or_else(|| fmt_err("added token without content"))?.to_string();
             let id = t.get("id").and_then(Json::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| fmt_err("added token id"))?;
-            if ["single_word", "lstrip", "rstrip"].iter().any(|k| flag(t, k)) {
-                return Err(unsupported(format!("added token {content:?} uses single_word/lstrip/rstrip")));
+            if flag(t, "single_word") {
+                return Err(unsupported(format!("added token {content:?} uses single_word")));
             }
+            let lstrip = flag(t, "lstrip");
+            let rstrip = flag(t, "rstrip");
             if content.is_empty() {
                 return Err(fmt_err("empty added token"));
             }
@@ -147,7 +152,7 @@ impl Tokenizer {
             if match_content.is_empty() {
                 return Err(fmt_err("empty normalized added token"));
             }
-            added.push(AddedToken { content, match_content, id, normalized, user_defined: false });
+            added.push(AddedToken { content, match_content, id, normalized, lstrip, rstrip, user_defined: false });
         }
         let mut added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
         let mut raw_added_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
@@ -199,6 +204,7 @@ impl Tokenizer {
             bos: None,
             spm_bpe: None,
             wordpiece: None,
+            unigram: None,
             chat_meta: ChatTemplateMeta::default(),
         })
     }
@@ -282,6 +288,19 @@ pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32
     match p.get("type").and_then(Json::as_str) {
         None if p.is_null() => Ok((vec![], vec![])),
         Some("ByteLevel") => Ok((vec![], vec![])),
+        Some("RobertaProcessing") => {
+            let id_of = |key: &str| -> Result<u32> {
+                let arr = p
+                    .get(key)
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| fmt_err(format!("RobertaProcessing missing {key}")))?;
+                arr.get(1)
+                    .and_then(Json::as_u64)
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| fmt_err(format!("RobertaProcessing {key} id")))
+            };
+            Ok((vec![id_of("cls")?], vec![id_of("sep")?]))
+        }
         Some("Sequence") => {
             let (mut pre, mut suf) = (vec![], vec![]);
             for q in p.get("processors").and_then(Json::as_array).unwrap_or(&[]) {

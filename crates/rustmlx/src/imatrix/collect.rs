@@ -15,6 +15,8 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Resul
 use reference::ops::add;
 use std::collections::BTreeMap;
 
+mod gemma4;
+
 /// Options for [`collect_imatrix`] and [`ImatrixCollector`].
 #[derive(Clone, Debug)]
 pub struct CollectOptions {
@@ -23,7 +25,7 @@ pub struct CollectOptions {
     /// Optional cap on the number of chunks processed (`None`: all full chunks).
     pub max_chunks: Option<usize>,
     /// Also collect activations for the output vocabulary projection (`output.weight` when
-    /// untied, `token_embd.weight` when tied; `llama-imatrix --process-output`).
+    /// untied, `token_embd.weight` when tied; the reference imatrix tool's `--process-output`).
     pub process_output: bool,
     /// Calibration dataset label(s) stored in `imatrix.datasets`.
     pub datasets: Vec<String>,
@@ -72,14 +74,14 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.qwen4.is_some() {
         return Err(Error::Unsupported("imatrix: Qwen4 4-stream hyper-connection models are not supported".into()));
     }
+    if model.nanbeige.is_some() {
+        return Err(Error::Unsupported("imatrix: looped Nanbeige models are not supported (one weight set serves several logical layers)".into()));
+    }
     if model.inkling2.is_some() {
         return Err(Error::Unsupported("imatrix: Inkling 2 looped MoE models are not supported".into()));
     }
     if model.muse.is_some() {
         return Err(Error::Unsupported("imatrix: Muse-Glimmer GGUF models are not supported".into()));
-    }
-    if model.gemma4.is_some() {
-        return Err(Error::Unsupported("imatrix: Gemma 4 GGUF models are not supported".into()));
     }
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
@@ -243,10 +245,19 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
     let c = &model.config;
     let t = tokens.len();
     let rows = t as i64;
+    if let Some(g4) = &model.gemma4 {
+        let mut stats = Vec::with_capacity(model.layers.len() * 6 + 1);
+        let x = gemma4::chunk_stats(model, g4, tokens, &mut stats)?;
+        if process_output {
+            let out_name = if model.lm_head.is_some() { "output.weight" } else { "token_embd.weight" };
+            stats.push(Stat::Dense { names: vec![out_name.into()], s2: col_sum2(&model.norm_hidden_for_logits(&x)?)?, rows });
+        }
+        return Ok(stats);
+    }
     let dev = model.device;
     let mm = MatmulImpl::Exact;
     let scale = 1.0 / (c.head_dim as f32).sqrt();
-    let mask = AttnMask::Causal { offset: 0, window: 0 };
+    let mask = AttnMask::Causal { offset: 0, window: model.swa_window()? };
 
     let (cos, sin) = if let Some(l4) = &model.llama4 {
         scaled_tables_with_freqs(0, t, c.head_dim, c.rope_theta, &c.rope_scaling, l4.rope_freqs.as_deref(), t as u64, dev)?
@@ -267,7 +278,9 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
             let vals: Vec<f32> = (0..t).map(|r| nope_temp_scale(r, l4.config.attn_temp_floor_scale, l4.config.attn_temp_scale)).collect();
             Some(Array::from_slice(&vals, &[1, 1, t, 1], dev)?.try_astype(dt)?)
         }
-        _ => None,
+        Some(_) => None,
+        // Mistral3 log-position Q temperature (as the inference forward)
+        None => crate::nn::attn_temp_scale_array(c.attn_temp_scale, 0, t, dt, dev)?,
     };
 
     let mut stats = Vec::with_capacity(model.layers.len() * 4 + 1);
@@ -355,6 +368,10 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
                         }
                     };
                     let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+                    let q = match &temp_arr {
+                        Some(tp) => q.try_binary(tp, BinaryOp::Mul)?,
+                        None => q,
+                    };
                     let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
                     let v = heads(yv, c.num_kv_heads, &None)?;
                     AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?

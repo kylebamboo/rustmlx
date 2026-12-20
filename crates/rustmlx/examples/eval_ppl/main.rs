@@ -1,5 +1,5 @@
-//! Perplexity and KL divergence of a GGUF model, computed exactly as llama.cpp's
-//! `llama-perplexity` does (same chunks, scored positions, log-softmax precision, statistics and
+//! Perplexity and KL divergence of a GGUF model, computed exactly as the GGUF reference's
+//! perplexity tool does (same chunks, scored positions, log-softmax precision, statistics and
 //! base-file format; docs/EVAL.md), so the two engines can be compared number for number.
 //!
 //! cargo run --release -p rustmlx --example eval_ppl -- [flags]
@@ -9,9 +9,9 @@
 //!   -c N                      context per chunk (default 512)
 //!   --chunks N                at most N chunks (default: all; at least 1)
 //!   --cpu                     run on the CPU (default GPU)
-//!   --kl-divergence-base FILE without --kl-divergence: WRITE llama-perplexity's base file
+//!   --kl-divergence-base FILE without --kl-divergence: WRITE the reference perplexity tool's base file
 //!                             (`_logits_`, u16 log-probs), readable by
-//!                             `llama-perplexity --kl-divergence`; with it: READ a base file
+//!                             the reference perplexity tool's `--kl-divergence`; with it: READ a base file
 //!                             (llama's or ours) and take tokens, n_ctx and chunks from it
 //!   --kl-divergence           score against the base: PPL, KLD, Δp, same top p
 //!   --save-logits FILE        also write our format (`RXLOGIT1`, raw f32 logits of the scored
@@ -32,11 +32,11 @@
 //!   --prefill-chunk N         feed each chunk through the KV cache N tokens per step
 //!   --attn exact|flash        cached attention implementation (docs/FP_CONTRACT_FLASH_KV.md)
 //!
-//! The tokens follow llama-perplexity: the whole corpus is tokenised with `parse_special` off
+//! The tokens follow the reference perplexity tool: the whole corpus is tokenised with `parse_special` off
 //! (the text of a control token such as `<|endoftext|>` is plain text; only user-defined tokens
 //! are split out) and the vocabulary's BOS rule, but never an EOS (llama asserts `add_eos` is
 //! off; pass it `--override-kv tokenizer.ggml.add_eos_token=bool:false` for files that set it).
-//! With `add_bos` (llama.cpp's rule, `Tokenizer::gguf_bos`), each chunk's first token is
+//! With `add_bos` (the GGUF reference's rule, `Tokenizer::gguf_bos`), each chunk's first token is
 //! replaced by BOS. The GGUF tokenizer is built only to tokenise `-f`: with `--kl-divergence` or
 //! `--tokens-from` the tokens come from a file and only the BOS rule is read.
 
@@ -56,7 +56,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual]";
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -80,6 +80,10 @@ pub struct Args {
     pub matmul: Option<String>,
     pub exact_t2: bool,
     pub f32_residual: bool,
+    /// `--prefetch`: read the GGUF weights into the page cache in the background (set once by `run_cli`).
+    pub prefetch: bool,
+    /// `--no-mmap`: read weight files into memory instead of mapping them (set once by `run_cli`).
+    pub no_mmap: bool,
 }
 
 impl Args {
@@ -148,6 +152,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--attn" => a.attn = Some(val()?),
             "--matmul" => a.matmul = Some(val()?),
             "--f32-residual" => a.f32_residual = true,
+            "--prefetch" => a.prefetch = true,
+            "--no-mmap" => a.no_mmap = true,
             _ => return Err(format!("unknown flag {f}")),
         }
     }
@@ -246,7 +252,7 @@ impl Source {
                 if width == *n_vocab {
                     return Ok(v);
                 }
-                // keep the tokenizer's vocabulary, as llama.cpp's n_vocab is the token count
+                // keep the tokenizer's vocabulary, as the GGUF reference's n_vocab is the token count
                 Ok(v.chunks_exact(width).flat_map(|r| r[..*n_vocab].iter().copied()).collect())
             }
             Source::File { header, reader } => match header.read_rows(reader).map_err(Error::Format)? {
@@ -267,7 +273,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("rustmlx eval-ppl — chunked perplexity & KL-divergence evaluation (llama-perplexity method)\n\n{USAGE}");
+        println!("rustmlx eval-ppl — chunked perplexity & KL-divergence evaluation (reference perplexity method)\n\n{USAGE}");
         return Ok(());
     }
     let a = match parse_args(raw_args) {
@@ -277,6 +283,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             std::process::exit(2)
         }
     };
+    rustmlx::set_prefetch_weight_files(a.prefetch);
+    rustmlx::set_map_weight_files(!a.no_mmap);
     run(&a, &mut std::io::stdout().lock())
 }
 
@@ -296,7 +304,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
             Some(t) => t.len(),
             None => return Err(Error::Format(format!("{m}: no tokenizer.ggml.tokens"))),
         };
-        // llama.cpp's BOS rule: the tokenizer's own when it is built (only to tokenise -f),
+        // The GGUF reference's BOS rule: the tokenizer's own when it is built (only to tokenise -f),
         // else the same rule read on its own (the vocabulary may be one we cannot tokenise)
         let bos = if a.tokenizes() {
             let t = Tokenizer::from_gguf(&g)?;
@@ -306,7 +314,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         } else {
             Tokenizer::gguf_bos(g.header())?
         };
-        let mut model = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: a.f32_residual })?;
+        let mut model = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: a.f32_residual, ..Default::default() })?;
         if let Some(s) = &a.matmul {
             model.matmul_impl = s.parse()?;
         }
@@ -372,7 +380,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
             text.pop();
         }
         let t1 = Instant::now();
-        // llama-perplexity: common_tokenize(ctx, text, add_special = true, parse_special = false)
+        // The reference perplexity tool: common_tokenize(ctx, text, add_special = true, parse_special = false)
         let mut ids = tok.encode_with(&text, false, false)?;
         if let Some(b) = tok.adds_bos() {
             ids.insert(0, b);
@@ -402,7 +410,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
     let mut llama_out = match (&a.kl_base, a.kl) {
         (Some(p), false) => {
             let mut w = create(p)?;
-            header(Format::Llama).write(&mut w).map_err(ferr(p))?;
+            header(Format::Coded).write(&mut w).map_err(ferr(p))?;
             Some((w, p.clone()))
         }
         _ => None,
@@ -497,7 +505,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
     }
     if a.kl {
         if kld.count < 100 {
-            writeln!(out, "only {} scored tokens: no statistics (llama-perplexity needs 100)", kld.count).map_err(wio)?;
+            writeln!(out, "only {} scored tokens: no statistics (the reference perplexity tool needs 100)", kld.count).map_err(wio)?;
             return Ok(());
         }
         write!(out, "{}", kld.summary().report()).map_err(wio)?;

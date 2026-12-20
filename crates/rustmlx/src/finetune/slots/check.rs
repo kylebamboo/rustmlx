@@ -95,6 +95,9 @@ fn check_dense_model_inner(
     if !allow_attached_adapter && model.adapter.is_some() {
         return Err(Error::InvalidArgument("model has a LoRA adapter attached: detach it for full fine-tuning or use LoraTrainer".into()));
     }
+    if model.nanbeige.is_some() {
+        return Err(Error::Unsupported("full fine-tuning does not support looped Nanbeige models (one weight set serves several logical layers)".into()));
+    }
     if model.qwen4.is_some() || model.llama4.is_some() || model.inkling2.is_some() || model.muse.is_some() || model.gemma4.is_some() {
         return Err(Error::Unsupported("full fine-tuning does not support Qwen4, Llama 4, Inkling 2, Muse-Glimmer, or Gemma 4 GGUF models".into()));
     }

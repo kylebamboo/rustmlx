@@ -4,11 +4,8 @@ use super::*;
 
 type Tensors = Vec<(String, Array)>;
 
-pub(crate) fn tmp_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-lora-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+pub(crate) fn tmp_dir(name: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-lora", name)
 }
 
 #[test]

@@ -1,11 +1,11 @@
 //! Muse-Glimmer (`general.architecture = "muse-glimmer"`) GGUF metadata parser and per-layer
 //! `attn_gate` / post-norm loader (`docs/FP_CONTRACT_MUSE_GLIMMER.md`).
 
-use super::model::md_err;
+use super::config::md_err;
 use super::{Gguf, SUPPORTED_QUANT, Value};
 use crate::muse::{MuseConfig, MuseExtra, MuseLayerExtra, POST_NORM_EPS};
 use crate::nn::{Config, Linear, RmsNorm};
-use crate::{Array, Dtype, Error, GgufFormat, GgufWeight, Result};
+use crate::{Array, Dtype, Error, GgufFormat, Result};
 
 /// Whether `gguf` is a `muse-glimmer`-only tensor handled by [`Gguf::load_muse_extra`] rather than
 /// [`crate::nn::LlamaModel::from_weights`].
@@ -97,8 +97,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-                let gw = GgufWeight::from_blocks(raw, fmt, &[out_dim, in_dim], self.device)?;
+                let gw = self.gguf_weight(name, fmt, &[out_dim, in_dim])?;
                 Ok((Linear::Gguf { w: gw, bias: None }, None))
             } else {
                 let mut a = self.array(name)?;

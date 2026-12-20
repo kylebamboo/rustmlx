@@ -2,7 +2,7 @@
 //! (`docs/FP_CONTRACT_GEMMA4.md`), supporting both dense (`31B-it`) and parallel Dense + 128E MoE
 //! (`26B-A4B-it`) checkpoints.
 
-use super::model::{GgufLoadOptions, ModelConfig, md_err};
+use super::config::{GgufLoadOptions, ModelConfig, md_err};
 use super::{GgmlType, Gguf, SUPPORTED_QUANT};
 use crate::gemma4::{Gemma4Config, Gemma4Extra, Gemma4LayerExtra, Gemma4MoeBranch};
 use crate::moe::Experts;
@@ -226,8 +226,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-                Ok(Linear::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[out_dim, in_dim], self.device)?, bias: None })
+                Ok(Linear::Gguf { w: self.gguf_weight(name, fmt, &[out_dim, in_dim])?, bias: None })
             } else {
                 let mut a = self.array(name)?;
                 if keep_f32 {
@@ -278,8 +277,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                let raw = self.tensor_slice(name, t.offset, t.offset + t.nbytes)?;
-                Ok(Experts::Gguf { w: GgufWeight::from_blocks(raw, fmt, &[e, out_dim, in_dim], self.device)? })
+                Ok(Experts::Gguf { w: self.gguf_weight(name, fmt, &[e, out_dim, in_dim])? })
             } else {
                 let mut a = self.array(name)?;
                 if !opts.f32_residual {
@@ -301,6 +299,17 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
+                // the file's own words, mapped: gate and up are row ranges of every expert of the one stack, used in place
+                // (any other case, a copy or a repacked format, keeps the byte split into two independent weights below)
+                if fmt.verbatim()
+                    && let Some(stack) = self.mapped_weight(name, t.offset, t.offset + t.nbytes, fmt, &[e, 2 * im, in_dim])?
+                {
+                    let mut halves = stack.try_split_expert_rows(&[im, im])?.into_iter();
+                    let (Some(gw), Some(uw)) = (halves.next(), halves.next()) else {
+                        return Err(Error::Internal(format!("{name}: split into fewer than two halves")));
+                    };
+                    return Ok((Experts::Gguf { w: gw }, Experts::Gguf { w: uw }));
+                }
                 let total_rows = e.checked_mul(2 * im).filter(|&r| r > 0).ok_or_else(|| Error::Format(format!("{name}: empty rows")))?;
                 if !t.nbytes.is_multiple_of(total_rows) {
                     return Err(Error::Format(format!("{name}: {} bytes not divisible by {total_rows} rows", t.nbytes)));
@@ -318,6 +327,7 @@ impl Gguf {
                 }
                 let gw = GgufWeight::from_blocks(&g_raw, fmt, &[e, im, in_dim], self.device)?;
                 let uw = GgufWeight::from_blocks(&u_raw, fmt, &[e, im, in_dim], self.device)?;
+                self.release_tensor_bytes(name, t.offset, t.offset + t.nbytes)?;
                 Ok((Experts::Gguf { w: gw }, Experts::Gguf { w: uw }))
             } else {
                 let mut a = self.array(name)?;
@@ -341,9 +351,9 @@ impl Gguf {
             Ok(Some(self.array(name)?.to_vec()?))
         };
         let mut rope_freqs_global = read_rf("rope_freqs.weight")?;
-        for i in 0..c.num_layers {
+        for (i, &is_swa) in g4.is_swa[..c.num_layers].iter().enumerate() {
             if let Some(v) = read_rf(&format!("blk.{i}.rope_freqs.weight"))? {
-                if g4.is_swa[i] {
+                if is_swa {
                     return Err(Error::Unsupported(format!("blk.{i}.rope_freqs.weight on SWA layer is not supported")));
                 }
                 match &rope_freqs_global {
@@ -472,6 +482,7 @@ impl Gguf {
             attn_impl: crate::AttnImpl::Exact,
             matmul_impl: crate::MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,
+            install_in_progress: false,
             steer: None,
             decoder_prefix: String::from("model.language_model."),
             lm_head_prefix: String::from("language_model.lm_head"),
@@ -486,6 +497,10 @@ impl Gguf {
             })),
             deepseek2: None,
             glm5: None,
+            gpt_oss: None,
+            nanbeige: None,
+            nemotron_h: None,
+            media: None,
             f32_residual: opts.f32_residual,
         })
     }

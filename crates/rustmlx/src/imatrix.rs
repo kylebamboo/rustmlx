@@ -1,5 +1,5 @@
-//! Importance matrices (imatrix) for GGUF quantisation: the files llama.cpp's `llama-imatrix`
-//! writes, read the way `llama-quantize --imatrix` reads them.
+//! Importance matrices (imatrix) for GGUF quantisation: the files the reference imatrix tool
+//! writes, read the way the reference quantiser's `--imatrix` reads them.
 //!
 //! An imatrix holds, for each weight matrix W that multiplies activations x (`y = W x`), the sum
 //! over calibration tokens of `x_c^2` for each input column c (`in_sum2`), and how many token
@@ -7,7 +7,7 @@
 //! per-column importance weight is the mean, `in_sum2[c] / count` (see [`Imatrix::quant_weights`]).
 //!
 //! Two file formats (docs/QUANTIZE.md, "imatrix"):
-//! - **GGUF** (the default since llama.cpp b5500-ish): tensors `<name>.in_sum2` (F32,
+//! - **GGUF** (the default since GGUF reference b5500-ish): tensors `<name>.in_sum2` (F32,
 //!   `[cols, n_mat]`), `<name>.counts` (F32, `[1, n_mat]`), optionally `<name>.in_sum` (Σx) and
 //!   `<name>.stats`; keys `imatrix.datasets` (string array), `imatrix.chunk_count` and
 //!   `imatrix.chunk_size` (u32).
@@ -16,7 +16,7 @@
 //!   optionally, an i32 chunk count and an i32-length-prefixed dataset name.
 //!
 //! Mirrors `common/imatrix-loader.cpp` and `load_imatrix` in `tools/quantize/quantize.cpp`
-//! (llama.cpp 1579b02), including which entries are skipped and which files are refused.
+//! (GGUF reference 1579b02), including which entries are skipped and which files are refused.
 
 use crate::gguf::{ArrayValue, GgmlType, Value, parse_header};
 use crate::{Error, Result};
@@ -76,7 +76,7 @@ impl Imatrix {
     }
 
     /// Parse a file image: GGUF when it starts with the GGUF magic, else legacy (as
-    /// llama.cpp's loader falls back to the legacy reader when the GGUF reader fails).
+    /// the GGUF reference's loader falls back to the legacy reader when the GGUF reader fails).
     pub fn from_bytes(b: &[u8]) -> Result<Imatrix> {
         if b.starts_with(b"GGUF") { Imatrix::from_gguf(b) } else { Imatrix::from_legacy(b) }
     }
@@ -98,7 +98,7 @@ impl Imatrix {
             Some(Value::Array(ArrayValue::String(s))) => s.clone(),
             _ => vec![],
         };
-        // llama-quantize refuses a GGUF imatrix without these three keys
+        // The reference quantiser refuses a GGUF imatrix without these three keys
         let has_metadata = get("imatrix.datasets").is_some() && get("imatrix.chunk_count").is_some() && get("imatrix.chunk_size").is_some();
         if !has_metadata {
             return Err(fmt_err("missing imatrix metadata (imatrix.datasets, imatrix.chunk_count, imatrix.chunk_size)"));
@@ -114,7 +114,7 @@ impl Imatrix {
         }
         let mut parts: BTreeMap<&str, Parts> = BTreeMap::new();
         for t in &h.tensors {
-            // suffixes in llama.cpp's order of tests; `.stats` and others are ignored
+            // suffixes in the GGUF reference's order of tests; `.stats` and others are ignored
             if let Some(n) = t.name.strip_suffix(".in_sum") {
                 parts.entry(n).or_default().in_sum = Some(t);
             } else if let Some(n) = t.name.strip_suffix(".in_sum2") {
@@ -144,7 +144,7 @@ impl Imatrix {
             if p.in_sum.is_some_and(|s| nel(s) != Some(n_s2)) {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
             }
-            // llama.cpp indexes sums by their ne0 (columns) x ne1 (matrices), one count per matrix
+            // The GGUF reference indexes sums by their ne0 (columns) x ne1 (matrices), one count per matrix
             let (cols, mats) = (s2.dims.first().copied().unwrap_or(0), s2.dims.get(1).copied().unwrap_or(1));
             if n_c != mats || cols == 0 || cols.checked_mul(mats) != Some(n_s2) {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
@@ -214,11 +214,11 @@ impl Imatrix {
         Ok(Imatrix { format: ImatrixFormat::Legacy, entries, datasets, chunk_count, chunk_size: 0 })
     }
 
-    /// The per-column importance weights `llama-quantize` passes to the quantiser
+    /// The per-column importance weights the reference quantiser passes to the quantiser
     /// (`quant_weights`), by weight name: for each matrix j of an entry, GGUF
     /// `in_sum2[j][c] / f32(counts[j])` (1 for every column when the count is not positive),
     /// legacy `values[c] / f32(ncall)` (the stored values when ncall is 0). Entries without
-    /// counts or values are left out, as llama-quantize skips them. All in f32, through
+    /// counts or values are left out, as the reference quantiser skips them. All in f32, through
     /// `reference::ops::div`.
     pub fn quant_weights(&self) -> BTreeMap<String, Vec<f32>> {
         let mut out = BTreeMap::new();
@@ -249,11 +249,11 @@ impl Imatrix {
         out
     }
 
-    /// Write this imatrix as a GGUF imatrix file image in llama-imatrix's layout: keys
+    /// Write this imatrix as a GGUF imatrix file image in the reference imatrix tool's layout: keys
     /// `general.type = "imatrix"`, `imatrix.datasets`, `imatrix.chunk_count`,
     /// `imatrix.chunk_size`; per entry (sorted by name) `<name>.in_sum2` (F32 `[cols, n_mat]`),
-    /// `<name>.counts` (F32 `[1, n_mat]`) and, if present, `<name>.in_sum`. (llama-imatrix also
-    /// writes `imatrix.stats_schema` and per-entry `.stats`, which llama-quantize does not need.)
+    /// `<name>.counts` (F32 `[1, n_mat]`) and, if present, `<name>.in_sum`. (The reference imatrix tool also
+    /// writes `imatrix.stats_schema` and per-entry `.stats`, which the reference quantiser does not need.)
     pub fn to_gguf_bytes(&self) -> Result<Vec<u8>> {
         use crate::gguf_write::{GgufWriter, TensorSpec};
         let md = vec![
@@ -296,7 +296,7 @@ impl Imatrix {
         w.finish()
     }
 
-    /// Write this imatrix in llama.cpp's legacy `.dat` format (`save_imatrix_legacy`):
+    /// Write this imatrix in the GGUF reference's legacy `.dat` format (`save_imatrix_legacy`):
     /// i32 entry count; per entry i32 name length, name bytes, i32 `ncall`
     /// (`ceil(max_count / chunk_size)` when `format == Gguf` and `chunk_size > 0`, else
     /// `max_count`), i32 value count, f32 values (`(in_sum2 / count) * ncall` for GGUF entries,

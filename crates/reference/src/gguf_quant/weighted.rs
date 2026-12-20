@@ -3,11 +3,11 @@
 
 use super::{GROUP_MAX_EPS, TENTH, cmax, nearest_int, q45_k_final, q45_k_pack, scale16};
 use crate::gguf::GgufFormat;
-use crate::ops::{add, div, fma, mul, sqrt, sub};
+use crate::ops::ieee::{add, div, fma, mul, sqrt, sub};
 
 // ---- Q4_K / Q5_K with importance weights (`quantize_row_q{4,5}_K_impl`) -------------------
 
-/// llama.cpp `make_qkx3_quants` for `N` (`32` for Q4_K/Q5_K/Q5_1, `16` for Q2_K), rmin = -0.9,
+/// GGUF reference `make_qkx3_quants` for `N` (`32` for Q4_K/Q5_K/Q5_1, `16` for Q2_K), rmin = -0.9,
 /// rdelta = 0.05, nstep = 36, use_mad = false, with explicit weights; nmax 3 (Q2_K), 15 (Q4_K)
 /// or 31 (Q5_K/Q5_1). Writes `l_out[..N]`, returns `(scale, the_min)`.
 pub(super) fn make_qkx3<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, l_out: &mut [u8]) -> (f32, f32) {
@@ -81,7 +81,7 @@ pub(super) fn make_qkx3<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, l_ou
     (scale, -min)
 }
 
-/// llama.cpp `make_qp_quants` for `N` (`8` with `nmax = 63` for Q4_K/Q5_K, `16` with `nmax = 15`
+/// GGUF reference `make_qp_quants` for `N` (`8` with `nmax = 63` for Q4_K/Q5_K, `16` with `nmax = 15`
 /// for Q2_K): the weighted codes of sub-block scales (or mins) `v` with weights `w`. Writes the
 /// codes as the C `uint8_t` stores them (low 8 bits), returns the super-block scale.
 pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> f32 {
@@ -156,8 +156,8 @@ pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_o
             break;
         }
     }
-    // as llama.cpp: sumlx / suml2 unconditionally. When every coded sub-block has zero weight
-    // this is NaN or inf, which `scale16` refuses, as llama-quantize's row validation does,
+    // as the GGUF reference: sumlx / suml2 unconditionally. When every coded sub-block has zero weight
+    // this is NaN or inf, which `scale16` refuses, as the reference quantiser's row validation does,
     // instead of silently writing a d = 0 block
     div(sumlx, suml2)
 }

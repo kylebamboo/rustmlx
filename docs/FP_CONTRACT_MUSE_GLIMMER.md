@@ -1,7 +1,7 @@
 # Floating-Point Contract: Muse-Glimmer (`muse-glimmer`)
 
 This companion contract specifies the exact floating-point and schedule semantics of the
-**Muse-Glimmer** text decoder (`general.architecture = "muse-glimmer"`, e.g. `Muse-Glimmer-30B`)
+**Muse-Glimmer** text decoder (`general.architecture = "muse-glimmer"`, e.g. `Muse-Glimmer-30B` and `Muse-Glimmer-1.5-30B`)
 for inference and LoRA / QLoRA fine-tuning. All arithmetic inherits the Tier-2 (`Device::Gpu ==
 Device::Cpu`, 0-ULP) rules in [FP_CONTRACT.md](FP_CONTRACT.md) and the owned `tanh_f32` /
 `softcap_f32` definitions in [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md); no new Metal
@@ -153,3 +153,42 @@ After layer $L - 1$:
    for split-half NeoX RoPE, applying RoPE or SWA to global NoPE layers, using `1e-5` instead of
    `1e-8` on post-norms, omitting `attn_gate`, or omitting `logit_scale` / `softcap_f32` must each
    fail the reference equality check.
+
+---
+
+## 5. Muse Glimmer 1.5
+
+`Muse-Glimmer-1.5-30B` (release `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) has the same text decoder as
+`Muse-Glimmer-30B`: no loader or kernel change is needed, every equation above applies unchanged.
+What differs is data:
+
+- **Weights.** Every linear, `token_embd.weight` and the output head are `Q4_K` (the 1.0 file keeps
+  `Q8_0` for these); the norms are F32. The gathered `Q4_K` embedding rows and the `Q4_K`
+  $202048 \times 6656$ head go through the existing quantised paths.
+- **Context.** `context_length = 1048576`. Nothing is sized from it: a cache grows with the tokens
+  stored (`53 248` B per token, all 52 layers keep K and V in the bf16 store, so about 3.5 GB at
+  32k and 55.8 GB at 1M). `serve -c 1048576` is refused at startup under exact attention (peak 90.8 GB
+  against the 75 GB working set) and accepted with `--attn flash`. SWA layers are a mask over the full
+  cache, not a ring: a ring per SWA layer would cut the per-token cost to the 13 global layers
+  (13 312 B, 13.9 GB at 1M).
+- **Chat template.** The embedded template renders `Reasoning strength: N.` from
+  `reasoning_effort` in `low | medium | high | xhigh` (8, 32, 256, 512; default `xhigh`) and raises
+  on anything else, so there is no off level; `to=commentary` messages end with `<|eom|>`. How a
+  request's controls map onto it, and how commentary is served, is in
+  [SERVE_REFERENCE.md](SERVE_REFERENCE.md#tool-calling).
+- **Tokenizer.** `tokenizer.ggml.pre = inkling2`, the vocabulary of 1.0.
+
+Measured on an M3 Ultra against `llama-perplexity` (llama.cpp master, 2026-12-19, Metal) on the same
+GGUF, 12 chunks of 512 tokens of this repository's docs (3 060 scored tokens, Fast mode): PPL 6.1883 against
+6.1885, mean KLD `1e-6` (maximum `6e-5`), same top-1 on 100 % of positions. Tokenisation of 12 strings (control
+tokens as text and parsed) equals `llama-tokenize`'s ids; the chat template renders byte for byte like
+Python jinja2 and like llama-server's `/apply-template`
+(`tests/muse15_template.rs` runs a synthetic template written for this repository, with the real one's control
+tokens, channels, tool sections and Jinja features and placeholder prose, against jinja2 goldens made by
+`scripts/gen_template_fixtures.py synthetic`; no vendor template text is committed. To check the real template on a
+machine that has the model, run `python3 scripts/gen_template_fixtures.py local` (jinja2 3.1.6) and
+`cargo test -p rustmlx --test real_template_local -- --nocapture`: it renders the template read from the GGUF
+header and compares with goldens kept in the git-ignored `tests/fixtures/local/`, and prints a skip message when the
+model or the goldens are absent. 2026-12-19: 18 of 18 cases identical). Speed (flash attention, 2048-token chunks): prefill 216 tok/s at 8k and 177 tok/s
+at 32k, decode 23.9 and 21.7 tok/s at 8k and 32k, 26.4 at 64 tokens of context since the T1 short-context decode attention (llama-server: 35 / 31 / 29 tok/s; breakdown and the Q4_K weight-layout finding in [PERFORMANCE.md](PERFORMANCE.md#muse-glimmer-15-30b-q4_k-decode-december-2026)); peak resident 15.8 GB, peak footprint 19.8 GB (8k)
+and 23.9 GB (32k).

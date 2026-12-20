@@ -2,6 +2,10 @@
 //! Regression tests for formal invariant counterexamples R1–R7.
 //! Every test here fails (panics, corrupts state, or returns Ok with NaNs) prior to the R1–R7 fixes.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::lora::{LoraAdapter, LoraConfig, LoraLayer};
@@ -116,7 +120,7 @@ fn r4_lora_layer_never_panics_on_malformed_ranks() {
 /// R5: `LlamaModel::forward` and `forward_tapped` leave `KvCache` untouched if `logits_from_hidden` fails.
 #[test]
 fn r5_forward_and_forward_tapped_rollback_cache_on_logits_head_error() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_r5_{}", std::process::id()));
+    let tmp = TmpPath::new("rustmlx", "r5");
     save_tiny_model(&tmp, false);
     let mut model = LlamaModel::load(&tmp, Device::Gpu).unwrap();
 
@@ -141,7 +145,6 @@ fn r5_forward_and_forward_tapped_rollback_cache_on_logits_head_error() {
     let next = model.forward(&[4], &mut cache, true).unwrap().to_bits().unwrap();
     assert_eq!(cache.len(), 4);
     assert_ne!(pre, next);
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// R6: `llama4::scaled_tables_with_freqs` rejects non-finite / <=1 base and NaN scaling even with `+inf` freqs.
@@ -181,7 +184,7 @@ fn r6_scaled_tables_with_freqs_rejects_nan_and_bad_base_under_inf_freq() {
 /// and produce logits bit-identical to `forward`.
 #[test]
 fn r7_hybrid_lora_forward_tapped_matches_forward_bit_for_bit() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_r7_{}", std::process::id()));
+    let tmp = TmpPath::new("rustmlx", "r7");
     save_tiny_model(&tmp, true);
     let mut model = LlamaModel::load(&tmp, Device::Gpu).unwrap();
     let ad = LoraAdapter::new(&model, LoraConfig { r: 4, alpha: 8.0, seed: 19, ..LoraConfig::all_linear() }).unwrap();
@@ -198,5 +201,4 @@ fn r7_hybrid_lora_forward_tapped_matches_forward_bit_for_bit() {
     assert_eq!(y_tap.to_bits().unwrap(), y_fwd, "adapted hybrid forward_tapped != forward");
     let hs = model.hidden_states_at(&toks, &[0, 1]).unwrap();
     assert_eq!(hs[0].to_bits().unwrap(), residual0.to_bits().unwrap());
-    let _ = std::fs::remove_dir_all(&tmp);
 }

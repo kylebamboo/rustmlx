@@ -8,12 +8,16 @@
 //!   round-trip, `to_steer` variants (`Best`, `Single`, `AllExtracted`, `BroadcastBest`)
 //! - Fused == unfused, chunked == one-shot prefill, eager validation, and mutation checks.
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 mod edit;
 
 use reference::rng::Rng;
 use rustmlx::abliterate::{
     DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode, ExciseConfig,
-    ExpertSelection, ProjectionMode, Rank1LoraConfig, SteerLayers, excise_and_export, excise_model,
+    ExpertSelection, ProjectionMode, Rank1LoraConfig, SteerLayers, check_excise_export_supported, excise_and_export, excise_model,
     excise_model_with_routing, kl_divergence_logits, norm_f64, probe_contrastive,
     probe_moe_routing, project_bias, project_experts_left, project_weight_left,
     project_weight_right, score_moe_experts, to_rank1_lora,
@@ -24,7 +28,6 @@ use rustmlx::nn::{Config, KvCacheConfig, LlamaModel, Weights};
 use rustmlx::steer::{PositionTarget, ResidualSteer, add_direction, project_out};
 use rustmlx::{Array, Device, Dtype, Error, EvalOptions, GgufFormat, GgufWeight, eval_with, graph_stats, json, quantize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 const V: usize = 64;
 const D: usize = 32;
@@ -76,8 +79,8 @@ fn build_dense(dev: Device, dt: Dtype) -> LlamaModel {
     LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev).unwrap()
 }
 
-fn tmp_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("rustmlx-abliterate-{}-{tag}.safetensors", std::process::id()))
+fn tmp_path(tag: &str) -> TmpPath {
+    TmpPath::new("rustmlx-abliterate", &format!("{tag}.safetensors"))
 }
 
 #[test]

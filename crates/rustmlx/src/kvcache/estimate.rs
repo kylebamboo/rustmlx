@@ -10,9 +10,14 @@ use super::{KV_MIN_CAPACITY, KV_GROWTH_STEP, KvCacheConfig, block_rows};
 use crate::{Device, Dtype, Error, Result};
 use kernels::metal::PAGE_SIZE;
 
-/// Eval's batch flush (`BATCH_MAX_BYTES` in eval.rs): once the outputs since the last flush
-/// reach this many bytes, eval waits for them and the inputs they consumed are released.
-const EVAL_FLUSH_BYTES: usize = 256 << 20;
+/// Bytes of outputs eval can hold before the inputs they consumed are released. Eval's batch flush
+/// (`BATCH_MAX_BYTES`, 256 MiB, in eval.rs) starts once the outputs since the last flush reach
+/// that, but it waits for the oldest command buffer only while a newer one is queued behind it: the
+/// waited-for buffer (up to the limit), the queued one and the open one (submitted at a quarter of
+/// the limit, plus the node that crossed it) are all alive, so with node-sized outputs the real
+/// worst case is about twice the limit. Counted as two limits; a release comes up to three command
+/// buffers later than a single-limit count says.
+const EVAL_FLUSH_BYTES: usize = 2 * (256 << 20);
 
 /// The model dimensions a KV estimate needs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -121,15 +126,23 @@ pub(super) fn rows_before_growth(rows: usize) -> usize {
 /// growth overlap, the rollback copies of a chunked call and the prefill attention
 /// temporaries (see [`KvEstimate`]); `usage` says whether later chunked calls happen.
 pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, usage: KvUse) -> KvEstimate {
+    estimate_reserved(m, prompt, context, 0, cfg, usage)
+}
+
+/// [`estimate`] for a cache that [`KvCache::reserve`](crate::kvcache::KvCache::reserve)s `reserve` tokens before its
+/// first append (0: no hint): the stores are allocated for `max(first call, reserve)` tokens, so a reserve of
+/// `context` or more leaves no growth overlap, and `rows` / `bytes` follow `max(context, reserve)`. Only stores
+/// that are sized by `KvCache::rows_at` honour a hint (see `LlamaModel::kv_estimate_reserved`).
+pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usize, cfg: &KvCacheConfig, usage: KvUse) -> KvEstimate {
     let per_row = cfg.row_bytes(m.head_dim, m.dt);
     let bytes_per_token = 2 * m.layers * m.kv_heads * per_row;
-    let rows = cfg.rows_at(context);
+    let rows = cfg.rows_at(context.max(reserve));
     let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
     // each K and V store is one buffer, rounded up to a page as allocated
     let bytes = (2 * m.layers).saturating_mul(crate::alloc::bucket(store(rows)));
     // the first call allocates rows_at(its tokens) (a chunked one: its first chunk) directly
     let first = cfg.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
-    let growth_bytes = if cfg.rows_at(first) < rows {
+    let growth_bytes = if cfg.rows_at(first.max(reserve)) < rows {
         let alive = EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(2 * m.layers);
         alive.saturating_mul(store(rows_before_growth(rows)))
     } else {
@@ -139,7 +152,7 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     let checkpoint_bytes = match (cfg.window, usage) {
         // a later chunked call (more than `chunk` tokens) onto a cache holding the prompt
         (Some(_), KvUse::MultiTurn) if m.device == Device::Cpu => match context.checked_sub(c + 1) {
-            Some(start) if start >= prompt.max(1) => (2 * m.layers).saturating_mul(crate::alloc::bucket(store(cfg.rows_at(start)))),
+            Some(start) if start >= prompt.max(1) => (2 * m.layers).saturating_mul(crate::alloc::bucket(store(cfg.rows_at(start.max(reserve))))),
             _ => 0,
         },
         (Some(w), KvUse::MultiTurn) => {

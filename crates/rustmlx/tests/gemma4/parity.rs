@@ -268,8 +268,7 @@ fn run_gemma4_scalar_reference(m: &LlamaModel, tokens: &[u32], mc: Gemma4Mutatio
 
 #[test]
 fn gemma4_dense_and_moe_gpu_eq_cpu_eq_reference_and_mutations() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_gemma4_test_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_gemma4", "test");
     let tokens = [5u32, 18, 31, 9, 44, 22]; // 6 > sliding_window (3)
 
     for has_moe in [true, false] {
@@ -301,7 +300,8 @@ fn gemma4_dense_and_moe_gpu_eq_cpu_eq_reference_and_mutations() {
     }
 
     // Q8_0 parallel Dense + MoE: cacheless == one-shot == chunked (chunk = 2) == 1-by-1 decode (F32 KV),
-    // plus bf16 KV GPU == CPU and Flash GPU == CPU
+    // plus bf16 KV GPU == CPU. Flash GPU == CPU on this same Q8_0 model (prefill + decode) is
+    // `flash::gemma4_flash_reaches_the_wide_global_layer`.
     let q8_path = tmp.join("g4_q8.gguf");
     write_synth_gemma4_gguf(&q8_path, &SynthGemma4Opts::default());
     let mg = Gguf::open(&q8_path, Device::Gpu).unwrap().load_model().unwrap();
@@ -340,13 +340,11 @@ fn gemma4_dense_and_moe_gpu_eq_cpu_eq_reference_and_mutations() {
     let bf16_path = tmp.join("g4_bf16.gguf");
     write_synth_gemma4_gguf(&bf16_path, &SynthGemma4Opts { quant_q8: false, weight_bf16: true, ..Default::default() });
     for f32_res in [false, true] {
-        let opts = GgufLoadOptions { f32_residual: f32_res };
+        let opts = GgufLoadOptions { f32_residual: f32_res, ..Default::default() };
         let bg = Gguf::open(&bf16_path, Device::Gpu).unwrap().load_model_with(opts).unwrap();
         let bc = Gguf::open(&bf16_path, Device::Cpu).unwrap().load_model_with(opts).unwrap();
         let yg = bg.forward(&tokens, &mut bg.new_cache(), false).unwrap().astype(Dtype::F32).to_vec().unwrap();
         let yc = bc.forward(&tokens, &mut bc.new_cache(), false).unwrap().astype(Dtype::F32).to_vec().unwrap();
         assert_eq!(bits(&yg), bits(&yc), "BF16 (f32_residual={f32_res}) GPU != CPU");
     }
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }

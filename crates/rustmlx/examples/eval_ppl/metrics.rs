@@ -1,6 +1,6 @@
-//! The engine-independent half of the `eval_ppl` example: llama-perplexity's chunking, its
+//! The engine-independent half of the `eval_ppl` example: the reference perplexity tool's chunking, its
 //! per-token log-softmax, its KL-divergence base-file format and its statistics, replicated
-//! operation for operation from llama.cpp `tools/perplexity/perplexity.cpp` (docs/EVAL.md).
+//! operation for operation from GGUF reference `tools/perplexity/perplexity.cpp` (docs/EVAL.md).
 //! Plain std, no rustmlx types, so `tests/eval_metrics.rs` can include it with `#[path]`.
 //!
 //! Float precision follows the C++ source and the installed (Homebrew, Apple clang) binary,
@@ -11,15 +11,15 @@
 
 use std::io::{Read, Write};
 
-/// llama-perplexity's base-file magic (`--kl-divergence-base`).
-pub const LLAMA_MAGIC: &[u8; 8] = b"_logits_";
+/// The reference perplexity tool's base-file magic (`--kl-divergence-base`).
+pub const CODED_MAGIC: &[u8; 8] = b"_logits_";
 /// Our lossless format: raw f32 logits of the scored positions.
 pub const RX_MAGIC: &[u8; 8] = b"RXLOGIT1";
 
 // ---------------------------------------------------------------------------------------------
 // Chunking
 
-/// How llama-perplexity splits a token stream: `n_chunk` disjoint windows of `n_ctx` tokens
+/// How the reference perplexity tool splits a token stream: `n_chunk` disjoint windows of `n_ctx` tokens
 /// from the start, each evaluated from an empty cache; only the second half is scored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunks {
@@ -28,7 +28,7 @@ pub struct Chunks {
 }
 
 impl Chunks {
-    /// `tokens / n_ctx` chunks, capped by `--chunks`; llama-perplexity refuses fewer than
+    /// `tokens / n_ctx` chunks, capped by `--chunks`; the reference perplexity tool refuses fewer than
     /// `2 * n_ctx` tokens.
     pub fn new(n_tokens: usize, n_ctx: usize, max_chunks: Option<usize>) -> Result<Chunks, String> {
         if n_ctx < 4 {
@@ -57,7 +57,7 @@ impl Chunks {
     }
 
     /// The `n_ctx` input tokens of chunk `i`; with `bos`, its first token is replaced by BOS
-    /// (llama-perplexity does this when the vocabulary's `add_bos` is set).
+    /// (the reference perplexity tool does this when the vocabulary's `add_bos` is set).
     pub fn input(&self, tokens: &[u32], i: usize, bos: Option<u32>) -> Vec<u32> {
         let start = i * self.n_ctx;
         let mut v = tokens[start..start + self.n_ctx].to_vec();
@@ -117,7 +117,7 @@ pub fn row_words(n_vocab: usize) -> usize {
     2 * n_vocab.div_ceil(2) + 4
 }
 
-/// Encode one logits row as llama-perplexity's base file does (`log_softmax(..., uint16_t*)`)
+/// Encode one logits row as the reference perplexity tool's base file does (`log_softmax(..., uint16_t*)`)
 /// into `out` (`row_words(n_vocab)` words) and return the NLL of `tok` it computes on the
 /// way (float arithmetic, as that mode reports its PPL).
 pub fn encode_row(row: &[f32], tok: usize, out: &mut [u16]) -> f64 {
@@ -350,7 +350,7 @@ pub struct KldSummary {
 }
 
 impl KldSummary {
-    /// The final report in llama-perplexity's layout and number formats.
+    /// The final report in the reference perplexity tool's layout and number formats.
     pub fn report(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::new();
@@ -495,8 +495,8 @@ impl Ppl {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// llama-perplexity's base file: u16-coded log-probs.
-    Llama,
+    /// The reference perplexity tool's base file: u16-coded log-probs.
+    Coded,
     /// ours: raw f32 logits.
     Rx,
 }
@@ -534,7 +534,7 @@ impl Header {
         let n = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit the header"));
         let mut b = Vec::with_capacity(20 + 4 * self.tokens.len());
         b.extend_from_slice(match self.format {
-            Format::Llama => LLAMA_MAGIC,
+            Format::Coded => CODED_MAGIC,
             Format::Rx => RX_MAGIC,
         });
         for v in [self.n_ctx, self.n_vocab, self.n_chunk] {
@@ -550,7 +550,7 @@ impl Header {
         let mut b = [0u8; 20];
         r.read_exact(&mut b).map_err(|e| format!("reading the header: {e}"))?;
         let format = match &b[..8] {
-            m if m == LLAMA_MAGIC => Format::Llama,
+            m if m == CODED_MAGIC => Format::Coded,
             m if m == RX_MAGIC => Format::Rx,
             _ => return Err("not a logits file (magic is neither _logits_ nor RXLOGIT1)".into()),
         };
@@ -572,7 +572,7 @@ impl Header {
     pub fn read_rows(&self, r: &mut impl Read) -> Result<Rows, String> {
         let scored = self.chunks().scored();
         match self.format {
-            Format::Llama => {
+            Format::Coded => {
                 let mut b = vec![0u8; 2 * scored * row_words(self.n_vocab)];
                 r.read_exact(&mut b).map_err(|e| format!("reading log-probs: {e}"))?;
                 Ok(Rows::Coded(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect()))

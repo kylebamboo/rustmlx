@@ -6,12 +6,16 @@ use super::pda::{ByteSet, MAX_ACTIVE_STACKS, PdaOp};
 use super::vocab_trie::utf8_next_state;
 use crate::{Error, Result};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 pub(super) const DEAD_STATE: u32 = 0;
 pub(super) const ACCEPT_ONLY_STATE: u32 = 1;
 pub(super) const UNCOMPUTED: u32 = u32::MAX;
 const ACCEPTED_TERM: u32 = u32::MAX;
+/// Upper bound on a stored [`DfaState::run`]; longer vocab pieces simply descend the trie.
+pub(super) const RUN_CAP: u16 = 256;
+/// [`DfaState::run`] before [`PdaDfaCache::ensure_run`] has computed it.
+pub(super) const RUN_UNKNOWN: u16 = u16::MAX;
 
 #[inline]
 const fn pack_config(term_id: u32, stack_id: u32) -> u64 {
@@ -45,6 +49,19 @@ pub(super) struct DfaState {
     pub(super) union_bytes: ByteSet,
     pub(super) self_loop_bytes: ByteSet,
     pub(super) utf8_loop: Option<(u8, ByteSet)>,
+    /// Largest byte class sharing one successor `uni_next` (set once `row_ready`).
+    pub(super) uni_bytes: ByteSet,
+    pub(super) uni_next: u32,
+    /// Lower bound on how many bytes from `uni_bytes` are live from here: every string over
+    /// `uni_bytes` of length `<= run` stays non-dead. Bounded strings (`maxLength`) count on the
+    /// PDA stack, so each position is a distinct state with no self-loop; `run` lets the trie walk
+    /// still bulk-accept whole subtrees there. `RUN_UNKNOWN` until [`PdaDfaCache::ensure_run`].
+    pub(super) run: u16,
+    /// `run` is final (the chain really ends or loops), not truncated at `RUN_CAP`.
+    pub(super) run_exact: bool,
+    /// Every valid multi-byte UTF-8 character read from here stays live and lands on a
+    /// config-superset of `uni_next`, so `run` counts characters, not bytes (set by `ensure_run`).
+    pub(super) utf8_uni: bool,
     pub(super) trans: [u32; 256],
 }
 
@@ -56,7 +73,6 @@ pub(super) struct PdaDfaCache {
     work: Vec<(u32, u32)>,
     parked: Vec<u64>,
     visited: StampU64Set,
-    pub(super) dfs_stack: Vec<(u32, u32)>,
 }
 
 pub(super) struct CompiledGrammar {
@@ -68,7 +84,9 @@ pub(super) struct CompiledGrammar {
     pub(super) eps_has_end: Vec<bool>,
     pub(super) init_state_id: u32,
     pub(super) init_accepting: bool,
-    pub(super) cache: Mutex<PdaDfaCache>,
+    /// Lazily grown subset-DFA. Walks read it under a shared lock and take the write lock only to
+    /// add missing rows, so slots sharing one grammar mask tokens in parallel.
+    pub(super) cache: RwLock<PdaDfaCache>,
 }
 
 impl CompiledGrammar {
@@ -224,10 +242,10 @@ impl CompiledGrammar {
             eps_has_end,
             init_state_id: DEAD_STATE,
             init_accepting: false,
-            cache: Mutex::new(PdaDfaCache::new()),
+            cache: RwLock::new(PdaDfaCache::new()),
         };
         let (init_id, init_acc) = {
-            let mut c = cg.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut c = cg.cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             let sid = c.expand_seeds(&cg, &[(root_entry, 0)])?;
             if sid == DEAD_STATE {
                 return Err(Error::InvalidArgument(
@@ -262,6 +280,11 @@ impl PdaDfaCache {
             union_bytes: ByteSet::EMPTY,
             self_loop_bytes: ByteSet::EMPTY,
             utf8_loop: None,
+            uni_bytes: ByteSet::EMPTY,
+            uni_next: DEAD_STATE,
+            run: 0,
+            run_exact: true,
+            utf8_uni: false,
             trans: [DEAD_STATE; 256],
         };
         let acc_cfg = pack_config(ACCEPTED_TERM, 0);
@@ -275,6 +298,11 @@ impl PdaDfaCache {
             union_bytes: ByteSet::EMPTY,
             self_loop_bytes: ByteSet::EMPTY,
             utf8_loop: None,
+            uni_bytes: ByteSet::EMPTY,
+            uni_next: DEAD_STATE,
+            run: 0,
+            run_exact: true,
+            utf8_uni: false,
             trans: [DEAD_STATE; 256],
         };
         let mut state_map = HashMap::new();
@@ -287,7 +315,6 @@ impl PdaDfaCache {
             work: Vec::with_capacity(64),
             parked: Vec::with_capacity(64),
             visited: StampU64Set::new(1024),
-            dfs_stack: Vec::with_capacity(256),
         }
     }
 
@@ -298,7 +325,7 @@ impl PdaDfaCache {
         &self.all_configs[s..s + (st.cfg_len as usize)]
     }
 
-    fn is_subset_state(&self, sub_sid: u32, sup_sid: u32) -> bool {
+    pub(super) fn is_subset_state(&self, sub_sid: u32, sup_sid: u32) -> bool {
         if sub_sid == sup_sid {
             return true;
         }
@@ -412,6 +439,11 @@ impl PdaDfaCache {
             union_bytes,
             self_loop_bytes: ByteSet::EMPTY,
             utf8_loop: None,
+            uni_bytes: ByteSet::EMPTY,
+            uni_next: DEAD_STATE,
+            run: if has_terms { RUN_UNKNOWN } else { 0 },
+            run_exact: !has_terms,
+            utf8_uni: false,
             trans: if has_terms {
                 [UNCOMPUTED; 256]
             } else {
@@ -440,8 +472,8 @@ impl PdaDfaCache {
         let st = &self.states[sid as usize];
         let s = st.cfg_start as usize;
         let e = s + (st.cfg_len as usize);
-        for idx in s..e {
-            let (term_id, stack_id) = unpack_config(self.all_configs[idx]);
+        for &cfg_word in &self.all_configs[s..e] {
+            let (term_id, stack_id) = unpack_config(cfg_word);
             if term_id != ACCEPTED_TERM {
                 let term = cg.terms[term_id as usize];
                 if term.set.contains(byte) {
@@ -466,7 +498,7 @@ impl PdaDfaCache {
         Ok(())
     }
 
-    fn build_full_row_no_utf8(&mut self, cg: &CompiledGrammar, sid: u32) -> Result<()> {
+    pub(super) fn build_full_row_no_utf8(&mut self, cg: &CompiledGrammar, sid: u32) -> Result<()> {
         if self.states[sid as usize].row_ready {
             return Ok(());
         }
@@ -476,8 +508,8 @@ impl PdaDfaCache {
 
         // Collect `(next_pc, stack_id, set)` for non-accepting configs (`<= MAX_ACTIVE_STACKS = 512`).
         let mut active_terms: Vec<(u32, u32, ByteSet)> = Vec::with_capacity(cfg_len);
-        for idx in cfg_start..cfg_start + cfg_len {
-            let (term_id, stack_id) = unpack_config(self.all_configs[idx]);
+        for &cfg_word in &self.all_configs[cfg_start..cfg_start + cfg_len] {
+            let (term_id, stack_id) = unpack_config(cfg_word);
             if term_id != ACCEPTED_TERM {
                 let t = cg.terms[term_id as usize];
                 active_terms.push((t.next_pc, stack_id, t.set));
@@ -488,8 +520,8 @@ impl PdaDfaCache {
         let mut mask_cache: HashMap<[u64; 8], u32> = HashMap::new();
         let mut seeds: Vec<(u32, u32)> = Vec::with_capacity(active_terms.len());
 
-        for word_idx in 0..4usize {
-            let mut bits = union.0[word_idx];
+        for (word_idx, &word) in union.0[..4].iter().enumerate() {
+            let mut bits = word;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -533,9 +565,12 @@ impl PdaDfaCache {
                 self_loop.insert(b);
             }
         }
+        let (uni_next, uni_bytes) = super::run::largest_class(&row);
         let st = &mut self.states[sid as usize];
         st.trans = row;
         st.self_loop_bytes = self_loop;
+        st.uni_next = uni_next;
+        st.uni_bytes = uni_bytes;
         st.row_ready = true;
         Ok(())
     }

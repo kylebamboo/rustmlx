@@ -1,0 +1,1698 @@
+{
+"plain": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hello<|end|><|start|>assistant"
+},
+"plain_nogen": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hello"
+},
+{
+"role": "assistant",
+"content": "Hi there",
+"thinking": "t"
+}
+],
+"add_generation_prompt": false
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hello<|end|><|start|>assistant<|channel|>analysis<|message|>t<|end|><|start|>assistant<|channel|>final<|message|>Hi there<|return|>"
+},
+"sys": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "system",
+"content": "Be brief and use <|x|>."
+},
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "low"
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: low\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\nBe brief and use <|x|>.\n\n<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"dev_high": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "developer",
+"content": "Rules\nline2"
+},
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "high"
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: high\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\nRules\nline2\n\n<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"medium": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "medium"
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"identity": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"model_identity": "You are Bob."
+},
+"out": "<|start|>system<|message|>You are Bob.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"builtin_both": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"builtin_tools": [
+"browser",
+"python"
+]
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Tools\n\n## browser\n\n// Tool for browsing.\n// The `cursor` appears in brackets before each browsing display: `[{cursor}]`.\n// Cite information from the tool using the following format:\n// `【{cursor}†L{line_start}(-L{line_end})?】`, for example: `【6†L9-L11】` or `【8†L3】`.\n// Do not quote more than 10 words directly from the tool output.\n// sources=web (default: web)\nnamespace browser {\n\n// Searches for information related to `query` and displays `topn` results.\ntype search = (_: {\nquery: string,\ntopn?: number, // default: 10\nsource?: string,\n}) => any;\n\n// Opens the link `id` from the page indicated by `cursor` starting at line number `loc`, showing `num_lines` lines.\n// Valid link ids are displayed with the formatting: `【{id}†.*】`.\n// If `cursor` is not provided, the most recent page is implied.\n// If `id` is a string, it is treated as a fully qualified URL associated with `source`.\n// If `loc` is not provided, the viewport will be positioned at the beginning of the document or centered on the most relevant passage, if available.\n// Use this function without `id` to scroll to a new location of an opened page.\ntype open = (_: {\nid?: number | string, // default: -1\ncursor?: number, // default: -1\nloc?: number, // default: -1\nnum_lines?: number, // default: -1\nview_source?: boolean, // default: false\nsource?: string,\n}) => any;\n\n// Finds exact matches of `pattern` in the current page, or the page given by `cursor`.\ntype find = (_: {\npattern: string,\ncursor?: number, // default: -1\n}) => any;\n\n} // namespace browser\n\n## python\n\nUse this tool to execute Python code in your chain of thought. The code will not be shown to the user. This tool should be used for internal reasoning, but not for code that is intended to be visible to the user (e.g. when creating plots, tables, or files).\n\nWhen you send a message containing Python code to python, it will be executed in a stateful Jupyter notebook environment. python will respond with the output of the execution or time out after 120.0 seconds. The drive at '/mnt/data' can be used to save and persist user files. Internet access for this session is UNKNOWN. Depends on the cluster.\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"builtin_py": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"builtin_tools": [
+"python"
+]
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Tools\n\n## python\n\nUse this tool to execute Python code in your chain of thought. The code will not be shown to the user. This tool should be used for internal reasoning, but not for code that is intended to be visible to the user (e.g. when creating plots, tables, or files).\n\nWhen you send a message containing Python code to python, it will be executed in a stateful Jupyter notebook environment. python will respond with the output of the execution or time out after 120.0 seconds. The drive at '/mnt/data' can be used to save and persist user files. Internet access for this session is UNKNOWN. Depends on the cluster.\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"builtin_br": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "system",
+"content": "sys"
+},
+{
+"role": "user",
+"content": "Hi"
+}
+],
+"add_generation_prompt": true,
+"builtin_tools": [
+"browser"
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+]
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Tools\n\n## browser\n\n// Tool for browsing.\n// The `cursor` appears in brackets before each browsing display: `[{cursor}]`.\n// Cite information from the tool using the following format:\n// `【{cursor}†L{line_start}(-L{line_end})?】`, for example: `【6†L9-L11】` or `【8†L3】`.\n// Do not quote more than 10 words directly from the tool output.\n// sources=web (default: web)\nnamespace browser {\n\n// Searches for information related to `query` and displays `topn` results.\ntype search = (_: {\nquery: string,\ntopn?: number, // default: 10\nsource?: string,\n}) => any;\n\n// Opens the link `id` from the page indicated by `cursor` starting at line number `loc`, showing `num_lines` lines.\n// Valid link ids are displayed with the formatting: `【{id}†.*】`.\n// If `cursor` is not provided, the most recent page is implied.\n// If `id` is a string, it is treated as a fully qualified URL associated with `source`.\n// If `loc` is not provided, the viewport will be positioned at the beginning of the document or centered on the most relevant passage, if available.\n// Use this function without `id` to scroll to a new location of an opened page.\ntype open = (_: {\nid?: number | string, // default: -1\ncursor?: number, // default: -1\nloc?: number, // default: -1\nnum_lines?: number, // default: -1\nview_source?: boolean, // default: false\nsource?: string,\n}) => any;\n\n// Finds exact matches of `pattern` in the current page, or the page given by `cursor`.\ntype find = (_: {\npattern: string,\ncursor?: number, // default: -1\n}) => any;\n\n} // namespace browser\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Instructions\n\nsys\n\n# Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant"
+},
+"tools": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Weather in Paris?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true,
+"reasoning_effort": "high"
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: high\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>Weather in Paris?<|end|><|start|>assistant"
+},
+"tools_dev": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "developer",
+"content": "Be good"
+},
+{
+"role": "user",
+"content": "Weather in Paris?"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Instructions\n\nBe good\n\n# Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|message|>Weather in Paris?<|end|><|start|>assistant"
+},
+"hist_call": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Weather in Paris?"
+},
+{
+"role": "assistant",
+"content": "",
+"thinking": "I should call it",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris",
+"n": 3,
+"ok": true,
+"x": null,
+"l": [
+1,
+"a"
+],
+"d": {
+"k": "v"
+},
+"u": "é<|x|>\n"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "sunny"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>Weather in Paris?<|end|><|start|>assistant<|channel|>analysis<|message|>I should call it<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Paris\", \"n\": 3, \"ok\": true, \"x\": null, \"l\": [1, \"a\"], \"d\": {\"k\": \"v\"}, \"u\": \"é<|x|>\\n\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"sunny\"<|end|><|start|>assistant"
+},
+"hist_final": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "Weather?"
+},
+{
+"role": "assistant",
+"content": "",
+"thinking": "call",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "{\"t\": 20, \"s\": \"é\"}"
+},
+{
+"role": "assistant",
+"content": "It is sunny.",
+"thinking": "done"
+},
+{
+"role": "user",
+"content": "Thanks"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>Weather?<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Paris\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"{\\\"t\\\": 20, \\\"s\\\": \\\"é\\\"}\"<|end|><|start|>assistant<|channel|>final<|message|>It is sunny.<|end|><|start|>user<|message|>Thanks<|end|><|start|>assistant"
+},
+"hist_content_call": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "W?"
+},
+{
+"role": "assistant",
+"content": "Let me check.",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "ok"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>W?<|end|><|start|>assistant<|channel|>analysis<|message|>Let me check.<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Paris\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"ok\"<|end|><|start|>assistant"
+},
+"hist_content_call_final": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "W?"
+},
+{
+"role": "assistant",
+"content": "Let me check.",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "Paris"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "ok"
+},
+{
+"role": "assistant",
+"content": "Final"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>W?<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Paris\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"ok\"<|end|><|start|>assistant<|channel|>final<|message|>Final<|end|><|start|>assistant"
+},
+"hist_call_noarg": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "noop",
+"arguments": {}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": ""
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|><|start|>assistant to=functions.noop<|channel|>commentary json<|message|>{}<|call|><|start|>functions.noop to=assistant<|channel|>commentary<|message|>\"\"<|end|><|start|>assistant"
+},
+"two_calls": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+},
+{
+"role": "assistant",
+"content": "",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "noop",
+"arguments": {}
+}
+},
+{
+"id": "c2",
+"type": "function",
+"function": {
+"name": "get_weather",
+"arguments": {
+"city": "A"
+}
+}
+}
+]
+},
+{
+"role": "tool",
+"tool_call_id": "c1",
+"content": "1"
+},
+{
+"role": "tool",
+"tool_call_id": "c2",
+"content": "2"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|><|start|>assistant to=functions.noop<|channel|>commentary json<|message|>{}<|call|><|start|>functions.noop to=assistant<|channel|>commentary<|message|>\"1\"<|end|><|start|>functions.noop to=assistant<|channel|>commentary<|message|>\"2\"<|end|><|start|>assistant"
+},
+"last_assistant": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "answer",
+"thinking": "why"
+}
+],
+"add_generation_prompt": false
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>a<|end|><|start|>assistant<|channel|>analysis<|message|>why<|end|><|start|>assistant<|channel|>final<|message|>answer<|return|>"
+},
+"last_assistant_nothink": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "answer"
+}
+],
+"add_generation_prompt": false
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>a<|end|><|start|>assistant<|channel|>final<|message|>answer<|return|>"
+},
+"thinking_old": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "one",
+"thinking": "t1"
+},
+{
+"role": "user",
+"content": "b"
+},
+{
+"role": "assistant",
+"content": "two",
+"thinking": "t2"
+},
+{
+"role": "user",
+"content": "c"
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>a<|end|><|start|>assistant<|channel|>final<|message|>one<|end|><|start|>user<|message|>b<|end|><|start|>assistant<|channel|>final<|message|>two<|end|><|start|>user<|message|>c<|end|><|start|>assistant"
+},
+"err_tool": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "tool",
+"content": "x"
+}
+],
+"add_generation_prompt": true
+},
+"error": "Message has tool role, but there was no previous assistant m"
+},
+"err_both": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "c",
+"thinking": "t",
+"tool_calls": [
+{
+"id": "c1",
+"type": "function",
+"function": {
+"name": "noop",
+"arguments": {}
+}
+}
+]
+}
+],
+"add_generation_prompt": true
+},
+"error": "Cannot pass both content and thinking in an assistant messag"
+},
+"err_chan": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "a"
+},
+{
+"role": "assistant",
+"content": "<|channel|>analysis<|message|>x"
+}
+],
+"add_generation_prompt": true
+},
+"error": "You have passed a message containing <|channel|> tags in the"
+},
+"uni": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "system",
+"content": "é日本語🙂"
+},
+{
+"role": "user",
+"content": "emoji 🙂 <|start|>"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "f",
+"description": "Ünï \"q\"\n2",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"type": "string",
+"description": "x \"y\""
+}
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Instructions\n\né日本語🙂\n\n# Tools\n\n## functions\n\nnamespace functions {\n\n// Ünï \"q\"\n2\ntype f = (_: {\n// x \"y\"\na?: string,\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|message|>emoji 🙂 <|start|><|end|><|start|>assistant"
+},
+"enum_nostring": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "f",
+"description": "d",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"type": "string",
+"enum": [
+"x",
+"y"
+],
+"default": "x"
+},
+"b": {
+"type": "number",
+"default": 1.5
+},
+"c": {
+"type": "array",
+"items": {
+"type": "object"
+}
+},
+"d": {
+"type": [
+"string",
+"null"
+]
+},
+"e": {
+"type": "object"
+},
+"g": {
+"type": "array"
+}
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// d\ntype f = (_: {\na?: \"x\" | \"y\", // default: x,\nb?: number, // default: 1.5,\nc?: object[],\nd?: string | null,\ne?: object,\ng?: any[],\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|><|start|>assistant"
+},
+"oneof_obj": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "f",
+"description": "d",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"oneOf": [
+{
+"type": "object"
+},
+{
+"type": "string",
+"description": "s",
+"default": "q"
+}
+]
+},
+"b": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "integer",
+"description": "i"
+}
+]
+}
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// d\ntype f = (_: {\na?: object | \nstring// s                    // default: \"q\",\nb?: string | \nnumber// i,\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|><|start|>assistant"
+},
+"long_arr": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "f",
+"description": "d",
+"parameters": {
+"type": "object",
+"properties": {
+"a": {
+"type": "array",
+"items": {
+"type": "object",
+"properties": {
+"aaaaaaaaaaaaaaaaaaaa": {
+"type": "string"
+},
+"bbbbbbbbbbbbbbbbbbbb": {
+"type": "string"
+},
+"cccccccccccccccc": {
+"type": "string"
+}
+}
+}
+}
+}
+}
+}
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// d\ntype f = (_: {\na?: any[],\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|><|start|>assistant"
+},
+"nogen_tools": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+}
+],
+"tools": [
+{
+"type": "function",
+"function": {
+"name": "get_weather",
+"description": "Get the weather for a city",
+"parameters": {
+"type": "object",
+"properties": {
+"city": {
+"type": "string",
+"description": "City name"
+},
+"unit": {
+"type": "string",
+"enum": [
+"c",
+"f"
+],
+"default": "c"
+},
+"days": {
+"type": "integer",
+"default": 3
+},
+"tags": {
+"type": "array",
+"items": {
+"type": "string"
+}
+},
+"opts": {
+"type": "object",
+"properties": {
+"a": {
+"type": "number"
+},
+"b": {
+"type": "boolean"
+}
+},
+"required": [
+"a"
+]
+},
+"any": {
+"oneOf": [
+{
+"type": "string"
+},
+{
+"type": "number"
+}
+]
+},
+"nested": {
+"type": "array",
+"items": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"nul": {
+"type": "string",
+"nullable": true
+}
+},
+"required": [
+"city"
+]
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "noop",
+"description": "Does nothing",
+"parameters": {
+"type": "object",
+"properties": {}
+}
+}
+},
+{
+"type": "function",
+"function": {
+"name": "nodesc",
+"description": "No params"
+}
+}
+],
+"add_generation_prompt": false
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.\nCalls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n// Get the weather for a city\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"c\" | \"f\", // default: c,\ndays?: number, // default: 3,\ntags?: string[],\nopts?: {\na: \n                number, b?: \n                boolean},\nany?: string | \nnumber,\nnested?: number[][],\nnul?: string | null,\n}) => any;\n\n// Does nothing\ntype noop = () => any;\n\n// No params\ntype nodesc = () => any;\n\n} // namespace functions<|end|><|start|>user<|message|>x<|end|>"
+},
+"empty_tools": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "user",
+"content": "x"
+}
+],
+"tools": [],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>x<|end|><|start|>assistant"
+},
+"sys_only": {
+"ctx": {
+"bos_token": "<|startoftext|>",
+"messages": [
+{
+"role": "system",
+"content": "only sys"
+}
+],
+"add_generation_prompt": true
+},
+"out": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: {DATE}\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\nonly sys\n\n<|end|><|start|>assistant"
+}
+}

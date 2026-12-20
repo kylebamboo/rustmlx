@@ -5,7 +5,7 @@ dispatch, fusion invariance, and [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_L
 design plan: [PLAN_STEER.md](PLAN_STEER.md).
 
 Two parts: (1) offline **host `f64` Procrustes fit (`reference::procrustes`)** in pure-Rust IEEE-754
-`f64` with pinned index order (**T0 cross-machine bit-identity**); (2) **runtime inference
+`f64` with pinned index order (**T0 across machines**, [FP_CONTRACT.md](FP_CONTRACT.md#tiers)); (2) **runtime inference
 (`rustmlx::steer`)** using only existing contracted `Array` ops (`astype`, `sub`, `add`, `mul`,
 `matmul`, `try_slice`, `try_write_slice` / `try_concatenate`) with **zero new Metal kernels** and
 **zero new `Prim` variants** (**T2 GPU == CPU** and autodiff by construction).
@@ -239,6 +239,14 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
 `SteerOp::BlendTarget { target, alpha }` replaces them with `inject(x_pos, target, alpha)` (where
 `target` was pre-mapped via `map.apply`).
 
+`SteerOp` has four more variants, specified in [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md):
+`ProjectOut { dir, alpha }`, `ProjectOutSubspace { basis, alpha }`, `AddDirection { dir, alpha }`
+(built with `ResidualSteer::project_out` / `project_out_subspace` / `add_direction`, which also
+validate `dir` / `basis` on the host), and `Multi(hooks)` (`ResidualSteer::multi`), which applies
+several non-nested hooks, each at its own layer, in slice order. `rustmlx steer` itself only uses
+`BlendTarget` at one layer; `rustmlx abliterate --mode steer` builds directional hooks, wrapped in
+`Multi` when it targets several layers (as the default `--target broadcast` does).
+
 ### Position targeting, batch restriction, and eager validation
 
 - **Upfront check before block 0 (`steer::check`):** whenever `self.steer.is_some()`, every
@@ -246,8 +254,11 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
   `hidden_states_at`, `hidden_states_batch`) runs `steer::check(&self.steer, num_layers, batch)`
   upfront before block 0, validating `ResidualSteer::validate()`, `batch == 1` (rejecting
   `batch != 1` with `Error::Unsupported` so padded batched training rows are never silently
-  corrupted), and `steer.layer < num_layers` (rejecting out-of-range layers with
-  `Error::InvalidArgument`, never silently no-oping).
+  corrupted), and `steer.layer < num_layers` (for `Multi`, every inner hook's layer; rejecting
+  out-of-range layers with `Error::InvalidArgument`, never silently no-oping).
+- **Architectures.** The hook runs in the dense / hybrid, Llama 4, Muse, Gemma 4, gpt-oss and
+  DeepSeek2-family forwards; Qwen4, Inkling 2 and GLM-5 forwards refuse an attached `steer`. Per-architecture
+  table (taps, LoRA export, excision): [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md#architecture-support).
 - **Block hook & standalone wrapper (`B == 1`):** `LlamaModel` calls the 5-argument hook
   `steer::hook(&self.steer, i, x, offset, abs_end)`, which dispatches to
   `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (while standalone

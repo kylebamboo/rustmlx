@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Record the name / model-card metadata `convert_hf_to_gguf.py` writes (dev-only oracle).
+"""Record the name / model-card metadata the reference converter writes (dev-only oracle).
 
 For each case (a directory name, an optional `_name_or_path` in config.json, an optional
-README.md, the parameter count and an optional --model-name), runs llama.cpp gguf-py's
+README.md, the parameter count and an optional --model-name), runs the GGUF reference's gguf-py
 `Metadata.load` and the fallbacks of `ModelBase.prepare_metadata` (conversion/base.py), then
 `set_gguf_meta_model` on a real `GGUFWriter`, and records the keys it receives in order. Also
 records how PyYAML's `safe_load` types a corpus of scalars. The Rust side
 (`hf_to_gguf::metadata` tests) must produce the same keys, or refuse the cases marked
 `refuse` (outside its YAML subset).
 
-Usage (needs PyYAML and numpy; gguf-py from a llama.cpp checkout at 1579b02):
+Usage (needs PyYAML and numpy; gguf-py from a GGUF reference checkout at 1579b02):
   python3 -m venv /tmp/v && /tmp/v/bin/pip install pyyaml numpy
-  PYTHONPATH=<llama.cpp>/gguf-py /tmp/v/bin/python scripts/gen_hf_metadata_fixtures.py crates/rustmlx/tests/fixtures
+  PYTHONPATH=<reference checkout>/gguf-py /tmp/v/bin/python scripts/gen_hf_metadata_fixtures.py crates/rustmlx/tests/fixtures
 """
 import json, os, sys, tempfile
 from pathlib import Path

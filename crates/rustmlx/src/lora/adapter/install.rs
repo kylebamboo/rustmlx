@@ -24,7 +24,12 @@ impl LoraAdapter {
     pub fn install_into(mut self, model: &mut LlamaModel) -> Result<()> {
         let (ws, rebound_dora) = self.prepare_install(model)?;
         let prev = Self::detach_from(model)?;
-        if let Err(e) = self.commit_install(model, ws, rebound_dora) {
+        model.install_in_progress = true;
+        let committed = self.commit_install(model, ws, rebound_dora);
+        if committed.is_err() {
+            model.install_in_progress = false; // returned normally: the error path below reinstalls
+        }
+        if let Err(e) = committed {
             if let Some(old) = prev
                 && let Err(e2) = old.install_into(model)
             {
@@ -33,6 +38,7 @@ impl LoraAdapter {
             return Err(e);
         }
         model.adapter = Some(self);
+        model.install_in_progress = false;
         Ok(())
     }
 
@@ -187,6 +193,7 @@ impl LoraAdapter {
     }
 
     pub(in crate::lora) fn check_lora_layers(&self, model: &LlamaModel) -> Result<()> {
+        model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
         }

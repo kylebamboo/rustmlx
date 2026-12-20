@@ -132,7 +132,8 @@ fn attend_disjoint_chunks(
         let use_t1 = fast_attn
             && q_sub.device() == crate::Device::Gpu
             && matches!(d, 64 | 128 | 256 | 512)
-            && (q_sub.shape()[2] >= 16 || (q_sub.shape()[2] <= 4 && ku.shape()[2] >= 256));
+            && (crate::eval::params::use_t1_flash_prefill(q_sub.shape()[2])
+                || crate::eval::params::use_t1_flash_decode(q_sub.shape()[2], ku.shape()[2], false));
         let part = if use_t1 {
             Array::try_fast_flash_attention(&q_sub, &ku, &vu, scale, mask)?
         } else {
@@ -160,8 +161,10 @@ pub(crate) fn forward_hidden(
     Ok(forward_hidden_tapped(model, l4, tokens, b, cache, rope_len, None)?.0)
 }
 
-/// Llama 4 decoder hidden forward with optional `(stop_at, tap_mask)` residual tapping for
-/// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`].
+/// Llama 4 decoder hidden forward with optional `(stop_at, tap_mask, pre_mlp)` tapping for
+/// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`] (post-block residual), or,
+/// with `pre_mlp`, the MoE routing probes' pre-MLP normed state `post_attn_norm(x_mid)` (the
+/// forward then stops after block `stop_at`'s capture).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_hidden_tapped(
     model: &LlamaModel,
@@ -170,7 +173,7 @@ pub(crate) fn forward_hidden_tapped(
     b: usize,
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
-    tap: Option<(usize, &[bool])>,
+    tap: Option<(usize, &[bool], bool)>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     if l4.config.attn_chunk_size > 0 {
         if model.attn_impl == AttnImpl::Flash {
@@ -185,7 +188,8 @@ pub(crate) fn forward_hidden_tapped(
     let c = &model.config;
     let t = tokens.len() / b;
     let n = model.layers.len();
-    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _)| s);
+    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _, _)| s);
+    let pre_mlp = tap.is_some_and(|(_, _, p)| p);
     let offset = cache.as_deref().map_or(0, KvCache::len);
     let need = offset + t;
     let dev = model.device;
@@ -212,7 +216,8 @@ pub(crate) fn forward_hidden_tapped(
     let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
 
     for (i, layer) in model.layers.iter().enumerate().take(stop_at + 1) {
-        let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
         use crate::lora::Module as M;
         let Mixer::Attention(a) = &layer.mixer else {
             return Err(Error::Internal("Llama 4 layer has non-attention mixer".into()));
@@ -254,7 +259,7 @@ pub(crate) fn forward_hidden_tapped(
                     if ca.poisoned {
                         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
                     }
-                    let target = ca.config().rows_at(need);
+                    let target = ca.rows_at(need);
                     let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                     let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
@@ -277,10 +282,21 @@ pub(crate) fn forward_hidden_tapped(
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
         let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
         x = add(&x, &yo)?;
-        let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
+        let hm = layer.post_attn_norm.forward(&x)?;
+        if pre_mlp {
+            if let Some((_, mask, _)) = tap
+                && mask[i]
+            {
+                captured[i] = Some(hm.try_reshape(&[b * t, c.hidden_size])?);
+            }
+            if i == stop_at {
+                break;
+            }
+        }
+        let yd = crate::lora::feed_forward(model, i, layer, &hm)?;
         x = add(&x, &yd)?;
         x = steer::hook(&model.steer, i, x, offset, end as usize)?;
-        if let Some((_, mask)) = tap
+        if let Some((_, mask, false)) = tap
             && mask[i]
         {
             captured[i] = Some(x.try_reshape(&[b * t, c.hidden_size])?);

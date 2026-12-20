@@ -2,7 +2,7 @@
 #ifndef RX_T1_GGUF_IQ2S_H
 #define RX_T1_GGUF_IQ2S_H
 
-// llama.cpp iq2s_grid[1024]: 8 x uint8 magnitudes {8, 25, 43} per ulong
+// GGUF reference iq2s_grid[1024]: 8 x uint8 magnitudes {8, 25, 43} per ulong
 constant ulong T1_IQ2S_GRID[1024] = {
     0x0808080808080808ul, 0x080808080808082bul, 0x0808080808081919ul, 0x0808080808082b08ul,
     0x0808080808082b2bul, 0x0808080808190819ul, 0x0808080808191908ul, 0x080808080819192bul,

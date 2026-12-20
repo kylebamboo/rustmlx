@@ -74,7 +74,7 @@ chain with f32 weights.
   exactly; for bf16/f16 it uses the weights rounded to T (as before), not the f32 values of rule 1.
 - **Accuracy.** Rule 1 removes one rounding per weight; rule 2 shortens the error-accumulating chain from
   K to S terms plus a fold of ceil(K/S) terms. Measured against f64 on real Qwen3-VL-4B 4-bit layers
-  (`examples/qmm_quality`; docs/ROADMAP.md, "Performance analysis", split-K round): the f32 accumulator's
+  (`examples/qmm_quality`; docs/PERFORMANCE.md, "Performance analysis", split-K round): the f32 accumulator's
   mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
   1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
 - Evidence: `rustmlx/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
@@ -168,6 +168,16 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     6-bit scale of sub-block b is `ls = ((scales_l[b / 2] >> 4(b mod 2)) & 0xF) | (((scales_h >> 2b) & 3) << 4)`.
     IQ4_NL and IQ4_XS map a nibble n through `kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22,
     -10, 1, 13, 25, 38, 53, 69, 89, 113}`.
+  - **MXFP4** (ggml_type 39, OCP MX): QK = 32, 17 bytes: `e` (E8M0), `qs[16]` (E2M1 nibbles, Q4_0 order).
+    Planes: `qs` as Q4_0, meta 16-bit holding `e`. A nibble n maps through `kvalues_mxfp4[16] = {0, 1, 2, 3, 4,
+    6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}` (E2M1 doubled; -0 reads +0) and the scale is
+    `GGML_E8M0_TO_FP32_HALF(e)` = 2^(e - 128) (f32 bits `(e - 1) << 23`, subnormal `0x00200000 << e` for e < 2;
+    e = 0xff is 2^127, not NaN).
+  - **IQ1_S** (19, 50 B: `d`, `qs[32]`, `qh[8]` u16), **IQ1_M** (29, 56 B: `qs[32]`, `qh[16]`, `scales[8]`, f16 `d`
+    in the top nibbles of the four scale u16s), **TQ1_0** (34, 54 B: `qs[48]` five base-3 digits per byte,
+    `qh[4]` four, `d`), **TQ2_0** (35, 66 B: `qs[64]` 2-bit in Q2_K order, `d`). Planes (PER 16, 16-bit `d`
+    per 256): TQ codes `c` (TQ1_0's digits `((b * 3^n mod 256) * 3) >> 8` decoded exactly at repack); IQ1
+    words `idx0 | idx1 << 11 | s << 22 | neg0 << 25 | neg1 << 26` per 16 weights (`iq1s_grid` as 2-bit codes).
 - **Dequantisation (the spec), in f32 with `reference::ops`, then one store R in the output dtype:**
   - Q8_0: `w = R(mul(f16→f32(d), i8→f32(q)))`.
   - Q4_K: `d1 = mul(f16→f32(d), u→f32(sc))`, `m1 = mul(f16→f32(dmin), u→f32(m))`,
@@ -191,6 +201,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     (llama.cpp: `db = d * (1 + 2 * sc)`, `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
     `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
+  - TQ1_0, TQ2_0: `w = R(mul(i→f32(c - 1), d))`. IQ1_S, IQ1_M: `w = R(mul(mul(d, u→f32(2s + 1)), add(g, ±0.125)))`
+    (llama.cpp: `dl * (grid[j] + delta)`); all exact. Pinned to ggml 1.3.0's `dequantize_row_*` (FNV of the bits).
+  - MXFP4: `w = R(mul(2^(e - 128), i→f32(kvalues_mxfp4[n])))` (llama.cpp: `x0*d`). The product is exact
+    except at the f32 limits: e < 2 is a subnormal scale read as zero (DAZ), e ≥ 252 can overflow to ±inf.
   - Every conversion is exact. **Every product is exact** in f32: d has ≤ 11 significant bits (subnormal f16
     widens to a normal f32 ≥ 2^-24), sc and m ≤ 6, q ≤ 8 (Q8_0) or 4 (Q4_K), so no product needs more than
     21 bits and none is tiny. Hence the only f32 rounding is Q4_K's `sub` (correctly rounded; its operands
@@ -232,13 +246,15 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
-  `d` F16 [N, K/32]. Q4_K: `qs` U32 [N, K/8] (element k in nibble k mod 8 of word k/8, the MLX order) and
-  `hdr` U32 [N, 4·K/256] (each super-block's first 16 bytes verbatim: `d | dmin << 16`, then `scales` as three
-  LE words). Same bits per weight as GGUF (8.5 and 4.5), 4-byte aligned word loads, and one nibble order for
-  every 4-bit kernel. Q6_K: `ql` U32 [N, K/8] (the low 4 bits of element k in nibble k mod 8 of word k/8, the
-  Q4_K order) and `meta` U32 [N, 21·K/256]: per super-block one word `d` (zero-extended), `scales` as four LE
-  words, then 16 `qh` words with the high 2 bits of element k at bits `2(k mod 16)` of word k/16 (the MLX
-  2-bit order). 212 bytes per 256 weights against GGUF's 210 (6.625 bpw against 6.5625).
+  `d` F16 [N, K/32]. Q4_K, Q5_K and Q6_K are
+  **interleaved** (one `u32` array per row, bound as both `qs` and `meta`: per 256-element super-block the header
+  words, then the 32 quant words: Q4_K 4 + 32 words = the file's 144 bytes, `d | dmin << 16` and `scales` as three LE
+  words; Q5_K 12 + 32 = the file's 176 bytes, those 4 words then 8 words of fifth bits, element k at bit k mod 32 of
+  word k/32; Q6_K 21 + 32 = 212 bytes against GGUF's 210, 6.625 bpw against 6.5625: `d` zero-extended, `scales` as
+  four LE words, 16 `qh` words with the high 2 bits of element k at bits `2(k mod 16)` of word k/16, the MLX 2-bit
+  order); the quant words hold the low 4 bits of element k in nibble k mod 8 of word k/8 (the MLX order). Layout,
+  consumers and measurements: [QUANT_LAYOUT.md](../QUANT_LAYOUT.md). Same bits per weight as GGUF, 4-byte aligned
+  word loads, and one nibble order for every 4-bit kernel.
   The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
   of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
   plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or

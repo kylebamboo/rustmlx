@@ -5,7 +5,7 @@
 use super::fast_attn::{T1_DECODE_SPLITK_MAX_TQ, T1_FLASH_MIN_TQ};
 use super::fast_quant::T1_GGUF_MIN_M;
 use super::params::{
-    ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_DECODE_SPLITK_MIN_TK, T1_GEMM_MIN_M,
+    ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
     T1_GEMM_MM64_MIN_M, T1_GGUF_ACT_MAX_ROWS, use_gdn_fused_decode, use_t1_flash_decode,
     use_t1_flash_prefill, use_t1_gemm, use_t1_gemm_mm64, use_t1_mla_prefill,
 };
@@ -28,12 +28,12 @@ fn gdn_fused_decode_threshold_locked_to_decode_and_mtp_verify() {
 fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
     assert_eq!(ATTN_DECODE_MAX_TQ, 4);
     assert_eq!(T1_DECODE_SPLITK_MAX_TQ, ATTN_DECODE_MAX_TQ);
-    assert_eq!(T1_DECODE_SPLITK_MIN_TK, 256);
     assert_eq!(T1_FLASH_MIN_TQ, 16);
 
     assert!(use_t1_flash_decode(1, 256, false));
     assert!(use_t1_flash_decode(4, 512, false));
-    assert!(!use_t1_flash_decode(1, 128, false));
+    assert!(use_t1_flash_decode(1, 128, false));
+    assert!(!use_t1_flash_decode(1, 0, false));
     assert!(use_t1_flash_decode(1, 64, true));
     assert!(!use_t1_flash_decode(5, 1024, false));
 

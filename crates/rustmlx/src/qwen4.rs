@@ -17,11 +17,14 @@ mod ple;
 mod qsa;
 mod qsa_attn;
 mod qsa_select;
+mod qsa_sparse;
+pub(crate) mod mm;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub use mtp::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 pub use mtp_draft::{DraftPolicy, DraftSampling, MtpRequestStats};
 pub use ple::*;
 pub use qsa::*;
+pub use qsa_sparse::*;
 pub use qsa_attn::try_fast_qsa_attention;
 pub(crate) use qsa_attn::{choose_qsa_gc, encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
 pub(crate) use qsa_select::{encode_gpu as encode_qsa_select_gpu, run_cpu as run_qsa_select_cpu};
@@ -37,6 +40,9 @@ pub struct Qwen4Config {
     pub compress_ratios: Vec<usize>,
     pub mtp_compress_ratio: Option<usize>,
     pub ple: Option<PleConfig>,
+    /// Interleaved M-RoPE sections (`rope.dimension_sections`, pairs per t / h / w / e axis); used
+    /// only to place image tokens (docs/VISION.md §5.2).
+    pub rope_sections: Option<[usize; 4]>,
 }
 
 /// Grouped per-stream RMSNorm over `[B, T, H_c, D]` with `w_norm` `[H_c, D]` in `f32`
@@ -217,6 +223,7 @@ pub(crate) fn forward_hidden(
     if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
         return Err(Error::InvalidArgument(format!("Qwen4 forward: tokens len {} must be positive and divisible by batch {b}", tokens.len())));
     }
+    let tokens_in = tokens;
     if let Some(c) = cache.as_deref() {
         if c.poisoned {
             return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
@@ -233,11 +240,26 @@ pub(crate) fn forward_hidden(
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
     let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
     let end = rope_len.unwrap_or((offset + t) as u64);
-    let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
+    // image tokens (docs/VISION.md §5.2): multi-axis positions, projector rows, placeholder ids
+    let mm_pos = mm::positions(model, cache.as_deref(), tokens)?;
+    if mm_pos.is_some() && b != 1 {
+        return Err(Error::Unsupported("image tokens in a padded multi-sequence Qwen4 forward".into()));
+    }
+    let (cos, sin) = mm::rope_for(model, mm_pos.as_deref(), off32, t, rotary, end, dev)?;
+    let _mm_pool = mm_pos.as_ref().map(|p| {
+        mm::MmPoolScope::new(Some(mm::MmPool {
+            cached: cache.as_deref().map(|ca| ca.mm_pos.clone()).unwrap_or_default(),
+            cached_len: offset,
+            new: p.clone(),
+            sections: q4.config.rope_sections.unwrap_or([0; 4]),
+        }))
+    });
+    let model_toks = mm::model_tokens(model, tokens)?;
+    let tokens: &[u32] = &model_toks;
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     let causal_mask = AttnMask::Causal { offset: off32, window: 0 };
 
-    let emb = model.embed.forward(tokens, dev)?;
+    let emb = if mm_pos.is_some() { mm::embed(model, tokens_in, dev)? } else { model.embed.forward(tokens, dev)? };
     let dt = emb.dtype();
     let hc = q4.config.hc_count;
     let mut res_hc = emb.try_reshape(&[b, t, 1, c.hidden_size])?.try_broadcast_to(&[b, t, hc, c.hidden_size])?.try_contiguous()?;
@@ -271,7 +293,8 @@ pub(crate) fn forward_hidden(
     let mut all_lin_lazy = true;
 
     for (i, (layer, ql)) in model.layers.iter().zip(&q4.layers).enumerate() {
-        let lora = |m: crate::lora::Module| model.adapter.as_ref().and_then(|ad| ad.get(i, m));
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
         use crate::lora::Module as M;
 
         if let Some(ple) = &ql.ple {
@@ -367,7 +390,7 @@ pub(crate) fn forward_hidden(
                     },
                     Some(ca) => {
                         let need = offset + t;
-                        let target = ca.config().rows_at(need);
+                        let target = ca.rows_at(need);
                         let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
                         let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                         let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
@@ -416,6 +439,9 @@ pub(crate) fn forward_hidden(
 
     let (head_out, _) = q4.head_hc.forward_with_opts(&res_hc, model.effective_matmul(), Some(&q4.unit_d), cache.is_some())?;
     if let Some(ca) = cache {
+        if let Some(p) = &mm_pos {
+            ca.mm_record(p);
+        }
         if ca.qwen4_capture_res_hc {
             ca.qwen4_last_res_hc = Some(res_hc);
         }

@@ -4,7 +4,7 @@
 
 use super::PEFT_PREFIX;
 use super::config::{canonical_path, prefixed_path};
-use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
+use crate::nn::{Linear, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 
 /// A decoder module that can be trained full-rank via `modules_to_save`.
@@ -240,32 +240,14 @@ pub(crate) fn prefixed_saved_entry(entry: &str, prefix: &str) -> String {
 /// when `modules_to_save` is empty.
 #[doc(hidden)]
 pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
+    use crate::mtp::{ffn_arrays as ffn, lin_arrays as lin, norm_arrays as push_norm, proj_arrays as proj, query_arrays as query};
     let mut v = vec![];
-    let lin = |l: &Linear, v: &mut Vec<Array>| match l {
-        Linear::Dense { w, bias } => v.extend([w.clone()].into_iter().chain(bias.clone())),
-        Linear::Quantized { wq, scales, biases, bias, .. } => v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone())),
-        Linear::Gguf { w, bias } => {
-            let (a, b) = w.planes();
-            v.extend([a.clone(), b.clone()].into_iter().chain(bias.clone()))
-        }
-    };
-    let proj = |p: &Projections, v: &mut Vec<Array>| match p {
-        Projections::Fused { layer, .. } => lin(layer, v),
-        Projections::Grouped { groups, .. } => groups.iter().for_each(|(l, _)| lin(l, v)),
-        Projections::Separate(ls) => ls.iter().for_each(|l| lin(l, v)),
-    };
     let hc = |m: &crate::qwen4::HcMixer, v: &mut Vec<Array>| {
         v.push(m.norm_w.clone());
         for l in [&m.down_inject, &m.down, &m.inject].into_iter().flatten() {
             lin(l, v);
         }
         lin(&m.up, v);
-    };
-    let push_norm = |n: &RmsNorm, v: &mut Vec<Array>| {
-        v.push(n.weight.clone());
-        if let Some(raw) = &n.zc_raw {
-            v.push(raw.clone());
-        }
     };
     lin(model.embed.linear(), &mut v);
     for b in &model.layers {
@@ -293,27 +275,30 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
         proj(p, &mut v);
         lin(o, &mut v);
         v.extend(extra);
-        match &b.mlp {
-            FeedForward::Dense(m) => {
-                proj(&m.gate_up, &mut v);
-                lin(&m.down, &mut v);
-            }
-            FeedForward::Moe(m) => {
-                lin(&m.router, &mut v);
-                for e in [&m.gate, &m.up, &m.down] {
-                    v.extend(e.arrays());
-                }
-                if let Some(sh) = &m.shared {
-                    proj(&sh.mlp.gate_up, &mut v);
-                    lin(&sh.mlp.down, &mut v);
-                    if let Some(g) = &sh.gate {
-                        lin(g, &mut v);
-                    }
-                }
-            }
-        }
+        ffn(&b.mlp, &mut v);
         push_norm(&b.input_norm, &mut v);
         push_norm(&b.post_attn_norm, &mut v);
+    }
+    if let Some(nh) = &model.nemotron_h {
+        for blk in &nh.layers {
+            push_norm(&blk.norm, &mut v);
+            match &blk.mixer {
+                crate::nemotron_h::NhMixer::Mamba(m) => {
+                    lin(&m.in_proj, &mut v);
+                    lin(&m.out_proj, &mut v);
+                    v.extend(m.small_arrays().into_iter().cloned());
+                }
+                crate::nemotron_h::NhMixer::Attention(a) => {
+                    proj(&a.qkv, &mut v);
+                    lin(&a.o, &mut v);
+                }
+                crate::nemotron_h::NhMixer::Mlp { up, down } => {
+                    lin(up, &mut v);
+                    lin(down, &mut v);
+                }
+                crate::nemotron_h::NhMixer::Moe(m) => v.extend(m.arrays()),
+            }
+        }
     }
     push_norm(&model.norm, &mut v);
     if let Some(h) = &model.lm_head {
@@ -356,25 +341,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 lin(&idx.k_proj, &mut v);
                 v.extend([idx.q_norm.clone(), idx.k_norm.clone()]);
             }
-            match &mtp.ffn {
-                FeedForward::Dense(m) => {
-                    proj(&m.gate_up, &mut v);
-                    lin(&m.down, &mut v);
-                }
-                FeedForward::Moe(m) => {
-                    lin(&m.router, &mut v);
-                    for e in [&m.gate, &m.up, &m.down] {
-                        v.extend(e.arrays());
-                    }
-                    if let Some(sh) = &m.shared {
-                        proj(&sh.mlp.gate_up, &mut v);
-                        lin(&sh.mlp.down, &mut v);
-                        if let Some(g) = &sh.gate {
-                            lin(g, &mut v);
-                        }
-                    }
-                }
-            }
+            ffn(&mtp.ffn, &mut v);
         }
     }
     if let Some(mu) = &model.muse {
@@ -388,43 +355,17 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     if let Some(ds) = &model.deepseek2 {
         for l in &ds.layers {
             push_norm(&l.input_norm, &mut v);
-            match &l.q_proj {
-                crate::deepseek2::MlaQueryProj::Direct(q) => lin(q, &mut v),
-                crate::deepseek2::MlaQueryProj::LowRank { q_a, q_a_norm, q_b } => {
-                    lin(q_a, &mut v);
-                    push_norm(q_a_norm, &mut v);
-                    lin(q_b, &mut v);
-                }
-            }
+            query(&l.q_proj, &mut v);
             lin(&l.kv_a, &mut v);
             push_norm(&l.kv_a_norm, &mut v);
             v.extend([l.w_uk.clone(), l.w_uv.clone()]);
             lin(&l.o_proj, &mut v);
             push_norm(&l.post_attn_norm, &mut v);
-            match &l.mlp {
-                FeedForward::Dense(m) => {
-                    proj(&m.gate_up, &mut v);
-                    lin(&m.down, &mut v);
-                }
-                FeedForward::Moe(m) => {
-                    lin(&m.router, &mut v);
-                    for e in [&m.gate, &m.up, &m.down] {
-                        v.extend(e.arrays());
-                    }
-                    if let Some(b) = &m.exp_probs_b {
-                        v.push(b.clone());
-                    }
-                    if let Some(sh) = &m.shared {
-                        proj(&sh.mlp.gate_up, &mut v);
-                        lin(&sh.mlp.down, &mut v);
-                        if let Some(g) = &sh.gate {
-                            lin(g, &mut v);
-                        }
-                    }
-                }
-            }
+            ffn(&l.mlp, &mut v);
         }
     }
+    v.extend(crate::mtp::glm5_trunk_arrays(model));
+    v.extend(crate::mtp::head_arrays(model));
     if let Some(g4) = &model.gemma4 {
         for gl in &g4.layers {
             v.extend([gl.post_attn_norm.weight.clone(), gl.post_ffn_norm.weight.clone()]);

@@ -23,9 +23,14 @@ const HF_DEFAULT_MAX_WINDOW_LAYERS: usize = 28;
 ///     non-null `sliding_window`; absent `max_window_layers` defaults to 28 (as HF), so layers
 ///     `max_window_layers..num_layers` slide.
 ///   - Mistral and other architectures that omit `use_sliding_window`: a non-null `sliding_window`
-///     smaller than `max_position_embeddings` (or with `max_position_embeddings` absent) is active
-///     and refused.
-pub(crate) fn check(t: &Json, num_layers: usize) -> Result<()> {
+///     smaller than `max_position_embeddings` (or with `max_position_embeddings` absent) is active.
+///     On `mistral` / `mixtral` / `phi3` (no `layer_types`) every layer slides: returned as
+///     `Some(W)`, the uniform window [`crate::nn::Config::sliding_window`] the decoder applies (key
+///     `j` visible from query `p` iff `p - j < W`, as HF's sliding-window causal mask). Other
+///     architectures: refused.
+///
+/// Returns the uniform active window, `None` when no layer slides.
+pub(crate) fn check(t: &Json, num_layers: usize) -> Result<Option<usize>> {
     match t.get("hidden_act").filter(|v| !v.is_null()) {
         None => {}
         Some(v) => match v.as_str() {
@@ -80,13 +85,13 @@ pub(crate) fn check(t: &Json, num_layers: usize) -> Result<()> {
                 None => return Err(cfg_err(format!("layer_types entry {} is not a string", entry.to_json()))),
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     let Some(sw) = sw else {
-        return Ok(());
+        return Ok(None);
     };
     if use_sw == Some(false) {
-        return Ok(());
+        return Ok(None);
     }
     match use_sw {
         Some(true) => {
@@ -100,6 +105,12 @@ pub(crate) fn check(t: &Json, num_layers: usize) -> Result<()> {
         None if !is_qwen => {
             // Mistral (and other non-Qwen configs omitting `use_sliding_window`): active when sw < max_pos.
             if max_pos.is_none_or(|mp| sw < mp) {
+                if matches!(mt, Some("mistral" | "mixtral" | "phi3")) {
+                    if u32::try_from(sw).is_err() {
+                        return Err(Error::Unsupported(format!("config.json: sliding_window {sw} is beyond 2^32")));
+                    }
+                    return Ok(Some(sw));
+                }
                 return Err(Error::Unsupported(format!(
                     "config.json: sliding-window attention (model_type = {mt:?}, sliding_window = {sw}, max_position_embeddings = {max_pos:?}) is not supported"
                 )));
@@ -107,7 +118,7 @@ pub(crate) fn check(t: &Json, num_layers: usize) -> Result<()> {
         }
         None | Some(false) => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -116,7 +127,7 @@ mod tests {
     use super::*;
     use crate::json;
 
-    fn run(s: &str, layers: usize) -> Result<()> {
+    fn run(s: &str, layers: usize) -> Result<Option<usize>> {
         check(&json::parse(s).unwrap(), layers)
     }
 
@@ -151,14 +162,22 @@ mod tests {
 
     #[test]
     fn sliding_window_mistral_and_layer_types() {
-        // Mistral v0.1: sliding_window set with no use_sliding_window key -> refused when < max_pos
-        assert!(matches!(run(r#"{"model_type":"mistral","sliding_window":4096,"max_position_embeddings":32768}"#, 32), Err(Error::Unsupported(_))));
-        assert!(matches!(run(r#"{"model_type":"mistral","sliding_window":4096}"#, 32), Err(Error::Unsupported(_))));
+        // Mistral v0.1 / Mixtral v0.1: sliding_window set with no use_sliding_window key -> every
+        // layer slides when < max_pos (or max_pos absent)
+        assert_eq!(run(r#"{"model_type":"mistral","sliding_window":4096,"max_position_embeddings":32768}"#, 32).unwrap(), Some(4096));
+        assert_eq!(run(r#"{"model_type":"mistral","sliding_window":4096}"#, 32).unwrap(), Some(4096));
+        assert_eq!(run(r#"{"model_type":"mixtral","sliding_window":4096,"max_position_embeddings":32768}"#, 32).unwrap(), Some(4096));
+        assert!(matches!(run(r#"{"model_type":"mistral","sliding_window":4294967296}"#, 32), Err(Error::Unsupported(_))));
+        // Phi-3 (HF Phi3Model: the same sliding-window causal mask whenever sliding_window is set)
+        assert_eq!(run(r#"{"model_type":"phi3","sliding_window":2047,"max_position_embeddings":4096}"#, 32).unwrap(), Some(2047));
+        assert_eq!(run(r#"{"model_type":"phi3","sliding_window":null,"max_position_embeddings":16384}"#, 40).unwrap(), None);
+        // other non-Qwen architectures with an active window stay refused
+        assert!(matches!(run(r#"{"sliding_window":4096,"max_position_embeddings":32768}"#, 32), Err(Error::Unsupported(_))));
         // Non-Qwen with use_sliding_window: true and no max_window_layers does not inherit Qwen's 28 default
         assert!(matches!(run(r#"{"model_type":"llama","use_sliding_window":true,"sliding_window":4096,"max_position_embeddings":32768}"#, 16), Err(Error::Unsupported(_))));
         // Mistral v0.2+: sliding_window null, or >= max_pos -> accepted
-        assert!(run(r#"{"model_type":"mistral","sliding_window":null,"max_position_embeddings":32768}"#, 32).is_ok());
-        assert!(run(r#"{"model_type":"mistral","sliding_window":32768,"max_position_embeddings":32768}"#, 32).is_ok());
+        assert_eq!(run(r#"{"model_type":"mistral","sliding_window":null,"max_position_embeddings":32768}"#, 32).unwrap(), None);
+        assert_eq!(run(r#"{"model_type":"mistral","sliding_window":32768,"max_position_embeddings":32768}"#, 32).unwrap(), None);
         // transformers >= 4.53 explicit layer_types
         assert!(matches!(run(r#"{"model_type":"qwen2","use_sliding_window":true,"sliding_window":4096,"layer_types":["full_attention","sliding_attention"]}"#, 2), Err(Error::Unsupported(_))));
         // HF runs full attention when use_sliding_window is false or sliding_window is null

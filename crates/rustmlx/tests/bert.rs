@@ -1,18 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Bidirectional BERT (`bert`) & `nomic-bert` (`nomic_bert`) encoder and WordPiece tokenizer
 //! integration tests (`docs/FP_CONTRACT_BERT.md`):
-//! 1. WordPiece HF `tokenizer.json` + GGUF `LLAMA_VOCAB_TYPE_WPM` (`▁` phantom-space) parity,
+//! 1. WordPiece HF `tokenizer.json` + GGUF `VOCAB_TYPE_WPM` (`▁` phantom-space) parity,
 //! 2. `erf_f32` / `gelu_erf_f32` accuracy, non-finite edge cases, and `0`-ULP `GPU == CPU`,
 //! 3. `BertModel` (`bert` & `nomic-bert`) `0`-ULP `GPU == CPU`, SafeTensors == GGUF `F32` parity,
 //!    `IQ3_XXS` / `IQ3_S` quantised GGUF, `Cls`/`Mean`/`Last`/`None` pooling, SentenceTransformers
 //!    `1_Pooling` + `2_Dense`, Matryoshka truncation, L2 norm, and padded `embed_batch` invariance.
+
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
 
 use rustmlx::bert::{BertArch, BertModel, GeluKind, Pooling, erf_f32, gelu_erf_f32, l2_normalize_f32};
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::{Array, Device, Error, json, safetensors};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 struct Rng(u64);
 impl Rng {
@@ -34,11 +38,8 @@ fn bits(a: &Array) -> Vec<u32> {
     a.to_bits().unwrap()
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-bert-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn temp_dir(tag: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-bert", tag)
 }
 
 #[derive(Clone)]
@@ -60,9 +61,14 @@ fn gt_f32(name: &str, v: &[f32], shape: &[usize]) -> GTensor {
 }
 
 fn write_gguf(path: &Path, md: &[(String, Value)], ts: &[GTensor]) {
+    write_gguf_style(path, md, ts, false);
+}
+
+/// `padded`: every tensor info with 4 dims padded with 1s, as llama.cpp 1.2.0 writes them.
+fn write_gguf_style(path: &Path, md: &[(String, Value)], ts: &[GTensor], padded: bool) {
     let specs = ts.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
     let f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    let mut w = GgufWriter::new(f, md, specs).unwrap();
+    let mut w = if padded { GgufWriter::new_padded(f, md, specs) } else { GgufWriter::new(f, md, specs) }.unwrap();
     for t in ts {
         w.write_tensor(&t.data).unwrap();
     }
@@ -140,7 +146,7 @@ fn wordpiece_hf_json_and_gguf_phantom_space_agree() {
     );
     let tok_hf = Tokenizer::from_json(&json::parse(&hf_json).unwrap()).unwrap();
 
-    // Build llama.cpp's GGUF WPM representation (`▁` prefix on word starters, `##` stripped on
+    // Build the GGUF reference's WPM representation (`▁` prefix on word starters, `##` stripped on
     // continuations, CONTROL tokens verbatim, and `tokenizer.ggml.seperator_token_id` typo key).
     let gguf_tokens: Vec<String> = hf_tokens
         .iter()
@@ -441,6 +447,22 @@ fn bert_safetensors_gguf_pooling_and_padded_batches_are_bit_exact() {
             assert_eq!(ref_hidden, bits(&mg.forward(&seq).unwrap()), "BERT GGUF hidden {dev:?}");
             assert_eq!(ref_emb, bits(&mg.embed(&seq, None, true).unwrap()), "BERT GGUF embed {dev:?}");
         }
+    }
+
+    // One token type (XLM-R / RoBERTa, e.g. bge-m3): token_types [1, D] loads from a file that wrote
+    // its real dims and from a padded (llama.cpp 1.2.0) one; type 0's row is the same, so the
+    // hidden states are too.
+    let mut gg_one = gg_sep.clone();
+    let tt = gg_one.iter_mut().find(|t| t.name == "token_types.weight").unwrap();
+    *tt = gt_f32("token_types.weight", &tt_w[..D], &[1, D]);
+    let mut md_one = md.clone();
+    *md_one.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type_count").unwrap() = ("tokenizer.ggml.token_type_count".into(), Value::U32(1));
+    for padded in [false, true] {
+        let p = gg_dir.join(format!("one-type-{padded}.gguf"));
+        write_gguf_style(&p, &md_one, &gg_one, padded);
+        let g = Gguf::open(&p, Device::Cpu).unwrap();
+        let mg = BertModel::from_gguf(&g).unwrap();
+        assert_eq!(ref_hidden, bits(&mg.forward(&seq).unwrap()), "one token type, padded {padded}");
     }
 
     // Exact `erf` GELU mode (`with_gelu(GeluKind::Erf)`) is also 0-ULP GPU == CPU and close to Tanh GELU!

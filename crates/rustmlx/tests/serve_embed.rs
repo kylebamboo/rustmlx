@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rustmlx::embed::{
-    EmbedOptions, EmbedPooling, embed_tokens, encode_f32_le_base64, rerank_documents,
+    EmbedOptions, EmbedPooling, embed_tokens, encode_f32_le_base64, postprocess_embedding_1d, rerank_documents,
     sort_rerank_scores,
 };
 use rustmlx::gguf::{ArrayValue, Header, Value};
@@ -369,4 +369,42 @@ fn serve_http_embeddings_and_rerank_endpoints() {
 
     handle.shutdown();
     server_thread.join().unwrap();
+}
+
+/// One L2 normalisation everywhere: the causal path (`postprocess_embedding_1d`, with and without
+/// Matryoshka truncation) and the encoder path (`bert::l2_normalize_f32`) give the same bits for
+/// the same vector, on both devices, matching `F.normalize`'s `x / max(||x||, 1e-12)` (zero -> +0).
+#[test]
+fn causal_and_bert_l2_normalisation_are_bit_identical() {
+    let mut seed = 0x9e37_79b9_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed as f32 / u32::MAX as f32 - 0.5) * 7.0
+    };
+    let mut vectors: Vec<Vec<f32>> = [1usize, 3, 8, 37, 64, 257, 1024].iter().map(|&d| (0..d).map(|_| next()).collect()).collect();
+    vectors.push(vec![0.0; 16]);
+    vectors.push((0..16).map(|i| (i as f32 + 1.0) * 1e-30).collect());
+    let bits = |a: &Array| a.to_vec().unwrap().iter().map(|x: &f32| x.to_bits()).collect::<Vec<u32>>();
+    for v in &vectors {
+        let d = v.len();
+        let mut per_dev = Vec::new();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let a = Array::from_slice(v, &[d], dev).unwrap();
+            for dims in [None, Some(d.div_ceil(2))] {
+                let opts = EmbedOptions { dimensions: dims, normalize: true, ..EmbedOptions::default() };
+                let causal = bits(&postprocess_embedding_1d(&a, opts).unwrap());
+                let cut = a.try_slice(0, 0, dims.unwrap_or(d)).unwrap();
+                let bert = bits(&rustmlx::bert::l2_normalize_f32(&cut).unwrap());
+                assert_eq!(causal, bert, "{dev:?} d={d} dims={dims:?}: causal != bert");
+                per_dev.push(causal);
+            }
+        }
+        let (g, c) = per_dev.split_at(2);
+        assert_eq!(g, c, "d={d}: GPU != CPU");
+        if v.iter().all(|&x| x == 0.0) {
+            assert!(per_dev[0].iter().all(|&b| b == 0), "zero vector normalises to +0");
+        }
+    }
 }

@@ -305,6 +305,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation | Prim::QsaSelect(_) => vec![None; inputs.len()],
         Prim::GatedDeltaRule => crate::linear::grad::vjp(inputs, g)?,
         Prim::GatedDeltaRuleVjp => return Err(Error::Unsupported("second-order gradient of the gated delta rule".into())),
+        Prim::Mamba2Scan => return Err(Error::Unsupported("gradient of the Mamba2 scan (inference only)".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
         Prim::SegMatmul | Prim::GatherSegMatmul => {
             return Err(Error::Unsupported("autodiff is not defined for split-K matmul (train with MatmulImpl::Exact)".into()));
@@ -330,6 +331,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. }
         | Prim::FastShortConv { .. }
+        | Prim::FastNormAddNorm { .. }
+        | Prim::FastFlashDecodeGated { .. }
         | Prim::FastMlaAttention { .. }
         | Prim::FastMhcPreMix
         | Prim::FastMhcSinkhornPost { .. }
@@ -447,7 +450,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::GgufMatmulT(fmt) => {
             let (qs, meta) = (&inputs[1], &inputs[2]);
-            let shape = vec![qs.shape()[0], qs.shape()[1] * fmt.per_word()];
+            let shape = vec![qs.shape()[0], fmt.k_of_qs_row(qs.shape()[1]).ok_or_else(|| Error::InvalidArgument(format!("{fmt:?}: qs rows of {} words", qs.shape()[1])))?];
             let w = Array::op(Prim::GgufDequantize(fmt), inputs[0].dtype(), shape, qs.device(), vec![qs.clone(), meta.clone()])?;
             vec![Some(sum_to(g.try_matmul(&w.try_t()?)?, &inputs[0])?), None, None]
         }
@@ -566,7 +569,7 @@ pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mas
     let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
     let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
     let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&constant(scale, dt, dev)?, BinaryOp::Mul)?;
-    if let AttnMask::Causal { .. } = mask {
+    if !matches!(mask, AttnMask::None) {
         let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
         s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
     }

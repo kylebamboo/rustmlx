@@ -4,10 +4,10 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.3.1"
+rust-version = "1.88"
+version = "0.4.0"
 license = "MIT"
 repository = "https://github.com/kylebamboo/rustmlx"
-homepage = "https://github.com/kylebamboo/rustmlx"
 readme = "README.md"
 keywords = ["apple-silicon", "metal", "llm", "gguf", "lora"]
 categories = ["science", "hardware-support", "command-line-utilities"]
@@ -20,9 +20,9 @@ opt-level = 3
 [profile.release]
 debug = 1
 
-# Engineering rules, enforced by the compiler (see README "Engineering rules").
+# Engineering rules, enforced by the compiler (see docs/developing.md#engineering-rules).
 [workspace.lints.rust]
-unsafe_code = "deny"              # only the `metal` crate opts out (FFI boundary)
+unsafe_code = "deny"              # only the `metal` and `capi` crates opt out (FFI boundaries)
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]

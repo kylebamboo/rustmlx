@@ -94,10 +94,11 @@ scripts/long_context_run.sh llama-bench -m "$RUSTMLX_GGUF" -p 0 -n 128 -d 0,8192
 | q8 | 82,944 B/token (MLX affine, 64-wide groups, f32 scale + bias) | 78,336 B/token (q8_0, `-ctk q8_0 -ctv q8_0 -fa 1`) |
 | window W + S sinks | `S + W + chunk` rows per layer at any context | no equivalent: llama.cpp's SWA is a per-model property (e.g. Gemma), not a cache option for Qwen3 |
 
-Full-mode stores grow by doubling up to 32768 rows, then by 32768:
+Full-mode stores grow by doubling up to 4096 rows, then by 4096 (they doubled up to 32768 before; the first decode
+step after a 32768-token prompt then stalled 0.8 s and held 44 GB at its peak on Gemma 4, see PERFORMANCE_NOTES.md):
 - a prompt in one call reserves `rows_at(prompt)`;
-- the first decode step past a power of two (up to 32k) doubles the store: an 8192-token prompt plus
-  16 steps holds 16384 rows (4.8 GB).
+- the first decode step past a multiple of 4096 grows the store by one step: an 8192-token prompt plus
+  16 steps holds 12288 rows (3.6 GB at the f32 store of these runs).
 
 llama.cpp allocates `-c` up front.
 
@@ -109,7 +110,7 @@ KV is the cache's allocated bytes. **Peak** is `/usr/bin/time -l`'s peak memory 
 engines count weights differently:
 - Ours: the footprint includes 5.0 GB of repacked quantised weights. The memory-mapped file (5.0 GB,
   clean file pages) is not counted, although `alloc::live_bytes` counts it, so "weights" reads 10.06 GB
-  in our logs.
+  in our logs. (`alloc::mapped_bytes` now reports the mapping apart, and `alloc::owned_bytes` leaves it out.)
 - llama.cpp: the weights are only memory-mapped, so its footprint excludes them. Add about 5.0 GB to
   compare (its max RSS shows them).
 
@@ -222,7 +223,7 @@ evenly spaced calls also run with the per-kernel GPU profile. Two runs of the sa
 | 63 (128k) | 211.7 s | 205.10 s (98%) | 37.2 s | 28.10 s (88%) | 3.66 s | 1.56 / 0.21 |
 
 Percentages are attention's share of the call's profiled GPU time. The per-key column is the call's
-attention seconds divided by the keys at its end, in thousands (the convention of ROADMAP's figures,
+attention seconds divided by the keys at its end, in thousands (the convention of the [long-context log](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log),
 0.28 to 1.56 s before and 0.19-0.21 s after). Everything else (norms, RoPE, SwiGLU,
 elementwise) is under 0.1 s per call.
 
@@ -360,7 +361,9 @@ end. R1's first try, a 256-token prompt, was stopped after an hour.
    [inference.md](inference.md#long-context) for bf16 numbers.
 3. **`alloc::live_bytes` counts the mapped GGUF file (5.0 GB) as weights**, next to the 5.0 GB repacked
    copy: the norms are zero-copy views that keep the mapping alive. So `check_memory` is conservative by
-   about 5 GB for GGUF models; the physical footprint does not include those clean pages.
+   about 5 GB for GGUF models; the physical footprint does not include those clean pages. Since then
+   `alloc::mapped_bytes` reports mapped files apart and `alloc::owned_bytes` / `peak_owned_bytes`
+   exclude them (`live_bytes` keeps its meaning: owned plus mapped).
 4. **Exact-attention prefill was super-quadratic before `1edbdb3`** (profile above). It is quadratic
    now: the per-key cost is flat at 0.19-0.21 s per 1k keys per call.
 5. **With the interim flash tile of `1edbdb3`, flash prefill was slower than exact prefill at long

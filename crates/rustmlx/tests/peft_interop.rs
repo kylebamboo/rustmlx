@@ -14,6 +14,10 @@
 //! re-orderings, while the adapters move the logits by 2.5 to 6.1 (7e-2 to 1.7e-1
 //! relative), four orders of magnitude above it.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::json::{self, Json};
 use rustmlx::nn::LlamaModel;
 use rustmlx::safetensors::SafeTensors;
@@ -172,8 +176,7 @@ fn save_round_trip_matches_peft_files() {
     for name in ["lora", "rslora", "rank_pattern"] {
         let orig_dir = fixtures().join(name);
         let adapter = rustmlx::lora::LoraAdapter::load(&orig_dir, &model).unwrap();
-        let out_dir = std::env::temp_dir().join(format!("rustmlx-peft-rt-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out_dir);
+        let out_dir = TmpPath::new("rustmlx-peft-rt", name);
         adapter.save(&out_dir).unwrap();
 
         let orig_st = SafeTensors::open(orig_dir.join("adapter_model.safetensors"), Device::Cpu).unwrap();
@@ -214,8 +217,7 @@ fn merged_adapters_and_exported_checkpoints_match_peft() {
         for (di, dev) in [Device::Gpu, Device::Cpu].into_iter().enumerate() {
             let mut model = LlamaModel::load(fixtures().join("base"), dev).unwrap();
             let adapter = rustmlx::lora::LoraAdapter::load(fixtures().join(name), &model).unwrap();
-            let out_dir = std::env::temp_dir().join(format!("rustmlx-peft-merged-{name}-{di}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&out_dir);
+            let out_dir = TmpPath::new("rustmlx-peft-merged", &format!("{name}-{di}"));
             rustmlx::lora::save_merged_checkpoint(&mut model, &adapter, fixtures().join("base"), &out_dir, None).unwrap();
             assert!(model.adapter.is_none(), "{name}: merge must clear model.adapter");
             let in_mem = logits(&model, &toks);
@@ -243,8 +245,7 @@ fn bf16_ordinary_lora_and_merge_match_peft() {
     let r = reference();
     let toks = tokens(&r);
     let base_ref = ref_logits(&r, "base");
-    let bf16_dir = std::env::temp_dir().join(format!("rustmlx-peft-bf16-base-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&bf16_dir);
+    let bf16_dir = TmpPath::new("rustmlx-peft-bf16", "base");
     {
         let mut m = LlamaModel::load(fixtures().join("base"), Device::Gpu).unwrap();
         let zero_a = rustmlx::lora::LoraAdapter::new(&m, rustmlx::lora::LoraConfig::default()).unwrap();

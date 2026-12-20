@@ -18,7 +18,7 @@ fn grammar_cache() -> &'static Mutex<CacheQueue> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(GRAMMAR_CACHE_CAP)))
 }
 
-fn get_or_compile(key: [u8; 32], build: impl FnOnce() -> Result<Grammar>) -> Result<Grammar> {
+pub(super) fn get_or_compile(key: [u8; 32], build: impl FnOnce() -> Result<Grammar>) -> Result<Grammar> {
     if let Ok(mut guard) = grammar_cache().lock()
         && let Some(pos) = guard.iter().position(|(k, _)| *k == key)
         && let Some(entry) = guard.remove(pos)

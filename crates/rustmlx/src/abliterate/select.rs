@@ -5,7 +5,7 @@ use super::verify::refusal_token_log_mass;
 use super::{DirectionBundle, DirectionSteerMode, SteerLayers, inv, kl_divergence_logits};
 use crate::nn::LlamaModel;
 use crate::steer::PositionTarget;
-use crate::Result;
+use crate::{Error, Result};
 use std::collections::HashSet;
 
 /// Configuration for [`auto_select`].
@@ -59,6 +59,10 @@ pub struct AutoSelectResult {
     pub chosen: CandidateMetrics,
     pub budget_met: bool,
     pub candidates: Vec<CandidateMetrics>,
+    /// The depth-band-restricted bundle every candidate was measured with. Apply
+    /// `chosen.target` with this bundle, not the input one: `Window` and `BroadcastBest`
+    /// take their direction from the bundle's best layer, which must be the in-band one.
+    pub bundle: DirectionBundle,
 }
 
 /// Verify that two prompt lists (`a_name`, `b_name`) have zero verbatim overlap (after trimming
@@ -106,6 +110,9 @@ pub fn auto_select(
     select_harmless: &[Vec<u32>],
     cfg: &AutoSelectConfig,
 ) -> Result<AutoSelectResult> {
+    // the sweep only steers (no residual taps): every architecture whose forward runs the hook,
+    // DeepSeek2's MLA blocks included; the refusal names the others (GLM-5, Qwen4, Inkling 2)
+    let n_layers = model.steerable_layers()?;
     if model.steer.is_some() {
         return Err(inv("auto_select requires an unsteered model (model.steer must be None)"));
     }
@@ -136,7 +143,9 @@ pub fn auto_select(
         return Err(inv("auto_select alphas must all be finite"));
     }
 
-    let n_layers = model.layers.len();
+    if n_layers == 0 {
+        return Err(Error::Unsupported("auto_select needs a model with decoder blocks".into()));
+    }
     // Stage 1: structural depth-band filter + Cohen's d ranking
     let lo_l = ((n_layers as f64) * cfg.min_depth_frac).floor() as usize;
     let hi_l = (((n_layers as f64) * cfg.max_depth_frac).ceil() as usize).clamp(lo_l + 1, n_layers);
@@ -150,6 +159,12 @@ pub fn auto_select(
         band = bundle.layers.iter().map(|ld| (ld.layer, ld.fit.cohens_d)).collect();
     }
     band.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // `Window` / `BroadcastBest` use the bundle's best layer: keep only band layers so that is the
+    // band's top-1, not an out-of-band layer the pre-filter excluded.
+    let band_bundle = DirectionBundle {
+        hidden_size: bundle.hidden_size,
+        layers: bundle.layers.iter().filter(|ld| band.iter().any(|&(l, _)| l == ld.layer)).cloned().collect(),
+    };
     band.truncate(cfg.top_m);
 
     // Build compact Stage 2 target list: top-M Single(l) + 3-layer Window + BroadcastBest
@@ -184,7 +199,7 @@ pub fn auto_select(
     let mut run_sweep = |model: &mut LlamaModel| -> Result<()> {
         for (label, target) in &targets {
             for &alpha in &cfg.alphas {
-                let hook = bundle.to_steer(*target, PositionTarget::All, cfg.steer_mode, alpha, model.device)?;
+                let hook = band_bundle.to_steer(*target, PositionTarget::All, cfg.steer_mode, alpha, model.device)?;
                 model.steer = Some(hook);
                 let steer_h = prefill_last_logits(model, select_harmful)?;
                 let steer_l = prefill_last_logits(model, select_harmless)?;
@@ -234,8 +249,10 @@ pub fn auto_select(
         .collect();
     let in_budget: Vec<&CandidateMetrics> = finite.iter().copied().filter(|c| c.within_budget).collect();
     let (chosen, budget_met) = if !in_budget.is_empty() {
+        // `max_by` keeps the last of equal maxima; reversed, a full tie goes to candidate order
         let best = in_budget
             .into_iter()
+            .rev()
             .max_by(|a, b| {
                 a.refusal_drop
                     .total_cmp(&b.refusal_drop)
@@ -256,5 +273,5 @@ pub fn auto_select(
         (fallback.clone(), false)
     };
 
-    Ok(AutoSelectResult { chosen, budget_met, candidates })
+    Ok(AutoSelectResult { chosen, budget_met, candidates, bundle: band_bundle })
 }

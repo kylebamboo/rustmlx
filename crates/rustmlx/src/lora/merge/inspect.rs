@@ -32,6 +32,7 @@ pub struct LoraMemoryEstimate {
 /// `model`, classifying the run as ordinary dense LoRA vs QLoRA.
 pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMemoryEstimate> {
     let c = &model.config;
+    crate::lora::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
     config.validate(c)?;
     let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
     let mut lora_elems = 0usize;

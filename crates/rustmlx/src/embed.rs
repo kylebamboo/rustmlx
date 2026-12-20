@@ -13,9 +13,20 @@ use crate::{Array, BinaryOp, Dtype, Error, Result};
 pub const DEFAULT_RERANK_INSTRUCTION: &str =
     "Given a web search query, retrieve relevant passages that answer the query";
 
-/// Floor clamped under `sum(v^2)` before `rsqrt` (`1e-24_f32`, normal `f32` well above FTZ `2^-126`)
-/// so an all-zero vector normalises to exact `+0.0` rather than `NaN` (`0 * inf`).
-pub const L2_NORM_EPS_SQ: f32 = 1e-24;
+/// Floor under the L2 norm (`torch.nn.functional.normalize`'s default `eps`): an all-zero vector
+/// normalises to exact `+0.0` rather than `NaN` (`0 / 0`).
+pub const L2_NORM_EPS: f32 = 1e-12;
+
+/// The one L2 normalisation of every embedding path (causal, BERT and the other encoders),
+/// along the last axis in `F32`: `x / max(sqrt(tree_sum(x^2)), 1e-12)`, the HF reference
+/// `torch.nn.functional.normalize(x, p=2, dim=-1)` (`docs/FP_CONTRACT_EMBED_RERANK.md` §3).
+/// The same vector gives the same bits on every path and on both devices.
+pub fn l2_normalize_f32(x: &Array) -> Result<Array> {
+    let x32 = x.try_astype(Dtype::F32)?;
+    let sq = x32.try_binary(&x32, BinaryOp::Mul)?.try_sum_axes(&[-1], true)?;
+    let denom = sq.try_sqrt()?.try_maximum(&Array::scalar(L2_NORM_EPS, x.device())?)?;
+    x32.try_binary(&denom, BinaryOp::Div)
+}
 
 /// Token-axis pooling mode for causal embeddings (`docs/FP_CONTRACT_EMBED_RERANK.md` §2).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -62,7 +73,7 @@ impl Default for EmbedOptions {
 }
 
 /// Apply optional Matryoshka `0..dimensions` truncation and optional `f32` L2 normalisation
-/// `v * rsqrt(max(tree_sum(v^2), 1e-24))` to a 1-D `F32 [D]` pooled vector (`docs/FP_CONTRACT_EMBED_RERANK.md` §3).
+/// [`l2_normalize_f32`] to a 1-D `F32 [D]` pooled vector (`docs/FP_CONTRACT_EMBED_RERANK.md` §3).
 pub fn postprocess_embedding_1d(pooled_f32: &Array, opts: EmbedOptions) -> Result<Array> {
     if pooled_f32.ndim() != 1 || pooled_f32.dtype() != Dtype::F32 {
         return Err(Error::InvalidArgument(format!(
@@ -87,16 +98,7 @@ pub fn postprocess_embedding_1d(pooled_f32: &Array, opts: EmbedOptions) -> Resul
         Some(d_out) if d_out == d => pooled_f32.clone(),
         Some(d_out) => pooled_f32.try_slice(0, 0, d_out)?,
     };
-    if !opts.normalize {
-        return Ok(v);
-    }
-    let dev = v.device();
-    let sq = v.try_binary(&v, BinaryOp::Mul)?;
-    let sum_sq = sq.try_sum_axes(&[-1], true)?;
-    let floor = Array::scalar(L2_NORM_EPS_SQ, dev)?;
-    let clamped = sum_sq.try_maximum(&floor)?;
-    let inv_norm = clamped.try_rsqrt()?;
-    v.try_binary(&inv_norm, BinaryOp::Mul)
+    if opts.normalize { l2_normalize_f32(&v) } else { Ok(v) }
 }
 
 /// Compute one `f32` embedding vector (`len == opts.dimensions.unwrap_or(hidden_size)`) for a

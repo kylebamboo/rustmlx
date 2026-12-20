@@ -10,8 +10,7 @@ pub(crate) fn mlx_converted_layout_loads() {
     let _g = super::serial();
     let dir = synth_model(&HYBRID, 6, "mlx-src");
     let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
-    let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mlx", std::process::id()));
-    std::fs::create_dir_all(&out).unwrap();
+    let out = TmpPath::dir("rustmlx-qwen35", "mlx");
     std::fs::copy(dir.join("config.json"), out.join("config.json")).unwrap();
     let names: Vec<String> = w.names().map(str::to_string).collect();
     let mut arrays = vec![];
@@ -30,7 +29,7 @@ pub(crate) fn mlx_converted_layout_loads() {
     let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
     rustmlx::safetensors::save(out.join("model.safetensors"), &refs, &[("format", "mlx")]).unwrap();
     let toks = tokens(13, 6);
-    let logits = |d: &PathBuf| {
+    let logits = |d: &std::path::Path| {
         let m = LlamaModel::load(d, Device::Gpu).unwrap();
         m.forward(&toks, &mut m.new_cache(), false).unwrap().to_vec().unwrap()
     };
@@ -151,8 +150,7 @@ pub(crate) fn mixed_dtype_conv_weight_gives_the_same_bits() {
     let _g = super::serial();
     let dir = synth_model(&HYBRID, 11, "mixed-src");
     let w = Weights::open_dir(&dir, Device::Gpu).unwrap();
-    let out = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-mixed", std::process::id()));
-    std::fs::create_dir_all(&out).unwrap();
+    let out = TmpPath::dir("rustmlx-qwen35", "mixed");
     std::fs::copy(dir.join("config.json"), out.join("config.json")).unwrap();
     let arrays: Vec<(String, Array)> = w
         .names()
@@ -164,7 +162,7 @@ pub(crate) fn mixed_dtype_conv_weight_gives_the_same_bits() {
     let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
     rustmlx::safetensors::save(out.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
     let toks = tokens(11, 4);
-    let logits = |d: &PathBuf| all_logits(&LlamaModel::load(d, Device::Gpu).unwrap(), &toks);
+    let logits = |d: &std::path::Path| all_logits(&LlamaModel::load(d, Device::Gpu).unwrap(), &toks);
     assert!(logits(&dir) == logits(&out), "f32 conv weights with bf16 activations");
 }
 

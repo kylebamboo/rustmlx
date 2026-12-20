@@ -97,6 +97,12 @@ impl ComputePipeline {
         unsafe { msg!(NSUInteger; self.as_ptr(), "maxTotalThreadsPerThreadgroup") }
     }
 
+    /// Bytes of statically declared threadgroup memory of the compiled kernel (`staticThreadgroupMemoryLength`).
+    pub fn static_threadgroup_memory_length(&self) -> usize {
+        // SAFETY: live pipeline state; property returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "staticThreadgroupMemoryLength") }
+    }
+
     pub fn thread_execution_width(&self) -> usize {
         // SAFETY: live pipeline state; property returns NSUInteger.
         unsafe { msg!(NSUInteger; self.as_ptr(), "threadExecutionWidth") }

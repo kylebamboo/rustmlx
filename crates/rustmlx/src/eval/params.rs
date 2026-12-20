@@ -11,9 +11,6 @@ use reference::elementwise::{BinaryOp, UnaryOp};
 /// instead of prefill tiling. Shared across T2 attention, T2 flash, and T1 split-K decode.
 pub(crate) const ATTN_DECODE_MAX_TQ: usize = 4;
 
-/// Minimum key length (`Tk`) for T1 split-K flash decode P·V on non-Q8 KV caches.
-pub(crate) const T1_DECODE_SPLITK_MIN_TK: usize = 256;
-
 /// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` prefill (Flash, QSA, RelSink, MLA).
 pub(crate) const T1_FLASH_MIN_TQ: usize = 16;
 
@@ -54,8 +51,10 @@ pub(crate) const fn use_t1_gemm_mm64(m: u32) -> bool {
 }
 
 #[inline]
+/// T1 split-K flash decode applies to any non-empty cache (at 64 keys it takes 17 us per call against
+/// 46 us for the T2 flash decode) with at most `ATTN_DECODE_MAX_TQ` query rows.
 pub(crate) const fn use_t1_flash_decode(tq: usize, tk: usize, is_q8: bool) -> bool {
-    tq >= 1 && tq <= ATTN_DECODE_MAX_TQ && (is_q8 || tk >= T1_DECODE_SPLITK_MIN_TK)
+    tq >= 1 && tq <= ATTN_DECODE_MAX_TQ && (is_q8 || tk > 0)
 }
 
 #[inline]
@@ -76,6 +75,7 @@ pub(crate) fn attn_params(q: &Array, k: &Array, dt: Dtype, scale_bits: u32, mask
     let (masked, offset, window) = match mask {
         reference::attention::Mask::None => (0, 0, 0),
         reference::attention::Mask::Causal { offset, window } => (1, offset, window),
+        reference::attention::Mask::BidirectionalWindow { half_window } => (2, 0, half_window),
     };
     Ok(AttnParams {
         b: u(qs[0])?,

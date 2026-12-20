@@ -61,7 +61,8 @@ fn real_model_lora_training() {
         rustmlx::alloc::cached_bytes() as f64 / (1 << 20) as f64
     );
     assert!(after.iter().zip(&base_before).all(|(a, b)| a < b), "loss should fall on every example");
-    let dir = std::env::var("RUSTMLX_LORA_OUT").map(PathBuf::from).unwrap_or_else(|_| tmp_dir("real"));
+    let scratch = tmp_dir("real");
+    let dir = std::env::var("RUSTMLX_LORA_OUT").map(PathBuf::from).unwrap_or_else(|_| scratch.to_path_buf());
     m.adapter.as_ref().unwrap().save(&dir).unwrap();
     let st = safetensors::SafeTensors::open(dir.join("adapter_model.safetensors"), Device::Cpu).unwrap();
     let c = &m.config;

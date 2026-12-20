@@ -67,11 +67,10 @@ template <typename T, typename F>
     }
 
     const bool has_c1 = (n_base + 1u) < P.n;
-    const ulong wrow0 = ulong(e) * P.n + ulong(n_base);
+    const ulong wrow0 = ulong(e) * t1_gg_exp_rows(P, P.n) + ulong(n_base);
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const ulong words_per_row = ulong(P.k / F::PER);
 
     // Stream up to 4 rows per weight pass with zero `xv[16]` arrays (0 stack spills, 1 weight read for M=1..4).
     for (uint m_off = 0u; m_off < len; m_off += 4u) {
@@ -86,8 +85,8 @@ template <typename T, typename F>
                 const uint k0 = seg << 4;
                 const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
                 const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
-                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 uint ws0[W_PER_SEG], ws1[W_PER_SEG];
                 t1_load_seg_words_shared<W_PER_SEG>(QS, qb0, ws0);
                 if (has_c1) t1_load_seg_words_shared<W_PER_SEG>(QS, qb1, ws1);
@@ -135,8 +134,8 @@ template <typename T, typename F>
                 const uint k0 = seg << 4;
                 const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
                 const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
-                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
                     const uint w0 = QS[qb0 + j];
                     const uint w1 = QS[qb1 + j];
@@ -247,11 +246,10 @@ template <typename T, typename F>
     }
 
     const bool has_c1 = (n_base + 1u) < P.n;
-    const ulong wrow0 = ulong(e) * P.n + ulong(n_base);
+    const ulong wrow0 = ulong(e) * t1_gg_exp_rows(P, P.n) + ulong(n_base);
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const ulong words_per_row = ulong(P.k / F::PER);
 
     for (uint m_off = 0u; m_off < len; m_off += 4u) {
         const uint rem = len - m_off;
@@ -267,8 +265,8 @@ template <typename T, typename F>
                 const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
                 const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
                 const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
                 t1_load_seg_words_shared<W_PER_SEG>(G_QS, qb0, wgs0);
                 t1_load_seg_words_shared<W_PER_SEG>(U_QS, qb0, wus0);
@@ -331,8 +329,8 @@ template <typename T, typename F>
                 const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
                 const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
                 const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-                const ulong qb0 = wrow0 * words_per_row + ulong(seg) * W_PER_SEG;
-                const ulong qb1 = wrow1 * words_per_row + ulong(seg) * W_PER_SEG;
+                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
                     const uint wg0 = G_QS[qb0 + j], wu0 = U_QS[qb0 + j];
                     const uint wg1 = G_QS[qb1 + j], wu1 = U_QS[qb1 + j];
@@ -431,3 +429,4 @@ RX_T1_MOE_BQMV_FMT(iq2_xs, T1GgufIQ2XS)
 RX_T1_MOE_BQMV_FMT(iq2_s, T1GgufIQ2S)
 RX_T1_MOE_BQMV_FMT(iq3_xxs, T1GgufIQ3XXS)
 RX_T1_MOE_BQMV_FMT(iq3_s, T1GgufIQ3S)
+RX_T1_MOE_BQMV_FMT(mxfp4, T1GgufMXFP4)

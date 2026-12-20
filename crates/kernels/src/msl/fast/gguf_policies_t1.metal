@@ -23,10 +23,10 @@ constant float T1_IQ4NL[16] = {
 template <uint W_PER_SEG>
 static inline void t1_load_seg_words_shared(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
     if (W_PER_SEG == 4u) {
-        const uint4 v = *reinterpret_cast<device const uint4*>(QS + qbase);
+        const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
         out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
     } else if (W_PER_SEG == 2u) {
-        const uint2 v = *reinterpret_cast<device const uint2*>(QS + qbase);
+        const packed_uint2 v = *reinterpret_cast<device const packed_uint2*>(QS + qbase);
         out[0] = v.x; out[1] = v.y;
     } else {
         out[0] = QS[qbase];
@@ -35,6 +35,12 @@ static inline void t1_load_seg_words_shared(device const uint* QS, ulong qbase, 
 
 struct T1GgufAB {
     float a, b;
+};
+
+// Q4_K: (d * sc, dmin * m, sh); sh = 0 for the low nibbles of the file's quant bytes, 4 for the high ones
+struct T1GgufABS {
+    float a, b;
+    uint sh;
 };
 
 struct T1GgufAH {
@@ -88,8 +94,8 @@ struct T1GgufQ8_0 {
 };
 
 struct T1GgufQ4K {
-    static constant constexpr uint PER = 8;
-    typedef T1GgufAB Meta;
+    static constant constexpr uint PER = 4; // quants verbatim from the file: a word is 4 elements at shift Meta::sh
+    typedef T1GgufABS Meta;
     T1_GG_SEG_SAME
     static inline uint sbyte(uint s0, uint s1, uint s2, uint i) {
         const uint w = i < 4u ? s0 : (i < 8u ? s1 : s2);
@@ -100,7 +106,7 @@ struct T1GgufQ4K {
         uint sc_lo, sc_hi, mn_lo, mn_hi;
     };
     static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * ((K >> 8) << 2) + ((k >> 8) << 2);
+        const ulong h = (ulong(col) * (K >> 8) + (k >> 8)) * 36ul; // interleaved super-block: header, then quants
         const uint4 v = *(device const uint4*)(M + h);
         const half2 dd = as_type<half2>(v.x);
         const uint s0 = v.y, s1 = v.z, s2 = v.w;
@@ -115,13 +121,13 @@ struct T1GgufQ4K {
         const uint shift = (j & 3u) << 3;
         const uint sc = (((j < 4u) ? sb.sc_lo : sb.sc_hi) >> shift) & 0xffu;
         const uint mn = (((j < 4u) ? sb.mn_lo : sb.mn_hi) >> shift) & 0xffu;
-        return Meta{float(sb.dd.x) * float(sc), float(sb.dd.y) * float(mn)};
+        return Meta{float(sb.dd.x) * float(sc), float(sb.dd.y) * float(mn), (j & 1u) << 2};
     }
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
         return seg_sb(M, col, k, K, load_sb(M, col, k, K));
     }
-    static inline float raw(uint w, uint e, Meta) {
-        return float((w >> (4u * e)) & 0xfu);
+    static inline float raw(uint w, uint e, Meta m) {
+        return float((w >> (8u * e + m.sh)) & 0xfu);
     }
     static inline float apply(float qdot, float xsum, Meta m) {
         return fma(m.a, qdot, -m.b * xsum);
@@ -130,11 +136,31 @@ struct T1GgufQ4K {
         return fma(m.a, raw(w, e, m), -m.b);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const float a = m.a, nb = -m.b;
-        const float4 lo = float4(float(w & 0xfu), float((w >> 4u) & 0xfu), float((w >> 8u) & 0xfu), float((w >> 12u) & 0xfu));
-        const float4 hi = float4(float((w >> 16u) & 0xfu), float((w >> 20u) & 0xfu), float((w >> 24u) & 0xfu), float((w >> 28u) & 0xfu));
-        *(threadgroup half4*)(dst)      = half4(fma(lo, a, nb));
-        *(threadgroup half4*)(dst + 4u) = half4(fma(hi, a, nb));
+        const float4 q = float4(as_type<uchar4>((w >> m.sh) & 0x0f0f0f0fu));
+        *(threadgroup half4*)(dst) = half4(fma(q, m.a, -m.b));
+    }
+};
+
+// Index in the QS array of the word holding element k of row `col` (k % PER == 0): [N, K / PER] for
+// the plane formats; Q4_K rows are interleaved (36 words per super-block: the 4 header words, read
+// through the META binding, then the 32 quant words), one array bound as both QS and META.
+template <typename F>
+struct T1QL {
+    static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
+};
+template <>
+struct T1QL<T1GgufQ4K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u; // the word of elements kb..kb + 3: 8 words per 64-element chunk
+        return col * (36u * (K >> 8)) + 36u * (k >> 8) + 4u + ((kb >> 6) << 3) + ((kb & 31u) >> 2);
+    }
+};
+
+struct T1GgufQ6K;
+template <>
+struct T1QL<T1GgufQ6K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return col * (53u * (K >> 8)) + 53u * (k >> 8) + 21u + ((k & 255u) >> 3);
     }
 };
 
@@ -142,7 +168,7 @@ struct T1GgufQ6K {
     static constant constexpr uint PER = 8;
     typedef T1GgufAH Meta;
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * (21u * (K >> 8)) + 21u * (k >> 8);
+        const ulong h = (ulong(col) * (K >> 8) + (k >> 8)) * 53ul; // interleaved super-block: header, then quants
         const uint s = (k & 255u) >> 4;
         const float d = t1_gg_half(M[h]);
         const float sc = float(as_type<char>(uchar((M[h + 1u + (s >> 2)] >> (8u * (s & 3u))) & 0xffu)));
@@ -154,7 +180,7 @@ struct T1GgufQ6K {
         ulong h;
     };
     static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
-        const ulong h = ulong(col) * (21u * (K >> 8)) + 21u * (k >> 8);
+        const ulong h = (ulong(col) * (K >> 8) + (k >> 8)) * 53ul; // interleaved super-block: header, then quants
         return SB{t1_gg_half(M[h]), M[h + 1u], M[h + 2u], M[h + 3u], M[h + 4u], h};
     }
     static inline Meta seg_sb(device const uint* M, ulong, uint k, uint, SB sb) {
@@ -191,12 +217,26 @@ struct T1GgufQ6K {
     }
 };
 
+// Q4_0 rows are pair-interleaved (as `gguf.metal` `rx_q40_row`): 9 words per two 32-element blocks (both f16 `d`
+// in the first word, then 4 quant words per block), 5 words for an odd last block
+static inline ulong t1_q40_pair(ulong col, uint k, uint K) {
+    return col * (9ul * (K >> 6) + 5ul * ((K >> 5) & 1u)) + 9ul * (k >> 6);
+}
+
+struct T1GgufQ4_0;
+template <>
+struct T1QL<T1GgufQ4_0> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return t1_q40_pair(col, k, K) + 1ul + 4ul * ((k >> 5) & 1u) + ((k & 31u) >> 3);
+    }
+};
+
 struct T1GgufQ4_0 {
     static constant constexpr uint PER = 8;
     typedef T1GgufAB Meta;
     T1_GG_SEG_SAME
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        return T1GgufQ8_0::seg(M, col, k, K);
+        return Meta{t1_gg_half(M[t1_q40_pair(col, k, K)] >> (16u * ((k >> 5) & 1u))), 0.0f};
     }
     T1_GG_SB_DEFAULT
     static inline float raw(uint w, uint e, Meta) {
@@ -337,11 +377,19 @@ struct T1GgufQ3K {
     T1_GG_DEQ_HALF4_DEFAULT
 };
 
+struct T1GgufQ5K;
+template <>
+struct T1QL<T1GgufQ5K> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return col * (44u * (K >> 8)) + 44u * (k >> 8) + 12u + ((k & 255u) >> 3);
+    }
+};
+
 struct T1GgufQ5K {
     static constant constexpr uint PER = 8;
     typedef T1GgufABH Meta;
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        const ulong b = ulong(col) * (12u * (K / 256u)) + 12u * (k / 256u);
+        const ulong b = (ulong(col) * (K / 256u) + (k / 256u)) * 44ul; // interleaved super-block: header + fifth bits, then quants
         const uint h0 = M[b], s0 = M[b + 1u], s1 = M[b + 2u], s2 = M[b + 3u];
         const uint j = (k % 256u) / 32u;
         uint sc, mn;

@@ -15,6 +15,8 @@ mod bench_prefill;
 mod device_info;
 #[path = "../../examples/dpo_train.rs"]
 mod dpo_train;
+#[path = "../../examples/embed.rs"]
+mod embed;
 #[path = "../../examples/eval_ppl/main.rs"]
 mod eval_ppl;
 #[path = "../../examples/full_train.rs"]
@@ -31,9 +33,9 @@ mod lora_merge;
 mod lora_train;
 #[path = "../../examples/quantize.rs"]
 mod quantize;
-#[path = "../../examples/serve.rs"]
+#[path = "../../examples/serve/main.rs"]
 mod serve;
-#[path = "../../examples/steer_poc.rs"]
+#[path = "../../examples/steer_poc/main.rs"]
 mod steer_poc;
 
 use rustmlx::Result;
@@ -46,14 +48,15 @@ usage:
 
 subcommands:
   generate      (gen, run)       Generate text from a safetensors dir or .gguf (with optional --adapter)
-  serve         (server)         Multi-slot OpenAI-compatible HTTP server (/v1/chat/completions, SSE)
+  embed                          Compute bidirectional encoder embeddings (BERT, RoBERTa, ModernBERT, Jina, T5, Gemma)
+  serve         (server)         Multi-slot OpenAI-compatible HTTP server (/v1/chat/completions, /v1/embeddings, SSE)
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
   dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO) over LoRA / QLoRA / DoRA
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
   quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q5_K_M, Q3_K_M, ...)
-  eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (llama-perplexity method)
+  eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (reference perplexity method)
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
@@ -67,7 +70,8 @@ Run `rustmlx <subcommand> --help` or `rustmlx help <subcommand>` for full subcom
 fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
     match cmd {
         "generate" | "gen" | "run" => generate::run_cli(rest),
-        "serve" | "server" | "llama-server" => serve::run_cli(rest),
+        "embed" => embed::run_cli(rest),
+        "serve" | "server" => serve::run_cli(rest),
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
         "dpo-train" | "dpo_train" | "dpo" => dpo_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),

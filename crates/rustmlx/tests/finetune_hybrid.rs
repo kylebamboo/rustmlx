@@ -10,6 +10,10 @@
 //! - multimodal `Qwen3_5ForConditionalGeneration` `save_checkpoint` round-trip preserving 5-D
 //!   `model.visual.*` + `mtp.*` passthrough weights and metadata files bit for bit.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::finetune::{FullTrainConfig, FullTrainer, save_checkpoint, save_safetensors};
@@ -19,7 +23,6 @@ use rustmlx::lora::{self, Batch};
 use rustmlx::nn::{Config, Linear, LlamaModel, Projections, Weights};
 use rustmlx::{Array, AttnMask, BinaryOp, Device, Error, json, safetensors};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const V: usize = 64;
@@ -41,12 +44,9 @@ const TOKENS: [u32; 10] = [3, 17, 63, 0, 42, 11, 7, 51, 1, 29];
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn tmp_dir(tag: &str) -> PathBuf {
+fn tmp_dir(tag: &str) -> TmpPath {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!("rustmlx-hyb-ft-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    TmpPath::dir("rustmlx-hyb-ft", &format!("{tag}-{n}"))
 }
 
 fn bits(a: &Array) -> Vec<u32> {

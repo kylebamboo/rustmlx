@@ -8,145 +8,12 @@
 //! suffix runs (`": "`, `",\n  "`, required keys) without evaluating `blk.N`'s 248k-row `lm_head`.
 
 use super::{Qwen4MtpHead, Qwen4MtpState};
-use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
+use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
+pub use crate::mtp::{DraftPolicy, DraftSampling, MtpRequestStats};
+use crate::mtp::{PickedDraft, note_forced_token, pick_draft_token_with_arrays};
 use crate::nn::LlamaModel;
-use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
+use crate::random::SamplerState;
 use crate::{Array, Error, Result};
-
-/// Explicit policy controlling whether MTP drafting uses greedy argmax or coupled Philox sampling.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DraftPolicy {
-    /// Always draft with greedy argmax (highest acceptance on low temperatures and tight grammars).
-    Greedy,
-    /// Always use coupled Philox sampling when `temperature > 0.0`.
-    CoupledStochastic,
-    /// Stay greedy at low temperature or under active grammar, and only enable coupled stochastic
-    /// drafting when `temperature >= min_temp` and rolling acceptance rate stays `>= min_accept_rate`.
-    Adaptive {
-        min_temp: f32,
-        min_accept_rate: f32,
-        allow_under_grammar: bool,
-    },
-}
-
-impl Default for DraftPolicy {
-    fn default() -> Self {
-        Self::Adaptive {
-            min_temp: 0.5,
-            min_accept_rate: 0.55,
-            allow_under_grammar: false,
-        }
-    }
-}
-
-impl DraftPolicy {
-    /// Decide whether a draft step should use coupled Philox stochastic sampling vs greedy argmax.
-    pub fn use_stochastic(
-        self,
-        temperature: f32,
-        grammar_active: bool,
-        rolling_accept_rate: Option<f32>,
-    ) -> bool {
-        if !(temperature > 0.0 && temperature.is_finite()) {
-            return false;
-        }
-        match self {
-            Self::Greedy => false,
-            Self::CoupledStochastic => true,
-            Self::Adaptive { min_temp, min_accept_rate, allow_under_grammar } => {
-                if temperature < min_temp || (grammar_active && !allow_under_grammar) {
-                    return false;
-                }
-                rolling_accept_rate.is_none_or(|r| r >= min_accept_rate)
-            }
-        }
-    }
-}
-
-/// Per-request speculative MTP & forced-run telemetry (always recorded even under greedy drafting).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MtpRequestStats {
-    pub proposed: usize,
-    pub accepted: usize,
-    pub draft_steps: usize,
-    pub forced_tokens: usize,
-    pub rolling_accept_ema: Option<f32>,
-}
-
-impl MtpRequestStats {
-    pub fn record_step(&mut self, proposed: usize, accepted: usize) {
-        self.draft_steps += 1;
-        self.proposed += proposed;
-        self.accepted += accepted;
-        if proposed > 0 {
-            let step_rate = accepted as f32 / proposed as f32;
-            self.rolling_accept_ema = Some(match self.rolling_accept_ema {
-                Some(prev) => 0.10 * step_rate + 0.90 * prev,
-                None => step_rate,
-            });
-        }
-    }
-
-    pub fn accept_rate(&self) -> Option<f32> {
-        (self.proposed > 0).then_some(self.accepted as f32 / self.proposed as f32)
-    }
-
-    pub fn rolling_accept_rate(&self) -> Option<f32> {
-        self.rolling_accept_ema.or_else(|| self.accept_rate())
-    }
-
-    pub fn log_suffix(&self) -> String {
-        if self.proposed == 0 && self.forced_tokens == 0 {
-            return String::new();
-        }
-        let pct = self.accept_rate().map_or(0.0, |r| 100.0 * r);
-        format!(
-            ", mtp={}/{} ({pct:.1}%, steps={}, forced={})",
-            self.accepted, self.proposed, self.draft_steps, self.forced_tokens
-        )
-    }
-}
-
-/// Coupled stochastic sampling context for MTP drafting: when `params.temperature > 0.0`, MTP
-/// samples each draft token with the **exact same Philox key** (`Key::new(seed).fold_in(step)`)
-/// that the target verifier uses, matching target draws under common random numbers while keeping
-/// exact-match verification strictly `0-ULP` lossless.
-pub struct DraftSampling<'a> {
-    pub params: &'a SamplerChainParams,
-    pub state: &'a SamplerState,
-    pub seed: u64,
-    pub base_step: usize,
-}
-
-enum PickedDraft {
-    Token(u32),
-    DeadEnd,
-}
-
-fn sample_draft_row(
-    row: &mut [f32],
-    ds: &DraftSampling<'_>,
-    local_state: &mut SamplerState,
-    draft_offset: usize,
-) -> Result<u32> {
-    let step = ds.base_step.saturating_add(draft_offset);
-    let s32 = u32::try_from(step)
-        .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-    let key = Key::new(ds.seed).fold_in(s32);
-    sample_chain_f32_in_place(row, ds.params, local_state, key)
-}
-
-fn note_forced_token(ds: Option<&DraftSampling<'_>>, local_state: &mut Option<SamplerState>, tok: u32) {
-    if let (Some(ds), Some(st)) = (ds, local_state.as_mut()) {
-        if ds.params.mirostat == 2 {
-            st.mirostat_mu = reference::ops::add(
-                st.mirostat_mu,
-                reference::ops::mul(ds.params.mirostat_eta, ds.params.mirostat_tau),
-            );
-        }
-        st.accept(tok);
-    }
-}
 
 fn pick_draft_token(
     state: &Qwen4MtpState,
@@ -157,85 +24,15 @@ fn pick_draft_token(
     local_state: &mut Option<SamplerState>,
     draft_offset: usize,
 ) -> Result<PickedDraft> {
-    let stochastic = sampling.filter(|s| s.params.temperature > 0.0);
-    if let Some((probe, trie)) = grammar.as_mut() {
-        let vocab = *logits
-            .shape()
-            .last()
-            .ok_or_else(|| Error::InvalidArgument("MTP draft logits expects >= 1-D".into()))?;
-        match probe.prepare_draft_mask(vocab, trie) {
-            Ok(DraftMaskPlan::Forced(only_tok)) => {
-                let mut roots = state.arrays();
-                roots.push(cur_hc);
-                crate::eval(&roots)?;
-                note_forced_token(stochastic, local_state, only_tok);
-                return Ok(PickedDraft::Token(only_tok));
-            }
-            Ok(DraftMaskPlan::Multiple) => {
-                let mut roots = state.arrays();
-                roots.push(cur_hc);
-                roots.push(logits);
-                crate::eval(&roots)?;
-                let tok = if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
-                    let row = probe.masked_row_evaluated(logits)?;
-                    let t = sample_draft_row(row, ds, st, draft_offset)?;
-                    st.accept(t);
-                    t
-                } else {
-                    probe.masked_argmax_evaluated(logits)?
-                };
-                return Ok(PickedDraft::Token(tok));
-            }
-            Ok(DraftMaskPlan::Dormant) => {}
-            Err(_) => {
-                let mut roots = state.arrays();
-                roots.push(cur_hc);
-                crate::eval(&roots)?;
-                return Ok(PickedDraft::DeadEnd);
-            }
-        }
-    }
-    if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
-        // Stay on GPU (1 u32 readback, zero 1 MB CPU copy) when basic sampling params apply.
-        let step = ds.base_step.saturating_add(draft_offset);
-        let s32 = u32::try_from(step)
-            .map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
-        let key = Key::new(ds.seed).fold_in(s32);
-        let v = *logits.shape().last().unwrap_or(&0);
-        if ds.params.is_basic()
-            && logits.device() == crate::Device::Gpu
-            && v > 0
-            && v <= kernels::MAX_ROW
-        {
-            let sp = crate::random::SamplingParams {
-                temperature: ds.params.temperature,
-                top_k: ds.params.top_k,
-                top_p: ds.params.top_p,
-            };
-            let sampled = crate::random::sample(logits, &sp, key)?;
-            let mut roots = state.arrays();
-            roots.push(cur_hc);
-            roots.push(&sampled);
-            crate::eval(&roots)?;
-            let t = sampled.to_bits()?[0];
-            st.accept(t);
-            return Ok(PickedDraft::Token(t));
-        }
-        let mut roots = state.arrays();
-        roots.push(cur_hc);
-        roots.push(logits);
-        crate::eval(&roots)?;
-        let mut row = logits.to_vec()?;
-        let t = sample_draft_row(&mut row, ds, st, draft_offset)?;
-        st.accept(t);
-        return Ok(PickedDraft::Token(t));
-    }
-    let arg = logits.try_argmax(-1)?;
-    let mut roots = state.arrays();
-    roots.push(cur_hc);
-    roots.push(&arg);
-    crate::eval(&roots)?;
-    Ok(PickedDraft::Token(arg.to_bits()?[0]))
+    pick_draft_token_with_arrays(
+        state.arrays(),
+        cur_hc,
+        logits,
+        grammar,
+        sampling,
+        local_state,
+        draft_offset,
+    )
 }
 
 impl Qwen4MtpHead {

@@ -18,9 +18,9 @@ fn push_lin_bits(l: &Linear, out: &mut Vec<Vec<u32>>) {
             }
         }
         Linear::Gguf { w, bias } => {
-            let (a, b) = w.planes();
-            out.push(bits(a));
-            out.push(bits(b));
+            for a in w.distinct_planes() {
+                out.push(bits(a));
+            }
             if let Some(bi) = bias {
                 out.push(bits(bi));
             }

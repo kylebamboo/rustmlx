@@ -1,9 +1,13 @@
 //! Hugging Face safetensors directory -> GGUF (`rustmlx::hf_to_gguf`) on tiny synthetic
 //! llama / qwen2 / qwen3 checkpoints generated here (no committed weights): the converted file
 //! loads with logits bit-identical to loading the directory, its tokenizer encodes as the
-//! directory's, and the metadata, names, types and permutation are llama.cpp's. Ignored: the
-//! comparison with `convert_hf_to_gguf.py` output on a real directory. docs/QUANTIZE_SAFETENSORS.md.
+//! directory's, and the metadata, names, types and permutation are the GGUF reference's. Ignored: the
+//! comparison with the reference converter's output on a real directory. docs/QUANTIZE_SAFETENSORS.md.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
 
 use reference::rng::Rng;
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
@@ -26,17 +30,14 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-hf2gguf-{}", std::process::id())).join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp(name: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-hf2gguf", name)
 }
 
 /// A synthetic checkpoint directory of `arch` with weights of safetensors dtype `dt`, its
 /// tokenizer from the fixtures (llama: the Llama 3 one; qwen: the Qwen one without the added
 /// token that reuses a vocabulary id). `tied`: no lm_head.weight.
-fn make_dir(name: &str, arch: HfArch, dt: Dtype, tied: bool) -> PathBuf {
+fn make_dir(name: &str, arch: HfArch, dt: Dtype, tied: bool) -> TmpPath {
     let dir = tmp(name);
     let mut r = Rng::new(name.len() as u64 * 7 + 1);
     let mut tensors: Vec<(String, Array)> = vec![];
@@ -237,7 +238,7 @@ fn converted_models_load_with_bit_identical_logits() {
             assert_eq!(g.get("tokenizer.ggml.eos_token_id"), Some(&Value::U32(1)));
             assert_eq!(g.get("tokenizer.ggml.add_bos_token"), Some(&Value::Bool(true)));
         }
-        // the GGUF tokenizer (llama.cpp semantics) encodes plain text as tokenizer.json does
+        // the GGUF tokenizer (GGUF reference semantics) encodes plain text as tokenizer.json does
         let tj = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
         let tg = Tokenizer::from_gguf(&g).unwrap();
         for s in ["Hello world, it's 2024!", "  the quick\tbrown fox\n\njumps"] {
@@ -309,7 +310,7 @@ fn refusals() {
     assert!(e.to_string().contains("num_key_value_heads"), "{e}");
     let e = try_cfg(&|c| c.replace("\"vocab_size\"", "\"num_experts\": 8, \"vocab_size\""), "moe").unwrap_err();
     assert!(e.to_string().contains("num_experts"), "{e}");
-    // the fixture tokenizer's fingerprint is not llama.cpp's: refused without an explicit pre
+    // the fixture tokenizer's fingerprint is not the GGUF reference's: refused without an explicit pre
     let out = base.join("nopre.gguf");
     let e = convert_hf_dir(&base, &out, &ConvertOptions::new(GgmlType::F16)).unwrap_err();
     assert!(e.to_string().contains("fingerprint"), "{e}");
@@ -330,7 +331,115 @@ fn refusals() {
     assert!(e.to_string().contains("model.visual.proj.weight"), "{e}");
 }
 
-/// The fingerprint `convert_hf_to_gguf.py` computes (`get_vocab_base_pre`: SHA-256 of the ids
+/// Llama 3.1 `rope_scaling` `rope_type: "llama3"`: the file is the one without scaling plus the
+/// reference's generated `rope_freqs.weight` (F32 `[head_dim / 2]`, first), whose bytes are
+/// torch's (`tests/fixtures/llama3_rope_freqs.json`, head_dim 16); no RoPE key is added.
+/// Incomplete, unknown or contradictory llama3 parameters, and llama3 on qwen, are refused.
+#[test]
+fn llama3_rope_scaling_writes_the_reference_rope_freqs() {
+    let base = make_dir("llamathree", HfArch::Llama, Dtype::F16, false);
+    let cfg = std::fs::read_to_string(base.join("config.json")).unwrap();
+    // a fixed name: general.name otherwise comes from each directory's name
+    let o = || ConvertOptions { name: Some("Llama31".into()), ..opts(GgmlType::F16, HfArch::Llama) };
+    let scaling = r#""rope_scaling": {"factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192, "rope_type": "llama3"}, "rope_theta""#;
+    let with = |rs: &str, tag: &str| {
+        let dir = tmp(tag);
+        for e in std::fs::read_dir(&base).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x != "gguf") {
+                std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        std::fs::write(dir.join("config.json"), cfg.replace("\"rope_theta\"", rs)).unwrap();
+        let out = dir.join("out.gguf");
+        convert_hf_dir(&dir, &out, &o()).map(|_| (out, dir))
+    };
+    let plain = base.join("plain.gguf");
+    convert_hf_dir(&base, &plain, &o()).unwrap();
+    let (out, _out_dir) = with(scaling, "llamathree-scaled").unwrap();
+    let (a, b) = (Gguf::open(&plain, Device::Cpu).unwrap(), Gguf::open(&out, Device::Cpu).unwrap());
+    let rf = &b.tensors()[0];
+    assert_eq!((rf.name.as_str(), rf.ty, rf.dims.as_slice()), ("rope_freqs.weight", GgmlType::F32, &[HD / 2][..]));
+    let hex: String = b.raw_bytes("rope_freqs.weight").unwrap().iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(hex, "0000803f0000803f0000803f0000803f2e732c40000000410000004100000041");
+    assert_eq!(b.tensors().len(), a.tensors().len() + 1);
+    for t in a.tensors() {
+        assert_eq!(a.raw_bytes(&t.name).unwrap(), b.raw_bytes(&t.name).unwrap(), "{}", t.name);
+    }
+    // only general.size_label can change (one more parameter count): here it does not
+    assert_eq!(format!("{:?}", a.header().metadata), format!("{:?}", b.header().metadata));
+    // `type` alone, as older configs write it, is the same
+    let (legacy, _legacy_dir) = with(&scaling.replace("\"rope_type\"", "\"type\""), "llamathree-type").unwrap();
+    assert_eq!(std::fs::read(&legacy).unwrap(), std::fs::read(&out).unwrap());
+    for (tag, rs) in [
+        ("nolow", scaling.replace("\"low_freq_factor\": 1.0, ", "")),
+        ("extra", scaling.replace("\"factor\": 8.0", "\"factor\": 8.0, \"beta_fast\": 32")),
+        ("inverted", scaling.replace("\"high_freq_factor\": 4.0", "\"high_freq_factor\": 0.5")),
+        ("negative", scaling.replace("\"factor\": 8.0", "\"factor\": -8.0")),
+        ("mixed", scaling.replace("\"rope_type\": \"llama3\"", "\"rope_type\": \"llama3\", \"type\": \"linear\"")),
+        ("theta", scaling.replace("\"rope_type\"", "\"rope_theta\": 10000.0, \"rope_type\"")),
+        ("both", scaling.replace("\"rope_scaling\"", "\"rope_parameters\": {\"rope_type\": \"default\"}, \"rope_scaling\"")),
+    ] {
+        let e = with(&rs, &format!("llamathree-{tag}")).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{tag}: {e}");
+    }
+    let q = make_dir("qwenllamathree", HfArch::Qwen3, Dtype::F16, true);
+    let qcfg = std::fs::read_to_string(q.join("config.json")).unwrap();
+    std::fs::write(q.join("config.json"), qcfg.replace("\"rope_theta\"", scaling)).unwrap();
+    let e = convert_hf_dir(&q, &q.join("o.gguf"), &opts(GgmlType::F16, HfArch::Qwen3)).unwrap_err();
+    assert!(e.to_string().contains("RoPE scaling"), "{e}");
+}
+
+/// A converted Llama 3.1 GGUF loads: `rope_freqs.weight` becomes llama.cpp's per-frequency
+/// divisors (`Scaling::FreqDivisors`). Its logits are bit-identical, on CPU and GPU, to the
+/// directory's model with the same divisors, and GPU == CPU. Against the directory's own llama3
+/// scaling (HF's formula in f64) they are not bit-exact in general: the converter rounds each
+/// smoothed-band factor to f32 (torch), so those inverse frequencies differ by up to ~5e-7
+/// relative. Over 300 positions here most logits differ in their low bits, by at most 2.3e-5 with
+/// the largest |logit| 4.05; the test bounds it at 1e-4 of the largest |logit|.
+#[test]
+fn llama31_gguf_loads_with_rope_freqs() {
+    let dir = make_dir("llamathreeload", HfArch::Llama, Dtype::F32, false);
+    let cfg = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let scaling = r#""rope_scaling": {"factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192, "rope_type": "llama3"}, "rope_theta""#;
+    std::fs::write(dir.join("config.json"), cfg.replace("\"rope_theta\"", scaling)).unwrap();
+    let out = dir.join("out.gguf");
+    convert_hf_dir(&dir, &out, &opts(GgmlType::F32, HfArch::Llama)).unwrap();
+    let divisors: Vec<f32> = Gguf::open(&out, Device::Cpu).unwrap().array("rope_freqs.weight").unwrap().to_vec().unwrap();
+    let tokens: Vec<u32> = (0..300u32).map(|i| (i * 37 + 11) % V as u32).collect();
+    let run = |m: &LlamaModel| -> Vec<f32> { m.forward(&tokens, &mut m.new_cache(), false).unwrap().to_vec().unwrap() };
+    let mut gguf_logits = vec![];
+    for dev in [Device::Cpu, Device::Gpu] {
+        let g = Gguf::open(&out, dev).unwrap().load_model().unwrap();
+        assert_eq!(g.config.rope_scaling, rustmlx::rope::Scaling::FreqDivisors { divisors: divisors.clone() });
+        let lg = run(&g);
+        let mut d = LlamaModel::load(&dir, dev).unwrap();
+        let hf = run(&d);
+        d.config.rope_scaling = rustmlx::rope::Scaling::FreqDivisors { divisors: divisors.clone() };
+        assert!(same_bits(&run(&d), &lg), "{dev:?}: GGUF logits differ from the directory's with the same divisors");
+        let maxa = hf.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        let maxd = hf.iter().zip(&lg).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(maxd <= 1e-4 * maxa, "{dev:?}: max |diff| {maxd} vs llama3 scaling (max |logit| {maxa})");
+        gguf_logits.push(lg);
+    }
+    assert!(same_bits(&gguf_logits[0], &gguf_logits[1]), "GGUF CPU != GPU");
+    // another scaling on top of rope_freqs stays refused
+    let g = Gguf::open(&out, Device::Cpu).unwrap();
+    let mut md = g.header().metadata.clone();
+    md.push(("llama.rope.scaling.type".into(), Value::String("linear".into())));
+    md.push(("llama.rope.scaling.factor".into(), Value::F32(2.0)));
+    let specs: Vec<_> = g.tensors().iter().map(|t| rustmlx::gguf_write::TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
+    let bad = dir.join("bad.gguf");
+    let mut w = rustmlx::gguf_write::GgufWriter::new(std::fs::File::create(&bad).unwrap(), &md, specs).unwrap();
+    for t in g.tensors() {
+        w.write_tensor(&g.raw_bytes(&t.name).unwrap()).unwrap();
+    }
+    w.finish().unwrap();
+    let e = Gguf::open(&bad, Device::Cpu).unwrap().load_model().err().unwrap();
+    assert!(e.to_string().contains("RoPE scaling"), "{e}");
+}
+
+/// The fingerprint the reference converter computes (`get_vocab_base_pre`: SHA-256 of the ids
 /// of its check text) on the fixture tokenizers, as Hugging Face `tokenizers` gives it
 /// (measured with transformers 4.57.6): our tokenizer.json implementation reproduces it.
 #[test]
@@ -379,24 +488,85 @@ fn converter_fingerprint_follows_transformers_add_prefix_space() {
     }
 }
 
-/// A real directory against `convert_hf_to_gguf.py`: `RUSTMLX_HF_DIR` (a supported checkpoint)
+/// A `LlamaTokenizerFast` config (DeepSeek-R1-Distill-Qwen) makes transformers replace the
+/// post-processor with a bos/eos template, so the converter's fingerprint covers the bos: the
+/// hash equals that of the same tokenizer.json carrying the template explicitly. The class's
+/// default `"<unk>"` token (not in the vocabulary) is refused.
+#[test]
+fn converter_fingerprint_follows_llama_tokenizer_fast_bos() {
+    let tj = rustmlx::json::parse(&std::fs::read_to_string(fixtures().join("tokenizer_qwen.json")).unwrap()).unwrap();
+    let tmpl = |single: &str, specials: &str| {
+        let mut t = tj.clone();
+        if let rustmlx::json::Json::Object(o) = &mut t {
+            let pp = format!(r#"{{"type":"TemplateProcessing","single":[{single}],"pair":[],"special_tokens":{{{specials}}}}}"#);
+            o.iter_mut().find(|(k, _)| k == "post_processor").unwrap().1 = rustmlx::json::parse(&pp).unwrap();
+        }
+        t.to_json()
+    };
+    let (a, bos, eos) = (
+        r#"{"Sequence":{"id":"A","type_id":0}}"#,
+        r#"{"SpecialToken":{"id":"<|im_start|>","type_id":0}}"#,
+        r#"{"SpecialToken":{"id":"<|im_end|>","type_id":0}}"#,
+    );
+    let (sb, se) = (r#""<|im_start|>":{"id":"<|im_start|>","ids":[1],"tokens":["<|im_start|>"]}"#, r#""<|im_end|>":{"id":"<|im_end|>","ids":[2],"tokens":["<|im_end|>"]}"#);
+    let cfg = |extra: &str| format!(r#"{{"tokenizer_class":"LlamaTokenizerFast","bos_token":"<|im_start|>","eos_token":{{"content":"<|im_end|>"}}{extra}}}"#);
+    let hash = |i: usize, tok: String, config: Option<String>| {
+        let dir = tmp(&format!("llamafast{i}"));
+        std::fs::write(dir.join("tokenizer.json"), tok).unwrap();
+        if let Some(c) = config {
+            std::fs::write(dir.join("tokenizer_config.json"), c).unwrap();
+        }
+        dir_pre_tokenizer_hash(&dir)
+    };
+    let plain = hash(0, tj.to_json(), None).unwrap();
+    for (i, (extra, single, specials)) in [
+        (r#","unk_token":null"#, format!("{bos},{a}"), sb.to_string()),
+        (r#","unk_token":"<|endoftext|>","add_bos_token":true"#, format!("{bos},{a}"), sb.to_string()),
+        (r#","unk_token":null,"add_eos_token":true"#, format!("{bos},{a},{eos}"), format!("{sb},{se}")),
+        (r#","unk_token":null,"add_bos_token":false,"add_eos_token":true"#, format!("{a},{eos}"), se.to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let want = hash(10 + i, tmpl(&single, &specials), None).unwrap();
+        assert_ne!(want, plain);
+        assert_eq!(hash(20 + i, tj.to_json(), Some(cfg(extra))).unwrap(), want, "{extra}");
+    }
+    // nothing to add: the tokenizer.json encoding
+    assert_eq!(hash(30, tj.to_json(), Some(cfg(r#","unk_token":null,"add_bos_token":false"#))).unwrap(), plain);
+    for (i, extra) in ["", r#","unk_token":"<unk>""#].into_iter().enumerate() {
+        let e = hash(40 + i, tj.to_json(), Some(cfg(extra))).unwrap_err();
+        assert!(e.to_string().contains("unk_token"), "{e}");
+    }
+}
+
+/// The DeepSeek-R1-Distill-Qwen tokenizer (`RUSTMLX_DEEPSEEK_R1_QWEN_DIR`, any size) gets the
+/// reference converter's `deepseek-r1-qwen` fingerprint (its table's hash, bos included).
+#[test]
+#[ignore = "needs RUSTMLX_DEEPSEEK_R1_QWEN_DIR (a DeepSeek-R1-Distill-Qwen checkpoint directory)"]
+fn deepseek_r1_qwen_fingerprint_matches_the_reference_table() {
+    let dir = PathBuf::from(std::env::var("RUSTMLX_DEEPSEEK_R1_QWEN_DIR").expect("RUSTMLX_DEEPSEEK_R1_QWEN_DIR"));
+    assert_eq!(dir_pre_tokenizer_hash(&dir).unwrap(), "b3f499bb4255f8ca19fccd664443283318f2fd2414d5e0b040fbdd0cc195d6c5");
+}
+
+/// A real directory against the reference converter: `RUSTMLX_HF_DIR` (a supported checkpoint)
 /// and `RUSTMLX_HF_GGUF_{F16,BF16,F32}` (any subset): the converter's outputs of it with that
 /// `--outtype`, run on the same directory path (the name keys come from its last component, its
 /// README.md model card and config.json's `_name_or_path`). Whole files must be byte-identical.
 /// Also checks the
 /// F16/BF16/F32-lossless one loads with logits bit-identical to the directory.
 #[test]
-#[ignore = "needs RUSTMLX_HF_DIR and RUSTMLX_HF_GGUF_* (convert_hf_to_gguf.py outputs)"]
-fn agrees_with_convert_hf_to_gguf() {
+#[ignore = "needs RUSTMLX_HF_DIR and RUSTMLX_HF_GGUF_* (reference converter outputs)"]
+fn agrees_with_reference_converter() {
     let dir = PathBuf::from(std::env::var("RUSTMLX_HF_DIR").expect("RUSTMLX_HF_DIR"));
     let mut any = false;
     for (ot, env) in [(GgmlType::F16, "F16"), (GgmlType::BF16, "BF16"), (GgmlType::F32, "F32")] {
         let Ok(theirs) = std::env::var(format!("RUSTMLX_HF_GGUF_{env}")) else { continue };
         any = true;
-        let out = std::env::temp_dir().join(format!("rustmlx-hf2gguf-real-{}-{env}.gguf", std::process::id()));
+        let out = TmpPath::new("rustmlx-hf2gguf-real", &format!("{env}.gguf"));
         convert_hf_dir(&dir, &out, &ConvertOptions::new(ot)).unwrap();
         let same = std::fs::read(&out).unwrap() == std::fs::read(&theirs).unwrap();
-        println!("{env}: whole file identical to convert_hf_to_gguf.py: {same}");
+        println!("{env}: whole file identical to the reference converter: {same}");
         if !same {
             let (a, b) = (Gguf::open(&out, Device::Cpu).unwrap(), Gguf::open(&theirs, Device::Cpu).unwrap());
             for (k, v) in &a.header().metadata {

@@ -1,0 +1,329 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "shell",
+    "description": "Run a shell command",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string",
+       "description": "command"
+      },
+      "timeout": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "lines": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       }
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "description": "Write a file",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      },
+      "options": {
+       "type": "object",
+       "properties": {
+        "mode": {
+         "type": "string"
+        },
+        "append": {
+         "type": "boolean"
+        }
+       }
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  }
+ ],
+ "models": {
+  "qwen4": {
+   "family": "Qwen4Xml",
+   "cases": [
+    {
+     "answer": "<tool_call>\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\":\"ls -la\",\"timeout\":5}"
+      ]
+     ]
+    },
+    {
+     "answer": "I'll write it.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/é.rs\n</parameter>\n<parameter=content>\nfn main() {\n    println!(\"hi\");\n}\n\n</parameter>\n<parameter=options>\n{\"mode\": \"w\", \"append\": false}\n</parameter>\n</function>\n</tool_call>",
+     "content": "I'll write it.",
+     "calls": [
+      [
+       "write_file",
+       "{\"path\":\"src/é.rs\",\"content\":\"fn main() {\\n    println!(\\\"hi\\\");\\n}\\n\",\"options\":{\"mode\": \"w\", \"append\": false}}"
+      ]
+     ]
+    },
+    {
+     "answer": "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=lines>\n[1, 2]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=shell>\n<parameter=command>\n  indented \"quoted\" \n</parameter>\n</function>\n</tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "read_file",
+       "{\"path\":\"a.txt\",\"lines\":[1, 2]}"
+      ],
+      [
+       "shell",
+       "{\"command\":\"  indented \\\"quoted\\\" \"}"
+      ]
+     ]
+    },
+    {
+     "answer": "<tool_call>\n<function=write_file>\n<parameter=path>\nx\n</parameter>\n<parameter=content>\n\n</parameter>\n</function>\n</tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "write_file",
+       "{\"path\":\"x\",\"content\":\"\"}"
+      ]
+     ]
+    },
+    {
+     "answer": "No tools needed.",
+     "content": "No tools needed.",
+     "calls": []
+    }
+   ]
+  },
+  "qwen35": {
+   "family": "Qwen4Xml",
+   "cases": [
+    {
+     "answer": "<tool_call>\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\":\"ls -la\",\"timeout\":5}"
+      ]
+     ]
+    },
+    {
+     "answer": "Let me check.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\n日本語.txt\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=shell>\n<parameter=command>\ncat a | grep \"x\"\n</parameter>\n</function>\n</tool_call>",
+     "content": "Let me check.",
+     "calls": [
+      [
+       "read_file",
+       "{\"path\":\"日本語.txt\"}"
+      ],
+      [
+       "shell",
+       "{\"command\":\"cat a | grep \\\"x\\\"\"}"
+      ]
+     ]
+    }
+   ]
+  },
+  "qwen3": {
+   "family": "QwenJson",
+   "cases": [
+    {
+     "answer": "<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls -la\", \"timeout\": 5}}\n</tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\": \"ls -la\", \"timeout\": 5}"
+      ]
+     ]
+    },
+    {
+     "answer": "Sure.\n<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"ü.txt\", \"content\": \"line1\\nline2\", \"options\": {\"mode\": \"w\", \"append\": true}}}\n</tool_call>\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>",
+     "content": "Sure.\n",
+     "calls": [
+      [
+       "write_file",
+       "{\"path\": \"ü.txt\", \"content\": \"line1\\nline2\", \"options\": {\"mode\": \"w\", \"append\": true}}"
+      ],
+      [
+       "read_file",
+       "{\"path\": \"a.txt\"}"
+      ]
+     ]
+    },
+    {
+     "answer": "Plain answer.",
+     "content": "Plain answer.",
+     "calls": []
+    }
+   ]
+  },
+  "glm47": {
+   "family": "Glm",
+   "cases": [
+    {
+     "answer": "<tool_call>shell<arg_key>command</arg_key><arg_value>ls -la</arg_value><arg_key>timeout</arg_key><arg_value>5</arg_value></tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\":\"ls -la\",\"timeout\":5}"
+      ]
+     ]
+    },
+    {
+     "answer": "<tool_call>write_file<arg_key>path</arg_key><arg_value>a b.txt</arg_value><arg_key>content</arg_key><arg_value>\n  two\nlines \n</arg_value><arg_key>options</arg_key><arg_value>{\"mode\": \"w\", \"append\": false}</arg_value></tool_call><tool_call>read_file<arg_key>path</arg_key><arg_value>é.txt</arg_value></tool_call>",
+     "content": "",
+     "calls": [
+      [
+       "write_file",
+       "{\"path\":\"a b.txt\",\"content\":\"\\n  two\\nlines \\n\",\"options\":{\"mode\": \"w\", \"append\": false}}"
+      ],
+      [
+       "read_file",
+       "{\"path\":\"é.txt\"}"
+      ]
+     ]
+    },
+    {
+     "answer": "Plain answer.",
+     "content": "Plain answer.",
+     "calls": []
+    }
+   ]
+  },
+  "muse": {
+   "family": "MuseAtem",
+   "cases": [
+    {
+     "answer": "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">a b.txt </atem:parameter>\n<atem:parameter name=\"lines\">[1, 2]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+     "content": "",
+     "calls": [
+      [
+       "read_file",
+       "{\"path\":\"a b.txt \",\"lines\":[1, 2]}"
+      ]
+     ]
+    },
+    {
+     "answer": "<atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">é.txt</atem:parameter>\n<atem:parameter name=\"content\">line1\n  \"two\"\n</atem:parameter>\n<atem:parameter name=\"options\">{\"mode\": \"w\", \"append\": true}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><atem:function_calls>\n<atem:invoke name=\"shell\">\n<atem:parameter name=\"command\">ls\n-la</atem:parameter>\n<atem:parameter name=\"timeout\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+     "content": "",
+     "calls": [
+      [
+       "write_file",
+       "{\"path\":\"é.txt\",\"content\":\"line1\\n  \\\"two\\\"\\n\",\"options\":{\"mode\": \"w\", \"append\": true}}"
+      ],
+      [
+       "shell",
+       "{\"command\":\"ls\\n-la\",\"timeout\":5}"
+      ]
+     ]
+    },
+    {
+     "answer": "All done.",
+     "content": "All done.",
+     "calls": []
+    }
+   ]
+  },
+  "inkling2": {
+   "family": "Inkling",
+   "cases": [
+    {
+     "answer": "read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\",\"lines\":[1]}}",
+     "content": "",
+     "calls": [
+      [
+       "read_file",
+       "{\"path\":\"a.txt\",\"lines\":[1]}"
+      ]
+     ]
+    },
+    {
+     "answer": "shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"command\":\"echo \\\"é\\\"\\n\"}}write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"path\":\"b\",\"content\":\"\",\"options\":{\"mode\":\"a\",\"append\":true}}}",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\":\"echo \\\"é\\\"\\n\"}"
+      ],
+      [
+       "write_file",
+       "{\"path\":\"b\",\"content\":\"\",\"options\":{\"mode\":\"a\",\"append\":true}}"
+      ]
+     ]
+    }
+   ]
+  },
+  "gemma4": {
+   "family": "Gemma4",
+   "cases": [
+    {
+     "answer": "<|tool_call>call:shell{command:<|\"|>ls -la<|\"|>,timeout:5}<tool_call|>",
+     "content": "",
+     "calls": [
+      [
+       "shell",
+       "{\"command\":\"ls -la\",\"timeout\":5}"
+      ]
+     ]
+    },
+    {
+     "answer": "Checking.<|tool_call>call:write_file{content:<|\"|> x, \"y\"\n<|\"|>,options:{append:false,mode:<|\"|>w<|\"|>},path:<|\"|>a{b}.txt<|\"|>}<tool_call|>",
+     "content": "Checking.",
+     "calls": [
+      [
+       "write_file",
+       "{\"content\":\" x, \\\"y\\\"\\n\",\"options\":{\"append\":false,\"mode\":\"w\"},\"path\":\"a{b}.txt\"}"
+      ]
+     ]
+    },
+    {
+     "answer": "Plain answer.",
+     "content": "Plain answer.",
+     "calls": []
+    }
+   ]
+  }
+ }
+}

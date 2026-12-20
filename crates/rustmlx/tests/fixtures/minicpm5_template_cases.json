@@ -1,0 +1,322 @@
+{
+ "user": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true
+  },
+  "out": "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "nothink": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "enable_thinking": false
+  },
+  "out": "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ "system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true
+  },
+  "out": "<s><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "history_think": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nhm\n</think>\n\nA1"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true
+  },
+  "out": "<s><|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\nhm\n</think>\n\nA1<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "history_plain": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true
+  },
+  "out": "<s><|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nA1<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "reasoning_field": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "A1",
+     "reasoning_content": "why"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": false
+  },
+  "out": "<s><|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\nwhy\n</think>\n\nA1<|im_end|>\n"
+ },
+ "tools": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather?"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "out": "<s><|im_start|>system\nTools:\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\nCall with <function name=\"NAME\"><param name=\"KEY\">VALUE</param></function>.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tools_system": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be terse."
+    },
+    {
+     "role": "user",
+     "content": "Weather?"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "out": "<s><|im_start|>system\nBe terse.\n\nTools:\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\nCall with <function name=\"NAME\"><param name=\"KEY\">VALUE</param></function>.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "tools_marker": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "A <tool_def_sep> B"
+    },
+    {
+     "role": "user",
+     "content": "Weather?"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "out": "<s><|im_start|>system\nA Tools:\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\nCall with <function name=\"NAME\"><param name=\"KEY\">VALUE</param></function>. B<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "calls": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "w"
+    },
+    {
+     "role": "assistant",
+     "content": "ok",
+     "tool_calls": [
+      {
+       "id": "c",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "days": 3,
+         "note": "a<b\nc"
+        }
+       }
+      },
+      {
+       "id": "c",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "sunny"
+    },
+    {
+     "role": "tool",
+     "content": "rain"
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "out": "<s><|im_start|>system\nTools:\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\nCall with <function name=\"NAME\"><param name=\"KEY\">VALUE</param></function>.<|im_end|>\n<|im_start|>user\nw<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nok\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"days\">3</param><param name=\"note\"><![CDATA[a<b\nc]]></param></function>\n<function name=\"get_weather\"><param name=\"city\">Rome</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response>\n<tool_response>\nrain\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ "call_no_text": {
+  "ctx": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "w"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": {
+      "t": 21
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "add_generation_prompt": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  "out": "<s><|im_start|>system\nTools:\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\nCall with <function name=\"NAME\"><param name=\"KEY\">VALUE</param></function>.<|im_end|>\n<|im_start|>user\nw<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"t\": 21}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ }
+}

@@ -18,7 +18,7 @@ pub(crate) fn kinds_json(kinds: &[bool]) -> String {
 
 /// A synthetic Qwen3.5 checkpoint (`model.language_model.*`, plus vision and MTP tensors that
 /// must be ignored); `kinds[i]` = layer i is linear. bf16, tied embeddings.
-pub(crate) fn synth_model(kinds: &[bool], seed: u64, tag: &str) -> PathBuf {
+pub(crate) fn synth_model(kinds: &[bool], seed: u64, tag: &str) -> TmpPath {
     let mut r = Rng::new(seed);
     let dt = Dtype::BF16;
     let mut ts: Vec<(String, Vec<f32>, Vec<usize>, Dtype)> = vec![];
@@ -51,8 +51,7 @@ pub(crate) fn synth_model(kinds: &[bool], seed: u64, tag: &str) -> PathBuf {
     add(&mut ts, &mut r, format!("{p}.norm.weight"), vec![D], 0.3, dt);
     add(&mut ts, &mut r, "model.visual.patch_embed.proj.weight".into(), vec![8, 8], 1.0, dt);
     add(&mut ts, &mut r, "mtp.fc.weight".into(), vec![D, 2 * D], 1.0, dt);
-    let dir = std::env::temp_dir().join(format!("rustmlx-qwen35-{}-{tag}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TmpPath::dir("rustmlx-qwen35", tag);
     let cfg = format!(
         r#"{{"architectures":["Qwen3_5ForConditionalGeneration"],"model_type":"qwen3_5","tie_word_embeddings":true,
         "text_config":{{"model_type":"qwen3_5_text","hidden_size":{D},"num_hidden_layers":{},"num_attention_heads":{H},

@@ -8,12 +8,19 @@
 //! - Atomic chunked prefill equivalence (`prefill_chunk: Some(3)`)
 //! - `ExecMode::Fast` (T1 fused mHC + T1 KDA + T1 matmuls) parity vs `ExecMode::Exact`.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::gguf::{GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::glm5::Glm5LayerKind;
 use rustmlx::kvcache::KvCacheConfig;
 use rustmlx::{Device, ExecMode, Result};
+
+/// `alloc::live_bytes` is process-wide: tests in this binary run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn f32_bytes(xs: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 4);
@@ -158,14 +165,15 @@ fn build_synthetic_glm5next_gguf(arch_name: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn write_temp_gguf(tag: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
-    let p = std::env::temp_dir().join(format!("rustmlx_test_{tag}_{}.gguf", std::process::id()));
+fn write_temp_gguf(tag: &str, bytes: &[u8]) -> Result<TmpPath> {
+    let p = TmpPath::new("rustmlx_test", &format!("{tag}.gguf"));
     std::fs::write(&p, bytes).map_err(|e| rustmlx::Error::Io(format!("write temp gguf: {e}")))?;
     Ok(p)
 }
 
 #[test]
 fn glm5next_gguf_hybrid_3to1_kda_dsa_mhc_end_to_end() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = build_synthetic_glm5next_gguf("glm5next")?;
     let path = write_temp_gguf("glm5next", &bytes)?;
     let tokens: [u32; 9] = [3, 17, 5, 42, 11, 28, 7, 19, 31];
@@ -239,5 +247,101 @@ fn glm5next_gguf_hybrid_3to1_kda_dsa_mhc_end_to_end() -> Result<()> {
     let _ = std::fs::remove_file(&alias_path);
     let alias_out = m_alias.forward(&tokens, &mut m_alias.new_cache(), true)?;
     assert_eq!(alias_out.to_bits()?, full_gpu.try_slice(0, 8, 9)?.to_bits()?);
+    Ok(())
+}
+
+/// GLM-5 keeps its blocks outside `model.layers`: taps, the contrastive probe, excision and the
+/// rank-k LoRA export are refused with an explicit `Unsupported` naming GLM-5.
+#[test]
+fn glm5_taps_and_abliteration_edits_are_refused() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use rustmlx::abliterate::{DirectionBundle, DirectionConfig, ExciseConfig, Rank1LoraConfig, excise_model, probe_contrastive, to_rank1_lora};
+    let bytes = build_synthetic_glm5next_gguf("glm5next")?;
+    let path = write_temp_gguf("glm5next_taps", &bytes)?;
+    let mut m = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    let tokens = [3u32, 17, 5, 42];
+    let unsupported = |r: Result<()>, what: &str| {
+        let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("not supported on") && e.contains("GLM-5"), "{what}: {e:?}");
+    };
+    unsupported(m.hidden_states_at(&tokens, &[0]).map(drop), "hidden_states_at");
+    unsupported(m.forward_tapped(&tokens, &mut m.new_cache(), false, 0).map(drop), "forward_tapped");
+    let sets = vec![tokens.to_vec()];
+    unsupported(probe_contrastive(&m, &sets, &sets, &[0], &DirectionConfig::default(), 1).map(drop), "probe_contrastive");
+    let bundle = DirectionBundle { hidden_size: m.config.hidden_size, layers: vec![] };
+    unsupported(excise_model(&mut m, &bundle, &ExciseConfig::dense_default(4)).map(drop), "excise_model");
+    unsupported(to_rank1_lora(&m, &bundle, &Rank1LoraConfig::default_for(4)).map(drop), "to_rank1_lora");
+    let cfg = rustmlx::abliterate::AutoSelectConfig::default();
+    unsupported(rustmlx::abliterate::auto_select(&mut m, &bundle, &sets, &sets, &cfg).map(drop), "auto_select");
+    unsupported(rustmlx::abliterate::SteerLayers::broadcast_all(&m).map(drop), "broadcast_all");
+    Ok(())
+}
+
+/// GLM-5 refuses steering: a control vector is refused when it is loaded (not at the first
+/// forward), naming GLM-5.
+#[test]
+fn glm5_control_vectors_are_refused_at_load() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); // loads move the allocator counters
+    let bytes = build_synthetic_glm5next_gguf("glm5next")?;
+    let path = write_temp_gguf("glm5next_cvec", &bytes)?;
+    let m = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    let d = m.config.hidden_size;
+    let cvec = std::env::temp_dir().join(format!("rustmlx_test_glm5_cvec_{}.gguf", std::process::id()));
+    let md = vec![("general.architecture".to_string(), Value::String("glm5next".into()))];
+    let spec = TensorSpec { name: "direction.1".into(), ty: GgmlType::F32, dims: vec![d] };
+    let mut w = GgufWriter::new(std::fs::File::create(&cvec).map_err(|e| rustmlx::Error::Io(e.to_string()))?, &md, vec![spec])?;
+    w.write_tensor(&vec![0u8; d * 4])?;
+    w.finish()?;
+    let r = rustmlx::steer::load_control_vectors(&[(cvec.display().to_string(), 1.0)], None, &m);
+    let _ = std::fs::remove_file(&cvec);
+    let e = r.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("steering is not supported on GLM-5"), "{e:?}");
+    Ok(())
+}
+
+/// GLM-5's forward does not apply adapters: LoRA and DPO trainers are refused when they are
+/// built, naming GLM-5.
+#[test]
+fn glm5_training_is_refused_at_construction() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner()); // loads move the allocator counters
+    let bytes = build_synthetic_glm5next_gguf("glm5next")?;
+    let path = write_temp_gguf("glm5next_train", &bytes)?;
+    let mut m = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(m.adapter_unsupported_arch(), Some("GLM-5"));
+    m.adapter = Some(rustmlx::lora::LoraAdapter::new(&m, rustmlx::lora::LoraConfig::default())?);
+    let lora = rustmlx::lora::LoraTrainer::new(&m, 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
+    let dpo = rustmlx::dpo::DpoTrainer::new(&m, rustmlx::dpo::DpoConfig::orpo(0.1), 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
+    for e in [lora, dpo] {
+        assert!(e.contains("training is not supported on GLM-5"), "{e:?}");
+    }
+    Ok(())
+}
+
+/// `weight_bytes()` covers the GLM-5 trunk (KDA / DSA mixers, mHC weights, norms, MLP / MoE live
+/// in `Glm5Extra`, not `LlamaModel::layers`): it holds at least every GGUF tensor's bytes and
+/// equals the bytes the loaded model keeps resident once the file is closed (router memory
+/// estimates and `/v1/models` read it).
+#[test]
+fn glm5_weight_bytes_counts_the_trunk() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = build_synthetic_glm5next_gguf("glm5next")?;
+    let path = write_temp_gguf("glm5next_weight_bytes", &bytes)?;
+    for dev in [Device::Gpu, Device::Cpu] {
+        let before = rustmlx::alloc::live_bytes();
+        let gguf = Gguf::open(&path, dev)?;
+        // every tensor of the fixture is F32
+        let tensor_bytes: usize = gguf.tensors().iter().map(|t| 4 * t.dims.iter().product::<usize>()).sum();
+        let model = gguf.load_model()?;
+        drop(gguf);
+        let resident = (rustmlx::alloc::live_bytes() - before).max(0) as usize;
+        let wb = model.weight_bytes();
+        assert!(wb >= tensor_bytes, "{dev:?}: weight_bytes {wb} < the GGUF's {tensor_bytes} tensor bytes");
+        assert_eq!(wb, resident, "{dev:?}: weight_bytes must equal the resident weight bytes");
+        assert_eq!(model.base_weight_bytes(), wb);
+    }
+    let _ = std::fs::remove_file(&path);
     Ok(())
 }

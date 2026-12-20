@@ -9,7 +9,8 @@
 //! rope's chain recomputed at the partner index; `fuse::rope`). Under an RMSNorm head the
 //! epilogue takes the body's `at` (the norm's stored output at any index of the row).
 
-use super::{HeadKind, MAX_DIMS, Member, Src, binary_struct, compare_struct, rope::RopeGen, unary_struct};
+use super::codegen::{Member, Src, binary_struct, compare_struct, unary_struct};
+use super::{HeadKind, MAX_DIMS, rope::RopeGen};
 use crate::array::Prim;
 use crate::layout::broadcast_strides;
 use crate::{Array, Dtype, Result};

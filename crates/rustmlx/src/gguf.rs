@@ -22,9 +22,9 @@
 //! `qwen2` and `qwen3` architectures, the MoE `qwen3moe` / `qwen2moe` (`gguf/moe.rs`), the
 //! Qwen3.5 hybrid `qwen35` (`gguf/hybrid.rs`), the hybrid MoE `qwen35moe`, and Qwen4 `qwen4exp`
 //! (`gguf/qwen4.rs`), from single-file or `llama-gguf-split` multi-shard
-//! (`*-00001-of-0000N.gguf`) GGUF files, with float or block-quantised weights. llama.cpp's converter permutes the Q and K
+//! (`*-00001-of-0000N.gguf`) GGUF files, with float or block-quantised weights. The reference converter permutes the Q and K
 //! projection rows of `llama` checkpoints so that its interleaved ("normal") RoPE equals
-//! the Hugging Face split-half rotation; `qwen2`/`qwen3` use llama.cpp's NeoX RoPE (split
+//! the Hugging Face split-half rotation; `qwen2`/`qwen3` use the GGUF reference's NeoX RoPE (split
 //! half) and are stored unpermuted (`llama4` runs native interleaved RoPE without row permutation). The loader undoes the `llama` permutation (an exact
 //! row reordering).
 
@@ -36,20 +36,28 @@ use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod config;
 mod deepseek2;
+mod kimi_linear;
 mod gemma4;
 mod glm5;
+mod nemotron_h;
+mod gpt_oss;
 mod hybrid;
 mod inkling2;
+mod minicpm5;
 mod model;
 mod moe;
 mod names;
 mod muse;
 mod parse;
 mod qwen4;
+mod repack;
+mod tensor_load;
 
-pub use model::{Arch, GgufLoadOptions, ModelConfig, RopeScaling, hf_name, hf_name_for, unpermute_rows};
-use parse::parse;
+pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
+pub use model::{hf_name, hf_name_for, unpermute_rows};
+use parse::{parse, parse_with};
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).
 pub const MAX_DEPTH: usize = 8;
@@ -98,7 +106,7 @@ pub enum GgmlType {
 }
 
 /// The block-quantised ggml types that [`Gguf::load_model`] loads (as [`crate::GgufFormat`]).
-pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS";
+pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M, TQ1_0, TQ2_0 and MXFP4";
 
 /// (type, id, elements per block, bytes per block), as ggml defines them.
 const GGML_TYPES: [(GgmlType, u32, usize, usize); 33] = [
@@ -433,15 +441,26 @@ impl Gguf {
     /// file must not be modified or truncated while it (or an array from it) is alive.
     pub fn open(path: impl AsRef<Path>, device: Device) -> Result<Gguf> {
         let max = crate::context()?.device.max_buffer_length();
-        Gguf::open_with_buffer_limit(path, device, max)
+        Gguf::open_inner(path.as_ref(), device, max, false)
+    }
+
+    /// Open `path` to read its metadata and tensor directory only (router memory estimates, architecture sniffing):
+    /// the file is mapped and only the header is touched, whatever [`crate::set_map_weight_files`] and
+    /// [`crate::set_prefetch_weight_files`] say. Do not load a model from it.
+    pub fn open_header_only(path: impl AsRef<Path>, device: Device) -> Result<Gguf> {
+        let max = crate::context()?.device.max_buffer_length();
+        Gguf::open_inner(path.as_ref(), device, max, true)
     }
 
     /// [`Gguf::open`] as if the device's largest buffer were `max` bytes.
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<Gguf> {
-        let path = path.as_ref();
-        let (image0, mut header) = FileImage::open(path, max, |file| {
-            let h = parse(file)?;
+        Gguf::open_inner(path.as_ref(), device, max, false)
+    }
+
+    fn open_inner(path: &Path, device: Device, max: usize, header_only: bool) -> Result<Gguf> {
+        let (image0, mut header) = FileImage::open(path, max, header_only, |file, total| {
+            let h = parse_with(file, total)?;
             Ok((h.data_start, h))
         })?;
         let split_no = header_usize(&header, "split.no")?;
@@ -470,8 +489,8 @@ impl Gguf {
                 if !sib_path.is_file() {
                     return Err(Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, sib_path.display())));
                 }
-                let (sib_img, sib_hdr) = FileImage::open(&sib_path, max, |file| {
-                    let h = parse(file)?;
+                let (sib_img, sib_hdr) = FileImage::open(&sib_path, max, header_only, |file, total| {
+                    let h = parse_with(file, total)?;
                     Ok((h.data_start, h))
                 })?;
                 let sib_no = header_usize(&sib_hdr, "split.no")?
@@ -511,7 +530,11 @@ impl Gguf {
                 images.len()
             )));
         }
-        Ok(Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device })
+        let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
+        if !header_only && crate::filemap::prefetch_weight_files() {
+            g.prefetch_weights();
+        }
+        Ok(g)
     }
 
     /// Parsed GGUF header (for multi-shard split GGUFs, `tensors` concatenates all shards'
@@ -544,6 +567,11 @@ impl Gguf {
         &self.header.tensors
     }
 
+    /// The files opened: the given path, then any split shards in order.
+    pub fn shard_paths(&self) -> impl Iterator<Item = &Path> {
+        self.shard_files.iter().map(|(p, _)| p.as_path())
+    }
+
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
         self.by_name.get(name).map(|&i| &self.header.tensors[i])
     }
@@ -560,6 +588,72 @@ impl Gguf {
     pub(super) fn tensor_slice(&self, name: &str, begin: usize, end: usize) -> Result<&[u8]> {
         let (_, img) = self.lookup(name)?;
         img.slice(begin, end)
+    }
+
+    /// Drop the process's resident file pages of `name`'s bytes `[begin, end)` (the range given
+    /// to [`Gguf::tensor_slice`]) once they have been copied or repacked into their own storage.
+    /// The bytes stay readable; float tensors that view the file's storage are not affected.
+    pub(crate) fn release_tensor_bytes(&self, name: &str, begin: usize, end: usize) -> Result<()> {
+        let (_, img) = self.lookup(name)?;
+        img.release(begin, end);
+        Ok(())
+    }
+
+    /// What [`Gguf::release_tensor_bytes`] would release, as a `Sync` handle for worker threads:
+    /// `(view, byte offset, byte length)`, `None` if the file has no read-only view.
+    pub(crate) fn release_target(&self, name: &str, begin: usize, end: usize) -> Result<Option<(&kernels::metal::ReadOnlyMap, usize, usize)>> {
+        let (_, img) = self.lookup(name)?;
+        Ok(img.release_target(begin, end))
+    }
+
+    /// The block-quantised tensor `name` repacked by [`crate::GgufWeight::from_blocks`] (`shape` in
+    /// rustmlx order), then its file pages released ([`Gguf::release_tensor_bytes`]).
+    pub(crate) fn gguf_weight(&self, name: &str, format: crate::GgufFormat, shape: &[usize]) -> Result<crate::GgufWeight> {
+        let (t, img) = self.lookup(name)?;
+        let (begin, end) = (t.offset, t.offset + t.nbytes);
+        if let Some(w) = self.mapped_weight(name, begin, end, format, shape)? {
+            return Ok(w);
+        }
+        let w = crate::GgufWeight::from_blocks(img.slice(begin, end)?, format, shape, self.device)?;
+        img.release(begin, end);
+        Ok(w)
+    }
+
+    /// The tensor's bytes `[begin, end)` (offsets as for [`Gguf::tensor_slice`]) used in place as a weight of
+    /// `shape`: no copy, the arrays view the file's mapping ([`crate::GgufWeight::from_file_words`]). `None` for a
+    /// format whose stored words are not the file's bytes ([`crate::GgufFormat::verbatim`]), for a file that is
+    /// not one shared buffer or a misaligned tensor: the caller repacks (copies) those.
+    pub(crate) fn mapped_weight(&self, name: &str, begin: usize, end: usize, format: crate::GgufFormat, shape: &[usize]) -> Result<Option<crate::GgufWeight>> {
+        if !format.verbatim() {
+            return Ok(None);
+        }
+        let (_, img) = self.lookup(name)?;
+        let k = shape.last().copied().unwrap_or(0);
+        let n: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+        let q_shape = [n, format.qs_per_row(k)];
+        if format.raw_len(n, k).map_err(|m| Error::Format(format!("GGUF tensor {name:?}: {m}")))? != end - begin {
+            return Ok(None); // the caller's own length check reports it
+        }
+        match img.words_view(&q_shape, begin, end, self.device)? {
+            Some(qs) => Ok(Some(crate::GgufWeight::from_file_words(format, shape.to_vec(), qs))),
+            None => Ok(None),
+        }
+    }
+
+    /// Hint the kernel to read every shard's tensor data into the page cache now, sequentially and in the
+    /// background (`--prefetch`): a model that is not cached otherwise pages its weights in on demand, in the order
+    /// its first tokens touch them. Advisory, nothing waits; it can evict other cached files when the weights
+    /// do not fit in memory. No effect on a file read into memory ([`crate::set_map_weight_files`]). Every `Gguf::open` does
+    /// this when [`crate::set_prefetch_weight_files`] is on.
+    pub fn prefetch_weights(&self) {
+        self.images.iter().for_each(FileImage::prefetch);
+    }
+
+    /// Bytes of block-quantised tensor data whose resident file pages the loaders released after
+    /// repacking them (all shards). Diagnostics: the resident set no longer holds both the file's
+    /// pages and the repacked copy of a quantised tensor.
+    pub fn released_bytes(&self) -> usize {
+        self.images.iter().map(FileImage::released_bytes).sum()
     }
 
     pub(super) fn tensor_file_offset(&self, name: &str) -> Result<(&TensorInfo, &Path, usize)> {

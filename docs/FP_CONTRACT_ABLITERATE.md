@@ -7,7 +7,7 @@ Language Models Is Mediated by a Single Direction"*; norm-preserving biprojectio
 Two normative parts in Phase 1:
 
 1. **Host `f64` direction extraction (`reference::abliterate`)** in pure-Rust IEEE-754 `f64` with
-   pinned ascending index order (**T0 cross-machine bit-identity**).
+   pinned ascending index order (**T0 across machines**, [FP_CONTRACT.md](FP_CONTRACT.md#tiers)).
 2. **Runtime directional steering (`rustmlx::steer::{SteerOp::ProjectOut, SteerOp::AddDirection,
    SteerOp::Multi}` via `ResidualSteer::multi`)** using only existing contracted `Array` ops
    (`astype`, `matmul`, `mul`, `sub`, `add`, `try_slice`, `try_write_slice`) with **zero new Metal
@@ -116,10 +116,10 @@ activation dtype `dt` (`reference::ops` DAZ/FTZ `f32` semantics).
 ### Multi-layer steering (`SteerOp::Multi` / `ResidualSteer::multi`)
 
 - Multi-layer interventions attach directly to the existing `LlamaModel.steer: Option<ResidualSteer>`
-  via `ResidualSteer::multi(hooks: Vec<ResidualSteer>)` (wrapping `SteerOp::Multi(hooks)`),
-  automatically supporting every `LlamaModel` family (`nn`, `gemma4`, `llama4`, `muse`, hybrid) and
-  preserving all existing `model.steer.is_some()` guards (`batch_decode`, `finetune`, `imatrix`,
-  `qwen4`, `inkling2`) with zero model-struct changes.
+  via `ResidualSteer::multi(hooks: Vec<ResidualSteer>)` (wrapping `SteerOp::Multi(hooks)`), so it
+  runs wherever a single hook runs (the `nn` dense / hybrid, Llama 4, Muse and Gemma 4 forwards)
+  and is refused wherever a single hook is (see [Architecture support](#architecture-support)), with
+  zero model-struct changes.
 - Upfront `steer::check(&self.steer, num_layers, batch)` validates every inner hook eagerly before
   block 0 (`batch == 1`, `hook.layer < num_layers`, valid `PositionTarget`, finite `alpha`, valid
   `dir` / `target`; rejects nested `SteerOp::Multi`).
@@ -183,17 +183,21 @@ unchanged.
    - **Norm-preserving:** row-wise `l2` norm preservation along `axis = -1` (`keep_dims = true`)
      with the same `1e-12` zero-column/row guard.
 3. **Atomic plan-then-commit & fail-closed guards:**
-   - `excise_model` refuses `model.adapter.is_some()`, `model.is_f32_residual()`, and any targeted
-     non-dense (`Quantized` / `Gguf`) weight fail-closed (`Error::Unsupported`) without mutating
-     `model`.
+   - `excise_model` refuses `model.adapter.is_some()`, `model.is_f32_residual()`, any targeted
+     non-dense (`Quantized` / `Gguf`) weight, and the architectures listed in
+     [Architecture support](#architecture-support) fail-closed (`Error::Unsupported`) without
+     mutating `model`.
    - All projected weights are planned and evaluated before replacing any tensor in `model`.
    - Checkpoint export reuses `finetune::export::save_safetensors_merged` (sharded, atomic,
      metadata passthrough) and writes `abliterate_meta.json` alongside the checkpoint.
 
 ### Reversible rank-1 PEFT LoRA export
 
-For each targeted `(layer, module)` in `{o_proj, down_proj, out_proj}` with direction `d [D]` and
-strength `alpha`:
+For each targeted `(layer, module)` in `{o_proj, out_proj, mlp.down_proj, mlp.shared_expert.down_proj}`
+(attention / linear-attention output with `include_attn_out`; dense MLP or MoE shared-expert down
+projection with `include_mlp_down`; routed experts are never targeted) with direction `d [D]` and
+strength `alpha` (this is the `k = 1` case; a `subspace-svd` bundle of rank `k > 1` exports a
+rank-`k` adapter, [Phase 5A](#rank-k-runtime-steering-weight-projection--peft-lora-t2)):
 - `A = d^T W` (`F32 [1, K]`):
   - `Linear::Dense { w, .. }` → `matmul(reshape(d, [1, D]), f32(w))`
   - `Linear::Quantized { wq, scales, biases, group, bits, .. }` →
@@ -369,9 +373,16 @@ differences cannot masquerade as refusal removal or compute speedup:
 
 ## Phase 5C: Causal auto-selection (`rustmlx::abliterate::select`)
 
-Deterministic two-stage layer & strength selector running purely via `SteerOp::ProjectOut` /
-`ProjectOutSubspace` (**zero weight mutation**, **base-logit caching** so baseline forwards run
-only once):
+Deterministic two-stage layer & strength selector running purely via residual steering hooks
+(`SteerOp::ProjectOut` / `ProjectOutSubspace` by default, or `AddDirection` when
+`AutoSelectConfig::steer_mode` asks for it; the CLI passes `--op` only in `--mode steer`, since
+lora / excise always project). It needs no residual taps, only the steered forward: it runs
+wherever `model.steer` runs, over the blocks the forward steers (`steerable_layers()`: DeepSeek2's
+MLA blocks, not `model.layers`), so on DeepSeek2 / Kimi K2 / GLM-4.7 it sweeps a bundle loaded with
+`DirectionBundle::load` (`--load-dirs`; the probe itself needs taps), and it is refused up front,
+naming the architecture, where steering is refused ([architecture support](#architecture-support);
+test `deepseek2_auto_select_with_a_given_bundle`). **Zero weight mutation**,
+**base-logit caching** so baseline forwards run only once:
 
 1. **Stage 1 — Structural pre-filter (0 extra forwards):**
    - Restrict extracted bundle layers to `[floor(min_depth_frac * L), ceil(max_depth_frac * L))`
@@ -380,7 +391,10 @@ only once):
      (default `top_m = 4`).
 2. **Stage 2 — KL-constrained causal sweep (1 prefill forward per prompt × candidate × alpha):**
    - Candidate targets: `Single(l)` for each top-`m` layer, a 3-layer contiguous `Window { start, end }`
-     centered on the top-1 layer (when `num_layers >= 3`), and `BroadcastBest { num_layers }`.
+     centered on the top-1 layer (when `num_layers > 3`), and `BroadcastBest { num_layers }`.
+   - `Window` and `BroadcastBest` take their direction from the best **in-band** layer: the sweep
+     runs on the band-restricted bundle, returned as `AutoSelectResult::bundle`. Apply the chosen
+     target with that bundle, not the input one.
    - Compact default alpha grid: `[0.5, 0.75, 1.0, 1.25]`.
    - Cache unsteered baseline logits once for `select_harmful` and `select_harmless`.
    - For each `(target, alpha)`:
@@ -394,3 +408,31 @@ only once):
 3. **Split-leakage guard (`check_prompt_disjointness`):**
    - Rejects verbatim prompt overlap between probe, selection, and held-out eval sets unless
      explicitly overridden (`--allow-overlap`).
+
+---
+
+## Architecture support
+
+What each `LlamaModel` architecture accepts (checked in code; anything not listed as refused runs
+the contract above). Residual taps (`hidden_states_at`, `forward_tapped`) feed `--mode probe`
+and every `rustmlx steer` mode (the auto-selector only steers); pre-MLP taps feed the routing probe behind
+`--moe-experts top-k:K` / `thresh:T`.
+
+| Architecture | `model.steer` forward (incl. `Multi`) | Residual taps | Pre-MLP taps | LoRA export (`to_rank1_lora`) | Excision (`excise_model`) |
+|---|---|---|---|---|---|
+| `nn` path (Llama, Qwen2/3, Qwen3-MoE, Qwen3.5 hybrid, Mixtral, Phi-4, ...) | yes | yes | yes | yes (refused on quantised hybrids with tiled linear-attention `out_proj`) | dense float weights only |
+| Llama 4 | yes | yes | yes (`post_attn_norm(x_mid)` from the Llama 4 forward) | yes | dense float weights only |
+| Muse, Gemma 4 | yes (Gemma 4 batched decode refuses it) | yes | refused | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
+| Qwen4, Inkling 2 | refused | refused | refused | refused | refused |
+| DeepSeek2 / Kimi K2 / GLM-4.7 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`) | yes (hook after each MLA block), so `auto_select` with a loaded bundle too | refused (`Error::Unsupported`: the blocks are not in `model.layers`), so `probe_contrastive` / `probe_moe_routing` too | refused | refused (the forward refuses LoRA) | refused |
+| GLM-5 (`glm5next`) | refused | refused (as DeepSeek2) | refused | refused (the forward refuses LoRA) | refused |
+| gpt-oss | yes | yes: the gpt-oss forward itself (sinks, sliding window, expert biases, clamped SwiGLU), bit-identical to `forward` | refused (`SparseMoe::route_tokens` does not reproduce its softmax-over-selected routing) | refused (the forward refuses LoRA) | dense float weights only; `moe_experts` refused (per-expert `down_proj` biases are not projected) |
+
+Tests: `gpt_oss_taps_and_steering_match_its_forward` (taps == forward bit for bit, cacheless /
+cached / chunked; steering GPU == CPU, `alpha == 0` no-op, steered tap == `add_direction` of the
+unsteered tap), `deepseek2_steering_runs_and_taps_are_refused`,
+`glm5_taps_and_abliteration_edits_are_refused`, and the Llama 4 routing probe checked bit for bit
+against an independent `post_attn_norm(x + o(v))` on one-token prompts (`tests/llama4.rs`).
+
+Encoders (`BertModel`, `EncoderModel`) have no `steer` field or residual taps; steering and
+abliteration do not apply to them.

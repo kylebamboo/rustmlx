@@ -247,7 +247,8 @@ fn deepseek_14b_indexed_checkpoint_load_lora_full_finetune_and_export() {
     }
     assert!(f_last < f0, "14B full fine-tune loss did not drop ({f0} -> {f_last})");
     let ft_logits = logits(&mg, &TOKENS);
-    let out_dir = files::tmp_dir("deepseek-14b-export").join("ckpt");
+    let out_dir_tmp = files::tmp_dir("deepseek-14b-export");
+    let out_dir = out_dir_tmp.join("ckpt");
     save_checkpoint(&mg, &dir, &out_dir).unwrap();
     let reloaded_gpu = LlamaModel::load(&out_dir, Device::Gpu).unwrap();
     let reloaded_cpu = LlamaModel::load(&out_dir, Device::Cpu).unwrap();

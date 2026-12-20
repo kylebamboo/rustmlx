@@ -199,19 +199,21 @@ pub fn dsa_select_topk_kpool(
     if !always_select_tail || kpool == 1 {
         // When `causal && !always_select_tail && kpool > 1`, early queries with `offset + i + 1 < kpool`
         // have zero complete pools (`nv == 0`), so every selected slot is the `t_kv` sentinel -> all-`-inf`
-        // softmax -> NaN. Map slot 0 of those queries to token `0` (always causally valid) so softmax is finite.
+        // softmax -> NaN. Give those queries the raw tokens `0..=offset + i`, which is what one-token
+        // decode attends at the same position (the `n_pool == 0` branch above); `n_sel >= kpool` slots fit.
         if causal && kpool > 1 && offset + 1 < kpool {
             let n_sel = b_sel * kpool;
-            let need_fallback: Vec<f32> = (0..tq)
-                .map(|i| if offset + i + 1 < kpool { 1.0 } else { 0.0 })
-                .collect();
-            let fb_q = Array::from_slice(&need_fallback, &[1, tq, 1], dev)?;
-            let slot0_mask: Vec<f32> = (0..n_sel).map(|j| if j == 0 { 1.0 } else { 0.0 }).collect();
-            let s0_a = Array::from_slice(&slot0_mask, &[1, 1, n_sel], dev)?;
+            let mut raw = Vec::with_capacity(tq * n_sel);
+            let mut need = Vec::with_capacity(tq);
+            for i in 0..tq {
+                let p = offset + i;
+                need.push(if p + 1 < kpool { 1.0f32 } else { 0.0 });
+                raw.extend((0..n_sel).map(|j| if j <= p { j as u32 } else { t_kv as u32 }));
+            }
             let zero_f = Array::from_slice(&[0.0f32], &[1, 1, 1], dev)?;
-            let replace = fb_q.try_binary(&s0_a, BinaryOp::Mul)?.try_compare(&zero_f, CompareOp::Gt)?;
-            let tok0 = Array::from_indices(&[0u32], &[1, 1, 1], dev)?.try_broadcast_to(&[b, tq, n_sel])?;
-            return Array::try_where(&replace.try_broadcast_to(&[b, tq, n_sel])?, &tok0, &expanded);
+            let replace = Array::from_slice(&need, &[1, tq, 1], dev)?.try_compare(&zero_f, CompareOp::Gt)?;
+            let raw_a = Array::from_indices(&raw, &[1, tq, n_sel], dev)?.try_broadcast_to(&[b, tq, n_sel])?;
+            return Array::try_where(&replace.try_broadcast_to(&[b, tq, n_sel])?, &raw_a, &expanded);
         }
         return Ok(expanded);
     }

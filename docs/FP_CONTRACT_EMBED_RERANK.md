@@ -34,11 +34,12 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 1. **Matryoshka Slice (before L2 normalisation, matching `Qwen3-Embedding` and OpenAI `dimensions`):**
    - If `dimensions: Some(d_out)` is specified, require `1 <= d_out <= D` (failing closed with `Error::InvalidArgument` / HTTP `400` if `d_out == 0` or `d_out > D`).
    - Slice $v = p[0 .. d_{\text{out}}]$. Otherwise $v = p$ ($d_{\text{out}} = D$).
-2. **Optional L2 Normalisation (`normalize = true` by default):**
+2. **Optional L2 Normalisation (`normalize = true` by default):** the one shared helper `embed::l2_normalize_f32` (also `bert::l2_normalize_f32`), used by every embedding path (causal, BERT and the other encoders), so the same vector gives the same bits everywhere. It is the HF reference `torch.nn.functional.normalize(v, p=2, dim=-1)` (what sentence-transformers' `Normalize` and the `Qwen3-Embedding` reference code call):
    - Compute squared elements $s_i = \operatorname{mul}(v_i, v_i)$ in `f32`.
    - Reduce via the contracted fixed-tree sum $S = \operatorname{tree\_sum}(s)$ (`try_sum_axes(&[-1], true)`).
-   - Clamp floor $\tilde{S} = \max(S, \varepsilon_{\text{norm}})$ with $\varepsilon_{\text{norm}} = 10^{-24}\text{f32}$ (`1e-24_f32`, normal `f32` well above the $2^{-126} \approx 1.175 \times 10^{-38}$ FTZ threshold) via `try_maximum` so an all-zero vector yields exact `+0.0` rather than `NaN` (`0 * inf`).
-   - Scale $u_i = \operatorname{mul}(v_i, \operatorname{rsqrt}(\tilde{S}))$ via `try_rsqrt` and `BinaryOp::Mul`.
+   - Norm $n = \max(\operatorname{sqrt}(S), \varepsilon)$ with $\varepsilon = 10^{-12}\text{f32}$ (`embed::L2_NORM_EPS`, `F.normalize`'s default) via `try_sqrt` and `try_maximum`, so an all-zero vector yields exact `+0.0` rather than `NaN`.
+   - Divide $u_i = \operatorname{div}(v_i, n)$ via `BinaryOp::Div`.
+   - **Spec change (bit-changing):** this path used $u_i = \operatorname{mul}(v_i, \operatorname{rsqrt}(\max(S, 10^{-24})))$ until the formulas were unified on `F.normalize`; causal embedding outputs can differ from earlier releases in the last bits (`GPU == CPU` stays 0-ULP).
    - When `normalize = false`, output $u = v$ directly in `f32`.
 
 ---

@@ -1,4 +1,4 @@
-//! Jinja2 template and expression lexer with Hugging Face / `llama.cpp` whitespace rules
+//! Jinja2 template and expression lexer with Hugging Face / GGUF reference whitespace rules
 //! (`keep_trailing_newline = false`, `lstrip_blocks = true`, `trim_blocks = true`).
 
 use crate::{Error, Result};

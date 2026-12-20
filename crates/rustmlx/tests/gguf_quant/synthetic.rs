@@ -262,6 +262,17 @@ fn known_blocks_of_the_other_formats() {
     // e = 0: bit 0 of 0xa5 is 1 -> -0.5; e = 1: bit 1 of 0xa5 is 0 -> > 0
     assert!(iq2s(0) == -0.5 && iq2s(1) > 0.0);
     check_block(GgufFormat::IQ2S, &raw, iq2s);
+
+    // MXFP4: e = 125 (2^-2); element j < 16 low nibble j, element j + 16 high nibble 15 - j;
+    // E2M1 magnitudes 0 0.5 1 1.5 2 3 4 6, nibble bit 3 the sign (-0 reads as +0)
+    let mut raw = vec![125u8];
+    raw.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+    let mx = |e: usize| {
+        let q = if e < 16 { e } else { 31 - e };
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][q % 8] * if q >= 8 { -0.25 } else { 0.25 }
+    };
+    assert!(mx(8) == 0.0 && mx(17) == -1.0 && mx(7) == 1.5);
+    check_block(GgufFormat::MXFP4, &raw, |e| if mx(e) == 0.0 { 0.0 } else { mx(e) });
 }
 
 #[test]
@@ -390,11 +401,11 @@ fn rejects_bad_input() {
     assert!(x.try_gguf_matmul(&w3).is_err(), "matmul needs a 2-D weight");
 }
 
-/// 0-ULP bit parity against llama.cpp's C reference `dequantize_row_iq3_xxs` and
+/// 0-ULP bit parity against the GGUF reference's C reference `dequantize_row_iq3_xxs` and
 /// `dequantize_row_iq3_s` (`libggml-base.dylib`), pinned as FNV-1a hashes across 64 super-blocks
 /// (16,384 weights each) covering positive/negative exponents, all sub-block scales, and parity signs.
 #[test]
-fn iq3_matches_pinned_llama_cpp_dequantize() {
+fn iq3_matches_pinned_reference_dequantize() {
     let make_corpus = |nb: usize, bb: usize, mut state: u64| -> Vec<u8> {
         let mut raw = Vec::with_capacity(nb * bb);
         let mut step = || -> u64 {
@@ -430,6 +441,83 @@ fn iq3_matches_pinned_llama_cpp_dequantize() {
         let raw = make_corpus(64, fmt.block_bytes(), seed);
         let w = GgufWeight::from_blocks(&raw, fmt, &[64, 256], Device::Gpu).unwrap();
         let bits = on_both(|d| w.on(d).dequantize(Dtype::F32));
-        assert_eq!(fnv1a(&bits), want_hash, "{fmt:?} differs from llama.cpp dequantize_row");
+        assert_eq!(fnv1a(&bits), want_hash, "{fmt:?} differs from GGUF reference dequantize_row");
+    }
+}
+
+/// Low-bit formats against the GGUF reference's own `dequantize_row_*` (Homebrew ggml 1.3.0
+/// `ggml_get_type_traits(type)->to_float`, run once offline on the same corpus): FNV-1a of the
+/// f32 bits. MXFP4 scale bytes stay in [100, 160) (no subnormal results, which the FP contract
+/// flushes and the reference keeps).
+#[test]
+fn low_bit_formats_match_pinned_reference_dequantize() {
+    let mut state = 0x01a0_0001u64;
+    let mut step = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+    };
+    let mut raw = Vec::new();
+    for _ in 0..512 {
+        raw.push(100 + step() % 60);
+        raw.extend((0..16).map(|_| step()));
+    }
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[64, 256], Device::Gpu).unwrap();
+    let bits = on_both(|d| w.on(d).dequantize(Dtype::F32));
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bits.iter().flat_map(|w| w.to_le_bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(h, 0x79f7_dc14_9880_3973, "MXFP4 differs from GGUF reference dequantize_row_mxfp4");
+}
+
+/// IQ1_S, IQ1_M, TQ1_0, TQ2_0 against the GGUF reference's `dequantize_row_*` (Homebrew ggml 1.3.0,
+/// run once offline on the same corpus): random blocks with a moderate positive f16 `d`.
+#[test]
+fn iq1_and_ternary_match_pinned_reference_dequantize() {
+    for (fmt, seed, want) in [
+        (GgufFormat::IQ1S, 0x01a1_0001u64, 0x5036_0dca_9d70_7f6bu64),
+        (GgufFormat::IQ1M, 0x01a1_0002, 0x6a33_1e42_e70d_19c9),
+        (GgufFormat::TQ1_0, 0x01a1_0003, 0x7408_e58d_97d6_10e7),
+        (GgufFormat::TQ2_0, 0x01a1_0004, 0x86c0_c568_6564_f515),
+    ] {
+        let mut state = seed;
+        let mut step = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 56) as u16
+        };
+        let mut raw = Vec::new();
+        for _ in 0..64 {
+            let mut b: Vec<u8> = (0..fmt.block_bytes()).map(|_| step() as u8).collect();
+            let d = 0x2c00u16 | (step() << 2);
+            match fmt {
+                GgufFormat::IQ1S => b[0..2].copy_from_slice(&d.to_le_bytes()),
+                GgufFormat::TQ1_0 => b[52..54].copy_from_slice(&d.to_le_bytes()),
+                GgufFormat::TQ2_0 => b[64..66].copy_from_slice(&d.to_le_bytes()),
+                _ => (0..4).for_each(|i| b[49 + 2 * i] = (b[49 + 2 * i] & 0x0f) | ((((d >> (4 * i)) & 0xf) as u8) << 4)),
+            }
+            raw.extend(b);
+        }
+        let w = GgufWeight::from_blocks(&raw, fmt, &[64, 256], Device::Gpu).unwrap();
+        let bits = on_both(|d| w.on(d).dequantize(Dtype::F32));
+        let h = bits.iter().flat_map(|w| w.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+        assert_eq!(h, want, "{fmt:?} differs from GGUF reference dequantize_row");
+    }
+}
+
+/// The T1 fast matmul (`try_fast_gguf_matmul`) on the formats without T1 shaders falls back to
+/// the exact T2 kernels: bit-identical for decode and prefill row counts.
+#[test]
+fn fast_matmul_falls_back_exactly_for_iq1_and_ternary() {
+    let mut r = Rng::new(31);
+    for fmt in [GgufFormat::IQ1S, GgufFormat::IQ1M, GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+        let (n, k) = (40, 512);
+        let raw = crate::blocks::blocks(fmt, &mut r, n * k / 256, false);
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+        for m in [1usize, 9, 40] {
+            let xv: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+            let x = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap();
+            let fast = x.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
+            assert_eq!(fast, x.try_gguf_matmul(&w).unwrap().to_bits().unwrap(), "{fmt:?} m={m}");
+        }
     }
 }

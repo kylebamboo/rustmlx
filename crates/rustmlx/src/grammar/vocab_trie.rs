@@ -84,7 +84,50 @@ pub struct TrieNode {
     pub tok_len: u32,
     pub subtree_tok_len: u32,
     pub subtree_bytes: ByteSet,
+    /// Longest byte path below this node (0 for a leaf), saturating at `u16::MAX`.
+    pub subtree_depth: u16,
+    /// Most UTF-8 characters started (ASCII or lead bytes) on any path below this node.
+    pub subtree_chars: u16,
 }
+
+/// Special tokens that carry tool calls in band: they must survive answer-text decoding and
+/// be reachable by grammar masks (answer-text decoding in `serve::stream` and [`VocabByteTrie`]).
+pub const IN_BAND_TOOL_TOKENS: &[&str] = &[
+    "<tool_call>",
+    "</tool_call>",
+    "<|python_tag|>",
+    "[TOOL_CALLS]",
+    "[ARGS]",
+    "[CALL_ID]",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|\"|>",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁call▁end｜>",
+    "<｜tool▁sep｜>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "<|content_invoke_tool_json|>",
+    "<|tool_calls_section_begin|>",
+    "<|tool_calls_section_end|>",
+    "<|tool_call_begin|>",
+    "<|tool_call_argument_begin|>",
+    "<|tool_call_end|>",
+    "<function",
+    "</function>",
+    "<param",
+    "</param>",
+];
+
+/// gpt-oss Harmony header tokens that tool-call grammars write, with the control byte each one
+/// stands for in the trie. A control byte cannot occur in a JSON string or in ordinary text, so only
+/// a grammar that names the byte (`serve::tools::harmony`) can sample the token; a `response_format`
+/// string field cannot, and the framing tokens cannot corrupt the stream.
+pub const HARMONY_HEADER_BYTES: &[(&str, u8)] = &[("<|channel|>", 1), ("<|message|>", 2), ("<|constrain|>", 3)];
 
 /// Byte trie mapping every non-empty, non-stop token ID `0..vocab_size` to its decoded byte sequence.
 pub struct VocabByteTrie {
@@ -119,10 +162,13 @@ impl VocabByteTrie {
         }];
         let mut token_bytes = vec![Box::<[u8]>::default(); vocab_size];
         let tok_limit = tok.vocab_size().min(vocab_size);
-        let in_band_tool_ids: Vec<u32> = ["<tool_call>", "</tool_call>", "<|python_tag|>"]
-            .iter()
-            .filter_map(|s| tok.token_to_id(s))
-            .collect();
+        let in_band_tool_ids: Vec<u32> = IN_BAND_TOOL_TOKENS.iter().filter_map(|s| tok.token_to_id(s)).collect();
+        // gpt-oss (`<|constrain|>` marks a Harmony vocabulary): header tokens enter as one control byte each
+        let harmony: Vec<(u32, u8)> = if tok.token_to_id("<|constrain|>").is_some() {
+            HARMONY_HEADER_BYTES.iter().filter_map(|&(t, b)| tok.token_to_id(t).map(|id| (id, b))).collect()
+        } else {
+            Vec::new()
+        };
         let mut max_token_id = 0u32;
 
         for (id, tb_slot) in token_bytes.iter_mut().enumerate().take(tok_limit) {
@@ -134,6 +180,7 @@ impl VocabByteTrie {
             let Ok(bytes) = tok.token_piece_bytes(u, skip_special) else {
                 continue;
             };
+            let bytes = harmony.iter().find(|&&(id, _)| id == u).map_or(bytes, |&(_, b)| vec![b]);
             if bytes.is_empty() {
                 continue;
             }
@@ -199,6 +246,8 @@ impl VocabByteTrie {
                 tok_len,
                 subtree_tok_len: tok_len,
                 subtree_bytes: ByteSet::EMPTY,
+                subtree_depth: 0,
+                subtree_chars: 0,
             });
         }
 
@@ -209,8 +258,12 @@ impl VocabByteTrie {
             let mut sub_toks = nodes[u].tok_len;
             let mut sub_bytes = ByteSet::EMPTY;
             let mut ok_mask = 0xffu8;
+            let mut depth = 0u16;
+            let mut chars = 0u16;
             for e in &edges[e_start..e_start + e_len] {
                 let cn = nodes[e.child as usize];
+                depth = depth.max(cn.subtree_depth.saturating_add(1));
+                chars = chars.max(cn.subtree_chars.saturating_add(u16::from(!(0x80..0xc0).contains(&e.byte))));
                 sub_toks += cn.subtree_tok_len;
                 sub_bytes.insert(e.byte);
                 sub_bytes.union_with(&cn.subtree_bytes);
@@ -229,6 +282,8 @@ impl VocabByteTrie {
             nodes[u].subtree_tok_len = sub_toks;
             nodes[u].subtree_bytes = sub_bytes;
             nodes[u].utf8_ok_mask = ok_mask;
+            nodes[u].subtree_depth = depth;
+            nodes[u].subtree_chars = chars;
         }
 
         Ok(Self {

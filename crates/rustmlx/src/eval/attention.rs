@@ -258,7 +258,7 @@ pub(super) fn encode_prefill(
     let kv_groups = p.b as usize * p.hkv as usize;
     let (scores, softmax) = (ctx.pipeline(&format!("attn_scores_mm_{dt}"))?, ctx.pipeline(&format!("attn_softmax_mm_{dt}"))?);
     let mut dispatches = 0;
-    if p.masked != 0 {
+    if p.masked == 1 {
         enc.set_pipeline(&*ctx.pipeline(&format!("attn_bound_part_{dt}"))?);
         enc.set_buffer(0, ins[0].buffer(), qb);
         enc.set_buffer(1, ins[1].buffer(), kb);

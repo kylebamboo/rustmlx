@@ -1,4 +1,4 @@
-//! Unified-memory host `llama.cpp`-order Philox sampler chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
+//! Unified-memory host reference-order Philox sampler chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 
 use super::{Key, SamplingParams};
 use crate::tokenizer::Tokenizer;
@@ -79,7 +79,7 @@ pub fn dry_breakers_from_tokenizer(tok: &Tokenizer, breakers: &[String]) -> Resu
 }
 
 /// Sample one token ID directly from an already-widened `f32` logit slice `[V]` (`V >= 1`)
-/// using the stateful `llama.cpp`-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
+/// using the stateful reference-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 pub fn sample_chain_f32(
     row: &[f32],
     params: &SamplerChainParams,
@@ -111,7 +111,7 @@ pub fn sample_chain_f32_in_place(
 }
 
 /// Sample one token ID from a 1-row `[V]` or `[1, V]` `logits` array using the stateful
-/// `llama.cpp`-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
+/// reference-order Philox chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 ///
 /// Updates `state.mirostat_mu` when `params.mirostat == 2`; caller invokes `state.accept(tok)`
 /// once the token is accepted into sequence history.

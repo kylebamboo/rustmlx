@@ -12,6 +12,10 @@
 //!   (MLX 4-bit and GGUF `Q8_0`) and merging the trained adapter into its matching dense `BF16`
 //!   checkpoint (`bf16 + --adapter` == standalone `merged bf16`, 24/24 tokens!).
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::rng::Rng;
 use rustmlx::dpo::{DpoConfig, DpoTrainer, PreferencePair};
 use rustmlx::lora::{
@@ -20,17 +24,13 @@ use rustmlx::lora::{
 use rustmlx::nn::{Config, LlamaModel, Weights};
 use rustmlx::{Array, Device, Dtype, Error, GgufFormat, GgufWeight, json, quantize, safetensors};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 const V: usize = 72;
 const D: usize = 32;
 const F: usize = 64;
 
-fn ia3_tmp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rustmlx-ia3-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn ia3_tmp(tag: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-ia3", tag)
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -237,6 +237,9 @@ fn ia3_unit_init_identity_training_save_load_and_merge() {
         "IA3 l=1.0 changed logits"
     );
 
+    // LoRA+ scales lora_B, which IA3 lacks: refused rather than silently a no-op (1.0 stays valid)
+    assert!(matches!(LoraTrainer::new(&mg, 2e-2, 0.0).unwrap().with_loraplus(&mg, 16.0), Err(Error::InvalidArgument(_))));
+    assert!(LoraTrainer::new(&mg, 2e-2, 0.0).unwrap().with_loraplus(&mg, 1.0).is_ok());
     let mut trg = LoraTrainer::new(&mg, 2e-2, 0.0).unwrap();
     let mut trc = LoraTrainer::new(&mc, 2e-2, 0.0).unwrap();
     for _ in 0..4 {

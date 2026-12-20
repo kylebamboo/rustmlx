@@ -1,8 +1,8 @@
 //! SentencePiece raw-UTF-8 BPE with `▁` (`U+2581`) space escaping and `<0xXX>` byte-fallback tokens:
-//! - `tokenizer.ggml.model = "gemma4"` (`LLAMA_VOCAB_PRE_TYPE_GEMMA4`, rank-based merges + `\n+`
+//! - `tokenizer.ggml.model = "gemma4"` (`PRE_TYPE_GEMMA4`, rank-based merges + `\n+`
 //!   splitting, `docs/FP_CONTRACT_GEMMA4.md` §4), and
-//! - `tokenizer.ggml.model = "llama"` (`LLAMA_VOCAB_TYPE_SPM`, score-based priority-queue BPE with
-//!   optional `add_space_prefix`, matching `llama.cpp` `llm_tokenizer_spm_session`).
+//! - `tokenizer.ggml.model = "llama"` (`VOCAB_TYPE_SPM`, score-based priority-queue BPE with
+//!   optional `add_space_prefix`, matching the GGUF reference's SPM tokenizer).
 
 use crate::{Error, Result};
 use std::cmp::{Ordering, Reverse};
@@ -46,6 +46,10 @@ enum SpmRules {
         /// Per-token merge scores (`tokenizer.ggml.scores`, normalized so `-0.0 -> +0.0`, no `NaN`).
         scores: Vec<f32>,
         add_space_prefix: bool,
+        /// `tokenizer.ggml.metaspace.prepend_scheme = "first"`: the dummy space goes only before a
+        /// leading raw-text fragment (never after a special token) and not before a text that already
+        /// starts with a space.
+        prepend_first: bool,
     },
 }
 
@@ -195,6 +199,7 @@ impl SpmBpe {
         vocab: &HashMap<String, u32>,
         mut scores: Vec<f32>,
         add_space_prefix: bool,
+        prepend_first: bool,
     ) -> Result<SpmBpe> {
         if scores.len() != tokens.len() {
             return Err(Error::Format(format!(
@@ -216,6 +221,7 @@ impl SpmBpe {
             rules: SpmRules::Llama {
                 scores,
                 add_space_prefix,
+                prepend_first,
             },
             hex_byte_ids,
             id_to_raw_byte,
@@ -233,6 +239,12 @@ impl SpmBpe {
     }
 
     pub(super) fn encode_plain(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut Vec<u32>) -> Result<()> {
+        self.encode_plain_at(text, vocab, ids, false)
+    }
+
+    /// [`SpmBpe::encode_plain`] of a raw-text fragment that is the first fragment of the input
+    /// (`first`) or follows a special token: only the `prepend_scheme = "first"` rule tells them apart.
+    pub(super) fn encode_plain_at(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut Vec<u32>, first: bool) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -242,7 +254,11 @@ impl SpmBpe {
             SpmRules::Llama {
                 scores,
                 add_space_prefix,
-            } => self.encode_llama(text, scores, *add_space_prefix, vocab, ids),
+                prepend_first,
+            } => {
+                let prefix = *add_space_prefix && (!*prepend_first || (first && !text.starts_with([' ', '\u{2581}'])));
+                self.encode_llama(text, scores, prefix, vocab, ids)
+            }
         }
     }
 
@@ -441,7 +457,7 @@ impl SpmBpe {
                 pos += 1;
             }
             let word = &escaped[start..pos];
-            // llama.cpp Gemma 4 newline shortcut: pure `\n+` runs matching a single vocab token
+            // GGUF reference Gemma 4 newline shortcut: pure `\n+` runs matching a single vocab token
             // bypass char splitting and BPE merges.
             if is_nl
                 && let Some(&id) = vocab.get(word)

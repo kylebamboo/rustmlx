@@ -1,12 +1,10 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::tmp_path::TmpPath;
 use crate::{Array, Device};
 
-fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-export-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp(tag: &str) -> TmpPath {
+    TmpPath::dir("rustmlx-export", tag)
 }
 
 fn arr(v: f32) -> Array {
@@ -43,7 +41,6 @@ fn supported_dir_states() {
     // hidden temporaries are not weight files
     std::fs::write(d.join(".model-00001-of-00002.safetensors.tmp-1"), b"").unwrap();
     assert_eq!(dir_state(&d).unwrap(), DirState::Indexed);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every other state is refused before anything is written
@@ -74,7 +71,6 @@ fn unsupported_dir_states_are_refused() {
         touch(&d4, "model.safetensors");
         index(&d4, &[bad]);
         assert!(refused(&d4), "{bad}");
-        let _ = std::fs::remove_dir_all(&d4);
     }
     // an unreadable index
     let d5 = tmp("state-bad-index");
@@ -82,9 +78,6 @@ fn unsupported_dir_states_are_refused() {
     assert!(refused(&d5));
     std::fs::write(d5.join(INDEX_FILE), br#"{"weight_map":{"a":1}}"#).unwrap();
     assert!(refused(&d5));
-    for x in [d, d2, d3, d5] {
-        let _ = std::fs::remove_dir_all(&x);
-    }
 }
 
 #[test]
@@ -98,5 +91,4 @@ fn stale_shard_cleanup_is_best_effort() {
     cleanup_stale_shards(&d, std::slice::from_ref(&keep));
     assert!(keep.exists() && !d.join("model-old.safetensors").exists() && d.join("model-dir.safetensors").exists());
     cleanup_stale_shards(&d.join("missing"), &[]);
-    let _ = std::fs::remove_dir_all(&d);
 }

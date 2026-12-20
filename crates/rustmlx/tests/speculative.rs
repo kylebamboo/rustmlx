@@ -5,6 +5,9 @@
 //!   - identical draft -> 100% token-identical to autoregressive greedy + 100% acceptance
 //!   - mismatched draft -> 100% token-identical to autoregressive greedy despite rollbacks
 //!   - non-greedy (`temp = 0.7`) -> 100% accept on identical draft, clean sync on mismatch
+//! - `generate_speculative_chain` (`generate --draft-model`): token-identical to plain
+//!   `generate_with_sampler_in` for greedy and seeded full-chain sampling (top-k/top-p/min-p,
+//!   penalties, DRY, Mirostat), with identical and mismatched drafts, stops and chunked caches
 
 use reference::rng::Rng;
 use rustmlx::kvcache::KvCacheConfig;
@@ -12,7 +15,7 @@ use rustmlx::nn::LlamaModel;
 use rustmlx::random::{DryBreakers, Key, SamplerChainParams, SamplerState};
 use rustmlx::spec::{
     AdaptiveK, DraftModelProposer, DraftProposal, MAX_SPEC_DRAFT_K, generate_speculative,
-    verify_draft_logits,
+    generate_speculative_chain, verify_draft_logits,
 };
 use rustmlx::{Array, Device, Dtype, ExecMode, Result};
 use std::collections::HashMap;
@@ -254,5 +257,65 @@ fn speculative_nongreedy_identical_and_mismatched() -> Result<()> {
     )?;
     assert_eq!(out2.len(), 16);
     assert_eq!(st2.emitted_tokens, 16);
+    Ok(())
+}
+
+/// Plain `generate_with_sampler_in` vs `generate_speculative_chain` with the same params, seed,
+/// stop list and cache config; returns `(accepted, drafted)`.
+#[allow(clippy::too_many_arguments)]
+fn assert_chain_parity(
+    target: &LlamaModel, draft: &LlamaModel, params: &SamplerChainParams, seed: u64, prompt: &[u32],
+    max_new: usize, stop: &[u32], kv: KvCacheConfig, draft_k: usize,
+) -> Result<(usize, usize)> {
+    let mut st = SamplerState::new(params, DryBreakers::default(), prompt);
+    let mut c = target.new_cache_with(kv)?;
+    let expected = target.generate_with_sampler_in(&mut c, prompt, max_new, stop, params, &mut st, Key::new(seed), |_| {})?;
+    let mut st = SamplerState::new(params, DryBreakers::default(), prompt);
+    let mut c = target.new_cache_with(kv)?;
+    let mut streamed = Vec::new();
+    let (got, stats) = generate_speculative_chain(
+        target, &mut c, draft, kv, prompt, max_new, stop, params, &mut st, Key::new(seed), draft_k,
+        |t| streamed.push(t),
+    )?;
+    assert_eq!(got, expected, "draft-model output must equal plain decoding ({params:?}, seed {seed}, k {draft_k})");
+    assert_eq!(streamed, expected);
+    assert_eq!(stats.emitted_tokens, expected.len());
+    Ok((stats.total_accepted, stats.total_drafted))
+}
+
+#[test]
+fn draft_model_chain_equals_plain_decoding_greedy_and_sampled() -> Result<()> {
+    let dev = Device::Gpu;
+    let sampled = SamplerChainParams {
+        temperature: 0.9,
+        top_k: 24,
+        top_p: 0.92,
+        min_p: 0.02,
+        repeat_penalty: 1.15,
+        frequency_penalty: 0.2,
+        presence_penalty: 0.1,
+        dry_multiplier: 0.6,
+        ..SamplerChainParams::default()
+    };
+    let mirostat = SamplerChainParams { temperature: 0.8, mirostat: 2, ..SamplerChainParams::default() };
+    let greedy_pen = SamplerChainParams { repeat_penalty: 1.3, presence_penalty: 0.5, ..SamplerChainParams::default() };
+    let prompt = [3u32, 17, 42, 9, 55, 3, 17];
+    let chunked = KvCacheConfig { prefill_chunk: Some(3), ..KvCacheConfig::default() };
+    for mode in [ExecMode::Exact, ExecMode::Fast] {
+        let target = tiny_qwen3(dev, 505, mode)?;
+        let same = tiny_qwen3(dev, 505, mode)?;
+        let other = tiny_qwen3(dev, 606, mode)?;
+        for params in [SamplerChainParams::default(), greedy_pen.clone(), sampled.clone(), mirostat.clone()] {
+            for seed in [0u64, 42] {
+                // Identical draft: every draft is accepted (coupled drafting at temperature > 0).
+                let (acc, drafted) = assert_chain_parity(&target, &same, &params, seed, &prompt, 24, &[], KvCacheConfig::default(), 4)?;
+                assert!(drafted > 0 && acc == drafted, "identical draft {acc}/{drafted} ({params:?})");
+                // Mismatched draft, a stop token, a chunked cache (k capped at chunk - 1).
+                assert_chain_parity(&target, &other, &params, seed, &prompt, 24, &[], KvCacheConfig::default(), 7)?;
+                assert_chain_parity(&target, &other, &params, seed, &prompt, 24, &[11, 29], KvCacheConfig::default(), 3)?;
+                assert_chain_parity(&target, &same, &params, seed, &prompt, 17, &[], chunked, 4)?;
+            }
+        }
+    }
     Ok(())
 }

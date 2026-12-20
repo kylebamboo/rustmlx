@@ -1,4 +1,4 @@
-//! OpenAI-compatible `POST /v1/embeddings` (`/embeddings`) and Cohere/Jina/llama-server-compatible
+//! OpenAI-compatible `POST /v1/embeddings` (`/embeddings`) and Cohere/Jina/reference-server-compatible
 //! `POST /v1/rerank` (`/rerank`) HTTP handlers and GPU scheduler jobs.
 //!
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
@@ -190,13 +190,13 @@ pub fn handle_embeddings(
     let req_id = sched.alloc_req_id();
     let (tx, rx) = mpsc::channel();
     sched
-        .enqueue_embed(EmbedJob {
+        .try_enqueue_embed(EmbedJob {
             req_id,
             inputs,
             opts: EmbedOptions { pooling, dimensions, normalize },
             tx,
         })
-        .map_err(|e| (503, "server_error", e.to_string()))?;
+        .map_err(|e| e.to_http())?;
 
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,
@@ -237,7 +237,7 @@ pub fn handle_embeddings(
     Ok(())
 }
 
-/// Handle `POST /v1/rerank` and `POST /rerank` (Cohere / Jina / `llama-server` schema).
+/// Handle `POST /v1/rerank` and `POST /rerank` (Cohere / Jina / reference-server schema).
 pub fn handle_rerank(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -319,7 +319,7 @@ pub fn handle_rerank(
     let req_id = sched.alloc_req_id();
     let (tx, rx) = mpsc::channel();
     sched
-        .enqueue_rerank(RerankJob {
+        .try_enqueue_rerank(RerankJob {
             req_id,
             query: query.to_string(),
             documents,
@@ -327,7 +327,7 @@ pub fn handle_rerank(
             top_n,
             tx,
         })
-        .map_err(|e| (503, "server_error", e.to_string()))?;
+        .map_err(|e| e.to_http())?;
 
     let (ranked, total_tokens) = match rx.recv() {
         Ok(Ok(res)) => res,

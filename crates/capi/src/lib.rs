@@ -19,9 +19,12 @@
 //!   every pointer argument for null before constructing slices.
 //! - Thread-local `LAST_ERROR` holds a NUL-terminated UTF-8 message readable via `rx_last_error()`.
 
+mod generate;
 mod models;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_model;
 
 use rustmlx::{Array, BinaryOp, Device, Dtype, Error};
 use std::cell::RefCell;
@@ -29,7 +32,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const RX_OK: i32 = 0;
 pub const RX_ERR_INVALID_ARGUMENT: i32 = 1;
@@ -98,13 +101,30 @@ pub(crate) fn tokenizers() -> &'static Registry<Arc<rustmlx::tokenizer::Tokenize
     REG.get_or_init(Registry::new)
 }
 
-pub(crate) fn llama_models() -> &'static Registry<Arc<rustmlx::nn::LlamaModel>> {
-    static REG: OnceLock<Registry<Arc<rustmlx::nn::LlamaModel>>> = OnceLock::new();
+/// Causal decoders sit behind an `RwLock`: forwards and generations share a read lock, while
+/// `rx_model_lora_load` / `_lora_detach` / `_set_exec_mode` take the write lock.
+pub(crate) fn llama_models() -> &'static Registry<Arc<ModelSlot>> {
+    static REG: OnceLock<Registry<Arc<ModelSlot>>> = OnceLock::new();
     REG.get_or_init(Registry::new)
 }
 
-pub(crate) fn kv_caches() -> &'static Registry<Arc<Mutex<rustmlx::kvcache::KvCache>>> {
-    static REG: OnceLock<Registry<Arc<Mutex<rustmlx::kvcache::KvCache>>>> = OnceLock::new();
+/// A registered causal decoder: the model under its lock plus an `epoch` that every successful
+/// weight or execution-mode change (LoRA attach / detach, `rx_model_set_exec_mode`) increments.
+pub(crate) struct ModelSlot {
+    pub(crate) lock: RwLock<rustmlx::nn::LlamaModel>,
+    pub(crate) epoch: AtomicU64,
+}
+
+/// A registered KV cache with the model handle and `ModelSlot::epoch` it was created under;
+/// `rx_model_forward` refuses it once either no longer matches.
+pub(crate) struct CacheSlot {
+    pub(crate) cache: Mutex<rustmlx::kvcache::KvCache>,
+    pub(crate) model: u64,
+    pub(crate) epoch: u64,
+}
+
+pub(crate) fn kv_caches() -> &'static Registry<Arc<CacheSlot>> {
+    static REG: OnceLock<Registry<Arc<CacheSlot>>> = OnceLock::new();
     REG.get_or_init(Registry::new)
 }
 
@@ -282,6 +302,31 @@ pub extern "C" fn rx_last_error() -> *const c_char {
             None => EMPTY_CSTR.as_ptr().cast::<c_char>(),
         })
         .unwrap_or_else(|_| EMPTY_CSTR.as_ptr().cast::<c_char>())
+}
+
+/// Copy the last error into `buf` (see `rustmlx.h`). Writes no error of its own on success, so
+/// the stored message survives; a null `out_len` (or `buf` with `capacity > 0`) is refused with
+/// `RX_ERR_INVALID_ARGUMENT` and leaves the stored message unchanged too.
+///
+/// # Safety
+/// `buf` must be valid for `capacity` bytes of writes when non-null; `out_len` valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rx_last_error_copy(buf: *mut c_char, capacity: usize, out_len: *mut usize) -> i32 {
+    if out_len.is_null() || (buf.is_null() && capacity > 0) || !out_len.is_aligned() {
+        return RX_ERR_INVALID_ARGUMENT;
+    }
+    let msg: Vec<u8> = LAST_ERROR.try_with(|slot| slot.borrow().as_ref().map(|s| s.as_bytes().to_vec())).ok().flatten().unwrap_or_default();
+    // SAFETY: `out_len` is non-null and aligned (checked above), writable per the contract.
+    unsafe { out_len.write(msg.len()) };
+    if capacity > 0 {
+        let n = msg.len().min(capacity - 1);
+        // SAFETY: `buf` is non-null (checked above) and valid for `capacity > n` bytes per the contract.
+        unsafe {
+            std::ptr::copy_nonoverlapping(msg.as_ptr(), buf.cast::<u8>(), n);
+            buf.add(n).write(0);
+        }
+    }
+    RX_OK
 }
 
 #[unsafe(no_mangle)]

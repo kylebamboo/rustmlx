@@ -2,7 +2,7 @@
 
 Goal: every file is small enough for an LLM agent (or a person) to read whole, or to read
 just the part it needs, without using up its context. This page measures the tree, sets the
-caps that `crates/policy/tests/policy.rs` (`files_stay_within_size_caps`) enforces, and gives
+caps that `crates/policy/tests/size_caps.rs` (`files_stay_within_size_caps`) enforces, and gives
 a split plan for each oversized file, in order, with what can be done now and what must wait.
 
 Measured on main at `01e227c` (2026-12). Token estimates use bytes / 3.5 for code (Rust, MSL,
@@ -118,7 +118,7 @@ Reasons:
 
 ## The enforcement
 
-`files_stay_within_size_caps` in `crates/policy/tests/policy.rs` (runs in `make check`):
+`files_stay_within_size_caps` in `crates/policy/tests/size_caps.rs` (runs in `make check`):
 - a file not on the list must be within its class's hard cap;
 - the `OVERSIZED` list (the ratchet) names the files that were over their cap when the cap
   was introduced, each with its (lines, bytes) at that time as a ceiling. A listed file may
@@ -347,9 +347,10 @@ Done: root 473 lines / 15.9 KB (with `parse_header`, which stays in the root), `
 - root (~430): `GgmlType`, `Value`, `ArrayValue`, `TensorInfo`, `Header`, `parse_header`,
   `Gguf` (the reader), tests.
 - `gguf/parse.rs` (~235): `Cursor`, `read_*`, `parse` (340–573).
-- `gguf/model.rs` (~290): `Arch`, `RopeScaling`, `ModelConfig`, `model_config`, `load_model`,
-  `hf_name`, `unpermute_*` (671–962). A new architecture edits this file: wait if one is in
-  flight. Effort: 30 min.
+- `gguf/model.rs` (~280): `load_model`, `hf_name`, `unpermute_*`. `Arch`, `RopeScaling`,
+  `ModelConfig` and `model_config` live in `gguf/config.rs` (~420; a new architecture edits
+  that file: wait if one is in flight). `grammar/mod.rs` (~340) keeps `GrammarSession`; the draft
+  probe is in `grammar/draft_probe.rs` and the keep-mask helpers in `grammar/keep_mask.rs`.
 
 ### 12. `crates/metal/src/lib.rs` (865 lines, 38 KB): done
 
@@ -427,6 +428,29 @@ prefill (171–458) as `attention_prefill.metal`. Constraints:
   instantiations going through `RX_INSTANTIATE` (a no-op under `RX_GENERATED`, defined in
   `dtype.metal`, which must stay first).
 - The MSL policy check scans every file in `msl/`, so new files are covered.
+
+## Splits of files that had reached their cap (2026-12)
+
+Files within 3% of a cap were split by topic, move-only, one commit per file:
+
+| was | now |
+|---|---|
+| `moe/dispatch.rs` (35.7 KB) | `moe/dispatch.rs` (GPU stream, 21.8 KB) + `moe/cpu.rs` (CPU reference stream: `run_cpu`, `par_map`, the GELU twin, 14.1 KB) |
+| `tokenizer/wordpiece.rs` (750 lines) | `tokenizer/wordpiece.rs` (normalise / pre-tokenise / encode / decode, 301 lines) + `tokenizer/wordpiece_load.rs` (`from_hf_json`, `from_gguf_header`, HF config parsers, 457 lines) |
+| `serve/router.rs` (749 lines) | `serve/router.rs` (state and lifecycle) + `serve/router/http_api.rs` (`/v1/models`, `/health`, `/models/load|unload` handlers) |
+| `examples/serve.rs` (35.6 KB) | `examples/serve/main.rs` (`run_cli`) + `examples/serve/cli.rs` (help text, small helpers) |
+| `examples/steer_poc.rs` (35.7 KB) | `examples/steer_poc/main.rs` + `examples/steer_poc/args.rs` (`Mode`, `Args`, help, `parse_args`) |
+| `docs/CLI_REFERENCE.md` (41.8 KB) | `docs/CLI_REFERENCE.md` (33.5 KB, §4 is now a pointer) + `docs/CLI_QUANTIZE.md` (imatrix and quantize flags and API, 8.8 KB) |
+| `qwen4/qsa.rs` (745 lines) | `qwen4/qsa.rs` (indexer and `QsaSelection`, 487 lines) + `qwen4/qsa_sparse.rs` (`sparse_gqa_attention*`, the `SPARSE_*_Q_TILE` constants, 264 lines; re-exported by `qwen4.rs`) |
+| `kvcache.rs` (736 lines) | `kvcache.rs` (607 lines) + `kvcache/commit.rs` (`commit*`, `graph_undo`, `restore_graph_undo`, 137 lines) |
+| `qwen4/mtp_batch.rs` (728 lines) | `qwen4/mtp_batch.rs` (populate / 1-token step, 428 lines) + `qwen4/mtp_batch/propose.rs` (`propose_draft_batch`, 309 lines) |
+| `tests/moe_lora.rs` (729 lines) | `tests/moe_lora/main.rs` (helpers) + `basic.rs`, `expert_lora.rs`, `mixed.rs`, `batched_shared.rs`; test names gain the module prefix |
+| `tests/fast_t1_moe_attn.rs` (784 lines) | `tests/fast_t1_moe_attn/main.rs` + `moe.rs`, `attention.rs`, `kernels.rs` |
+| `tests/inkling2.rs` (781 lines) | `tests/inkling2/main.rs` (synthetic GGUF writer) + `primitives.rs`, `loop_and_refusals.rs`, `adapters.rs` |
+| `crates/policy/tests/policy.rs` (799 lines) | `policy.rs` (667 lines) + `size_caps.rs` (the size policy and `OVERSIZED`, 164 lines) |
+
+The two examples are still pulled into the `rustmlx` binary by `#[path]` in `src/bin/rustmlx.rs`
+(now pointing at `.../main.rs`), the same layout as `examples/abliterate/`.
 
 ## Sequencing
 

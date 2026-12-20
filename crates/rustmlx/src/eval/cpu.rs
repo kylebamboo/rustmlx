@@ -333,6 +333,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherGgufGeglu(_)
         | Prim::FastGatherGgufAct { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
+        Prim::Mamba2Scan => crate::mamba2::run_cpu(inputs, ins)?,
         Prim::GdnPreT1 { hk, hv, dk, dv, kk } => {
             crate::linear::fused_t1::run_pre_cpu(hk, hv, dk, dv, kk, inputs, ins)?
         }
@@ -370,6 +371,12 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             crate::glm5::mhc_t1::run_mhc_sinkhorn_post_cpu(iters, node, inputs, ins)?
         }
         Prim::FastKda => crate::linear::run_cpu(Prim::GatedDeltaRule, inputs, ins)?,
+        Prim::FastFlashDecodeGated { .. } => {
+            return Err(Error::Unsupported("FastFlashDecodeGated is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastNormAddNorm { .. } => {
+            return Err(Error::Unsupported("FastNormAddNorm is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::FastShortConv { .. } => {
             return Err(Error::Unsupported("FastShortConv is GPU-only (ExecMode::Fast)".into()));
         }

@@ -270,6 +270,8 @@ fn model(dt: Dtype, layers: usize, dev: Device) -> LlamaModel {
         hybrid: None,
         language_model_prefix: false,
         layer_attn: None,
+        attn_temp_scale: None,
+        sliding_window: None,
     };
     LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
@@ -483,13 +485,13 @@ fn estimate_counts_the_16_bit_store() {
         let (a, b) = (estimate(&m, 32_768, 33_000, &f32_cfg, KvUse::PromptThenDecode), estimate(&m, 32_768, 33_000, &cfg, KvUse::PromptThenDecode));
         assert_eq!((b.bytes_per_token, b.rows), (a.bytes_per_token / 2, a.rows));
         assert_eq!(b.bytes, a.bytes / 2);
-        // growth from 32768 rows: old stores of half the size, so twice as many stay alive
-        // under eval's 256 MiB flush (2 of 64 MiB, then 4 of 32 MiB)
-        assert_eq!((a.growth_bytes, b.growth_bytes), (2 * (64 << 20), 4 * (32 << 20)));
+        // growth from 32768 rows to 36864: old stores of half the size, so twice as many stay alive
+        // under eval's flush (counted as 512 MiB: 8 of 64 MiB, then 16 of 32 MiB)
+        assert_eq!((a.growth_bytes, b.growth_bytes), (8 * (64 << 20), 16 * (32 << 20)));
         assert_eq!(b.attention_scratch_bytes, a.attention_scratch_bytes); // f32 scores
         // a 2048-row chunk's K and V rounded: 2 · 8 heads · 2048 · 128 · 2 = 8 MiB per layer,
-        // 33 layers alive until a 256 MiB flush
-        assert_eq!((a.transient_bytes, b.transient_bytes), (0, 33 * (8 << 20)));
+        // every layer's alive until the flush (ceil(512 MiB / 8 MiB) + 1 passes the 36 layers)
+        assert_eq!((a.transient_bytes, b.transient_bytes), (0, 36 * (8 << 20)));
         assert_eq!(b.peak_bytes, b.bytes + b.growth_bytes + b.transient_bytes + b.attention_scratch_bytes);
         // window mode: + the gathered range (S + W + chunk - 1 keys) in the store dtype before
         // its widening, beside the f32 terms (the dense gather, two score blocks)
@@ -500,7 +502,7 @@ fn estimate_counts_the_16_bit_store() {
         let kv_rows = |n: usize, es: usize| 2 * 8 * n * 128 * es;
         let row = 32 * keys * 4; // one query row's f32 scores
         let f32_layer = kv_rows(keys, 4) + 2 * ((128 << 20) / row) * row;
-        let alive = |per: usize| ((256usize << 20).div_ceil(per) + 1).min(36);
+        let alive = |per: usize| ((512usize << 20).div_ceil(per) + 1).min(36);
         assert_eq!(wa.transient_bytes, f32_layer * alive(f32_layer));
         let b_layer = f32_layer + kv_rows(2048, 2) + kv_rows(keys, 2);
         assert_eq!(wb.transient_bytes, b_layer * alive(b_layer), "{st:?} window");

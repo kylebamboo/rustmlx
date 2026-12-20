@@ -161,13 +161,16 @@ pub(crate) fn check_all(x: &Inputs, what: &str) {
     assert!(gpu == o, "{what}: GPU != oracle");
 }
 
-pub(crate) const SHAPES: [GdrDims; 6] = [
+pub(crate) const SHAPES: [GdrDims; 8] = [
     GdrDims { b: 1, t: 1, hk: 1, hv: 1, dk: 1, dv: 1 },
     GdrDims { b: 2, t: 7, hk: 2, hv: 4, dk: 40, dv: 8 },
     GdrDims { b: 1, t: 33, hk: 2, hv: 2, dk: 32, dv: 5 },
     GdrDims { b: 1, t: 12, hk: 1, hv: 2, dk: 128, dv: 16 },
     GdrDims { b: 1, t: 5, hk: 1, hv: 1, dk: 256, dv: 4 },
     GdrDims { b: 1, t: 3, hk: 2, hv: 6, dk: 100, dv: 9 },
+    // several full threadgroups of the bulk kernel (16 columns each), and a last simdgroup that is partial
+    GdrDims { b: 1, t: 6, hk: 2, hv: 4, dk: 64, dv: 128 },
+    GdrDims { b: 2, t: 5, hk: 1, hv: 2, dk: 96, dv: 37 },
 ];
 
 #[test]

@@ -94,17 +94,20 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 - **Decode** (Tq ≤ 4): one 128-thread threadgroup per (b, kv head, segment, R ≤ 8 rows of the GQA group);
   the group's query heads share each K/V read. Thread t computes key t's scores for all R rows (one dot chain
   each) into threadgroup memory; one simdgroup per row runs steps 2.1–2.7 (lane = key); thread t then runs
-  the chains of 2.8 for dims t (and t + 128) of all rows. Partials (m, l, o) are written as exact f32; a
+  the chains of 2.8 for dims t + 128c of all rows (c < DC; DC = 1, 2, 4 for D ≤ 128, 256, 512). Partials (m, l, o) are written as exact f32; a
   combine kernel (one thread per row and dimension) runs steps 3 and 4. With a single segment the decode
   kernel applies steps 3–4 itself.
 - **Prefill** (Tq > 4): one threadgroup of 256 threads (128 for f32, D ≤ 128) per (b, kv head, 16
   rows). A thread runs 4 or 8 score chains (4 rows × 1 or 2 keys) and 8 or 16 value chains (2 or 4
-  rows × 4 dims) over 64-key segment chunks, step 3 in registers. Segments no row of the threadgroup sees (m = −inf for every
+  rows × 4 dims) over 64-key segment chunks, step 3 in registers. Head dims 257 to 512: 8 rows of 256
+  threads over one 128-key chunk per segment (a 16-row q tile of 512 dims would fill the 32 KiB of
+  threadgroup memory alone; [FP_CONTRACT_FLASH_KV.md](../FP_CONTRACT_FLASH_KV.md), "Head dims above 256"). Segments no row of the threadgroup sees (m = −inf for every
   row: step 3 skips them) are not run.
 - Autodiff through flash attention is refused (`Error::Unsupported`) in v1: training uses default attention.
+- Shapes: D ≤ 512 (`flash::MAX_D`); the tile is a schedule choice, so every D has the same definition.
 - Evidence: `rustmlx/tests/flash_attention.rs`. GPU == CPU on random and adversarial inputs (−inf masks, NaN
   and inf in q/k/v, scores up to 1e30, Tk = 1 and Tk off the 32/128 grid, GQA/MQA, sliding windows, cache
-  offsets, f32/f16/bf16, both schedules); both equal an independent hand-written oracle of the steps above;
+  offsets, f32/f16/bf16, both schedules, D up to 512 including 257, 300, 384, 510); both equal an independent hand-written oracle of the steps above;
   a decode row equals the matching prefill row, and a model's cached decode equals its prefill; mutants of
   the oracle (block order reversed, `l·α + σ` rounded twice instead of one fma, the rescale applied after
   the block's chain instead of before it, block size 16 or 64, segment size 256, the final division dropped)

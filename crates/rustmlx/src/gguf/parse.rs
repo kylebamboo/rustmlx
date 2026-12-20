@@ -137,6 +137,12 @@ fn read_array(c: &mut Cursor, depth: usize, what: &str) -> std::result::Result<A
 }
 
 pub(super) fn parse(file: &[u8]) -> std::result::Result<Header, String> {
+    parse_with(file, file.len())
+}
+
+/// [`parse`] of a file whose first bytes are `file` and whose length is `total_len` (a header-only read: the tensor
+/// extents are checked against the whole file, the data section may lie past `file`).
+pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<Header, String> {
     let mut c = Cursor { b: file, pos: 0 };
     if c.array::<4>("magic")? != *b"GGUF" {
         return Err("not a GGUF file (bad magic)".into());
@@ -207,14 +213,26 @@ pub(super) fn parse(file: &[u8]) -> std::result::Result<Header, String> {
         }
         tensors.push(TensorInfo { name, ty, dims, offset, nbytes });
     }
-    let mut data_start = c.pos.checked_next_multiple_of(alignment).ok_or("data section offset overflows")?;
-    if data_start > file.len() {
-        if tensors.iter().any(|t| t.nbytes > 0) {
-            return Err(format!("data section starts at {data_start}, past the end of the file ({} bytes)", file.len()));
+    // llama.cpp 1.2.0 (ggml 1.3.0) writes every tensor with 4 dimensions, padded with 1s. In such a
+    // file drop the padding (ggml's `ggml_n_dims`), so shapes read as in a file that wrote its real
+    // dimensions; a file that wrote any tensor with fewer dimensions keeps them as written (a
+    // genuine `[in, 1]`, e.g. a rank-1 LoRA's lora_a, stays 2-D). Loaders that expect `[1, x]`
+    // restore it from `[x]` for padded files (lora/gguf.rs, bert/load.rs).
+    if !tensors.is_empty() && tensors.iter().all(|t| t.dims.len() == MAX_DIMS) {
+        for t in &mut tensors {
+            while t.dims.len() > 1 && t.dims.last() == Some(&1) {
+                t.dims.pop();
+            }
         }
-        data_start = file.len(); // no tensor data: a header-only file need not be padded
     }
-    let data_len = file.len() - data_start;
+    let mut data_start = c.pos.checked_next_multiple_of(alignment).ok_or("data section offset overflows")?;
+    if data_start > total_len {
+        if tensors.iter().any(|t| t.nbytes > 0) {
+            return Err(format!("data section starts at {data_start}, past the end of the file ({} bytes)", total_len));
+        }
+        data_start = total_len; // no tensor data: a header-only file need not be padded
+    }
+    let data_len = total_len - data_start;
     for t in &tensors {
         if t.offset.checked_add(t.nbytes).is_none_or(|e| e > data_len) {
             return Err(format!("tensor {:?}: bytes [{}, +{}) outside the data section of {data_len} bytes", t.name, t.offset, t.nbytes));

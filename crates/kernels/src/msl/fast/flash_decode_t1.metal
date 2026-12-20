@@ -271,6 +271,60 @@ template <typename QT>
     O[ulong(row) * P.d + d_idx] = t1_from_f32<QT>(out_v);
 }
 
+// `t1_attn_flash_decode_reduce` whose output is multiplied by `sigmoid(G)` (Muse's pre-`o_proj` attention gate);
+// `O` is then `[B, 1, H * D]`, the transposed layout of the single query row.
+template <typename QT>
+[[kernel]] void t1_attn_flash_decode_reduce_gated(
+    device const float*           partials [[buffer(0)]],
+    device QT*                    O        [[buffer(1)]],
+    constant T1FlashDecodeParams& P        [[buffer(2)]],
+    device const QT*              G        [[buffer(3)]],
+    uint3                         tg       [[threadgroup_position_in_grid]],
+    uint                          lane     [[thread_index_in_simdgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+
+    const uint d_idx = tg.x * 32u + lane;
+    const uint row = tg.y;
+    const uint rows = P.b * P.h * P.tq;
+    if (d_idx >= P.d || row >= rows) return;
+
+    const ulong part_stride = ulong(P.d) + 2ul;
+    const ulong base = ulong(row) * P.splits * part_stride;
+
+    float m_tot = NEG_LARGE;
+    for (uint s = 0; s < P.splits; ++s) {
+        const ulong po = base + ulong(s) * part_stride;
+        const float ms = partials[po];
+        const float ls = partials[po + 1ul];
+        if (isnan(ms) || isnan(ls)) {
+            O[ulong(row) * P.d + d_idx] = t1_from_f32<QT>(as_type<float>(0x7fc00000u));
+            return;
+        }
+        if (ls > 0.0f) {
+            m_tot = max(m_tot, ms);
+        }
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (uint s = 0; s < P.splits; ++s) {
+        const ulong po = base + ulong(s) * part_stride;
+        const float ls = partials[po + 1ul];
+        if (ls > 0.0f) {
+            const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
+            l_tot += ls * w;
+            o_tot = fma(w, partials[po + 2ul + d_idx], o_tot);
+        }
+    }
+    const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
+    // the attention gate of the caller's next op, folded in: R(R(o) * R(sigmoid(g))) as the separate ops round
+    const ulong oi = ulong(row) * P.d + d_idx;
+    const float o_r = t1_to_f32(t1_from_f32<QT>(out_v));
+    const float g_r = t1_to_f32(t1_from_f32<QT>(1.0f / (1.0f + precise::exp(-t1_to_f32(G[oi])))));
+    O[oi] = t1_from_f32<QT>(o_r * g_r);
+}
+
 #define RX_T1_FD_INST(DTAG, QT, KVT, D)                                                            \
     template [[host_name("t1_attn_flash_decode_d" #D "_" #DTAG)]]                                  \
     [[kernel]] void t1_attn_flash_decode_impl<QT, KVT, D, false>(                                  \
@@ -313,6 +367,15 @@ RX_T1_FD_Q8_ALL_D(bf16, bfloat)
 RX_T1_FD_RED(f32, float)
 RX_T1_FD_RED(f16, half)
 RX_T1_FD_RED(bf16, bfloat)
+
+#define RX_T1_FD_RED_GATED(DTAG, QT)                                                               \
+    template [[host_name("t1_attn_flash_decode_reduce_gated_" #DTAG)]]                             \
+    [[kernel]] void t1_attn_flash_decode_reduce_gated<QT>(                                         \
+        device const float*, device QT*, constant T1FlashDecodeParams&, device const QT*, uint3, uint);
+
+RX_T1_FD_RED_GATED(f32, float)
+RX_T1_FD_RED_GATED(f16, half)
+RX_T1_FD_RED_GATED(bf16, bfloat)
 
 // Zero-copy pointer-array batched Split-K FlashDecoding across B <= 16 independent slots.
 // Reads Q directly from contiguous [1, H, M_tot, D] (no per-slot Copy), writes partials indexed

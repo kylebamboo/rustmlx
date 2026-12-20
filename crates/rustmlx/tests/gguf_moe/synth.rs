@@ -1,8 +1,9 @@
 //! Synthetic checkpoints in Hugging Face / mlx-lm layout and their GGUF conversion the way
-//! llama.cpp's `convert_hf_to_gguf.py` writes them (names, F32 1-D tensors and routers, and
+//! the reference converter writes them (names, F32 1-D tensors and routers, and
 //! for `qwen35` the A_log, conv, norm and value-head transforms), written with
 //! `rustmlx::gguf_write`.
 
+use crate::tmp_path::TmpPath;
 use super::*;
 use rustmlx::gguf::{ArrayValue, GgmlType, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -40,9 +41,8 @@ impl Synth {
     }
 
     /// Write `config.json` and `model.safetensors` to a fresh temp directory.
-    pub(crate) fn save_dir(&self, config: &str, tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustmlx-gguf-moe-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    pub(crate) fn save_dir(&self, config: &str, tag: &str) -> TmpPath {
+        let dir = TmpPath::dir("rustmlx-gguf-moe", tag);
         std::fs::write(dir.join("config.json"), config).unwrap();
         let arrays: Vec<(String, Array)> = self.ts.iter().map(|t| (t.name.clone(), Array::from_slice(&t.v, &t.shape, Device::Cpu).unwrap().astype(t.dt))).collect();
         let refs: Vec<(&str, &Array)> = arrays.iter().map(|(n, a)| (n.as_str(), a)).collect();
@@ -78,8 +78,8 @@ pub(crate) fn u(x: usize) -> Value {
 }
 
 /// Write a GGUF file (metadata in order, then the tensors) and return its path.
-pub(crate) fn write_gguf(md: &[(String, Value)], ts: Vec<GTensor>, tag: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("rustmlx-gguf-moe-{}-{tag}.gguf", std::process::id()));
+pub(crate) fn write_gguf(md: &[(String, Value)], ts: Vec<GTensor>, tag: &str) -> TmpPath {
+    let path = TmpPath::new("rustmlx-gguf-moe", &format!("{tag}.gguf"));
     let specs = ts.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
     let f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     let mut w = GgufWriter::new(f, md, specs).unwrap();
@@ -109,7 +109,7 @@ pub(crate) fn base_md(arch: &str, layers: usize, d: usize, f: usize) -> Vec<(Str
     ]
 }
 
-/// llama.cpp's name of a Hugging Face tensor (`model.` prefix); `post` is the name of
+/// The GGUF reference's name of a Hugging Face tensor (`model.` prefix); `post` is the name of
 /// `post_attention_layernorm` (`ffn_norm`, or `post_attention_norm` for qwen35).
 pub(crate) fn gguf_name(hf: &str, post: &str) -> String {
     let top = [("model.embed_tokens.weight", "token_embd.weight"), ("model.norm.weight", "output_norm.weight"), ("lm_head.weight", "output.weight")];

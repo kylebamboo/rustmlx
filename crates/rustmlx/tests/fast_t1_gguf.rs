@@ -84,6 +84,7 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
         (GgufFormat::IQ2S, GgmlType::IQ2_S),
         (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
         (GgufFormat::IQ3S, GgmlType::IQ3_S),
+        (GgufFormat::MXFP4, GgmlType::MXFP4),
     ];
 
     let (n, k) = (71usize, 256usize);
@@ -185,4 +186,139 @@ fn t1_fused_gguf_batched_autodiff_refusal_and_t2_exact_lock() {
         &[xg],
     );
     assert!(err.is_err(), "FastGgufMatmul must reject autodiff");
+}
+
+/// Random blocks of an interleaved format (Q4_0, Q4_K, Q5_K, Q6_K) with moderate finite f16 scale fields.
+fn random_il(fmt: GgufFormat, r: &mut reference::rng::Rng, n_blocks: usize) -> Vec<u8> {
+    let (bytes, d_offs): (usize, &[usize]) = match fmt {
+        GgufFormat::Q6K => (210, &[208]),
+        GgufFormat::Q4_0 => (18, &[0]),
+        _ => (fmt.block_bytes(), &[0, 2]),
+    };
+    let mut raw = Vec::with_capacity(n_blocks * bytes);
+    for _ in 0..n_blocks {
+        let mut b: Vec<u8> = (0..bytes).map(|_| r.next_u32() as u8).collect();
+        for &o in d_offs {
+            let h = 0x2000u16 | (r.next_u32() & 0x3ff) as u16; // about 2^-9 .. 2^-8
+            b[o..o + 2].copy_from_slice(&h.to_le_bytes());
+        }
+        raw.extend(b);
+    }
+    raw
+}
+
+/// The single-token Q4_K / Q5_K / Q6_K / Q4_0 decode kernels (`t1_gguf_q4k_qmv`, `t1_gguf_q4k_act`, and the q5k / q6k / q40 twins; one per schedule the
+/// dispatcher picks by shape) against the exact tier, for every activation dtype, odd row counts,
+/// batched rows and a misaligned activation view (which takes the generic kernel).
+#[test]
+fn t1_interleaved_decode_kernels_match_t2_exact_on_every_schedule() {
+    for fmt in [GgufFormat::Q4K, GgufFormat::Q5K, GgufFormat::Q6K, GgufFormat::Q4_0] {
+        il_decode_kernels(fmt);
+    }
+}
+
+#[allow(clippy::unwrap_used)] // test helper
+fn il_decode_kernels(fmt: GgufFormat) {
+    let mut r = reference::rng::Rng::new(0x51c4);
+    let unit = if fmt == GgufFormat::Q4_0 { 32 } else { 256 }; // block elements (Q4_0: odd block counts too)
+    // (n, k): 2x2 (narrow), 6x2, 6x1 (k >= 16384), 3x4 (n >= 65536); odd n leaves partial threadgroups
+    let shapes: &[(usize, usize)] = if unit == 32 {
+        &[(5, 96), (1, 32), (4101, 224), (4100, 16384), (65537, 64), (37, 352)]
+    } else {
+        &[(5, 256), (1, 512), (4101, 768), (4100, 16384), (65537, 256)]
+    };
+    for &(n, k) in shapes {
+        let raw = random_il(fmt, &mut r, n * k / unit);
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+        let xv: Vec<f32> = (0..3 * k + 1).map(|_| r.uniform(-1.0, 1.0)).collect();
+        let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+        // per output: sum |w||x| over k (activations rounded to dt are within 1 ulp of these), the scale of its rounding error
+        let mag = |x: &[f32], row: usize| (0..k).map(|c| (wd[row * k + c] * x[c]).abs()).sum::<f32>().max(1e-3);
+        for (dt, tol) in [(Dtype::F32, 2e-5f32), (Dtype::F16, 2e-3), (Dtype::BF16, 1.6e-2)] {
+            for batch in [1usize, 3] {
+                let x = Array::from_slice(&xv[..batch * k], &[batch, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let want = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let got = x.try_fast_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    let scale = mag(&xv[(i / n) * k..(i / n + 1) * k], i % n);
+                    assert!((g - w).abs() <= tol * scale, "{fmt:?} qmv n {n} k {k} {dt:?} batch {batch} [{i}]: {g} vs {w} (scale {scale})");
+                }
+            }
+            // an activation row starting at an odd element: not 16-byte vectors, generic kernel
+            let big = Array::from_slice(&xv[..k + 1], &[1, k + 1], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let xo = big.try_slice(-1, 1, k + 1).unwrap();
+            let want = xo.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let got = xo.try_fast_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            assert!(got.iter().zip(&want).enumerate().all(|(i, (g, w))| (g - w).abs() <= tol * mag(&xv[1..=k], i)), "{fmt:?} qmv misaligned x n {n} k {k} {dt:?}");
+        }
+        // a row slice starting at an odd row: the slice's word offset is not a multiple of 4 words for a 212-byte
+        // Q6_K row, so the kernels' vector loads must tolerate 4-byte alignment
+        if n >= 3 {
+            let sl = w.try_slice_rows(1, n - 1).unwrap();
+            let x = Array::from_slice(&xv[..k], &[1, 1, k], Device::Gpu).unwrap();
+            let want = x.try_gguf_matmul(&sl).unwrap().to_vec().unwrap();
+            let got = x.try_fast_gguf_matmul(&sl).unwrap().to_vec().unwrap();
+            assert_eq!(got.len(), n - 2);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() <= 2e-5 * mag(&xv[..k], i + 1), "{fmt:?} sliced qmv n {n} k {k} [{i}]: {g} vs {w}");
+            }
+        }
+    }
+    // fused gate/up: rows of the weight are [gate; up], SwiGLU and GeGLU
+    for (n, k) in if unit == 32 { [(7usize, 96usize), (130, 1024)] } else { [(7, 256), (130, 1024)] } {
+        let raw = random_il(fmt, &mut r, 2 * n * k / unit);
+        let w = GgufWeight::from_blocks(&raw, fmt, &[2 * n, k], Device::Gpu).unwrap();
+        let xv: Vec<f32> = (0..2 * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+        // the largest sum |w||x| over the gate and up rows: the scale of the matvec rounding error
+        let mag = wd.chunks(k).map(|row| row.iter().zip(&xv).map(|(a, b)| (a * b).abs()).sum::<f32>()).fold(1e-3f32, f32::max);
+        // the fused kernel on an odd-row slice of [gate; up] (shape [2 * (n - 1), k], gate = rows 1..n)
+        let sl = w.try_slice_rows(1, 2 * n - 1).unwrap();
+        let x = Array::from_slice(&xv[..k], &[1, k], Device::Gpu).unwrap();
+        let gu = x.try_gguf_matmul(&sl).unwrap();
+        let m = n - 1;
+        let want = Array::try_swiglu(&gu.try_slice(-1, 0, m).unwrap(), &gu.try_slice(-1, m, 2 * m).unwrap()).unwrap().to_vec().unwrap();
+        let got = x.try_fast_gguf_act(&sl, false).unwrap().to_vec().unwrap();
+        let scale = want.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1e-4 * scale), "{fmt:?} sliced act n {n} k {k}");
+        for dt in [Dtype::F32, Dtype::BF16] {
+            for (rows, geglu) in [(1usize, false), (1, true), (2, false)] {
+                let x = Array::from_slice(&xv[..rows * k], &[rows, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let gu = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap();
+                let (g, u) = (gu.try_slice(-1, 0, n).unwrap(), gu.try_slice(-1, n, 2 * n).unwrap());
+                let want = if geglu { rustmlx::gemma4::geglu(&g, &u).unwrap() } else { Array::try_swiglu(&g, &u).unwrap() }.to_vec().unwrap();
+                let got = x.try_fast_gguf_act(&w, geglu).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(mag * mag * 1e-3).max(1e-3);
+                let tol = if dt == Dtype::F32 { 1e-4 } else { 3e-2 };
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() <= tol * scale, "{fmt:?} act n {n} k {k} {dt:?} rows {rows} geglu {geglu} [{i}]: {a} vs {b}");
+                }
+            }
+        }
+    }
+}
+
+/// A massive activation at an element whose Q4_0 weight is exactly zero (`q = 8`): the decode kernel must not
+/// let `8 * x` and `sum(x)` cancel (the regrouped `sum(q * x) - 8 * sum(x)` of a first version did: Muse 1.5
+/// Q4_0 decode drifted to a mean KL of 7.7e-4 against the exact tier on tokens with such activations).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn t1_q4_0_decode_does_not_cancel_on_a_massive_activation() {
+    let mut r = reference::rng::Rng::new(0x3a55);
+    let (n, k) = (64usize, 2048usize);
+    let mut raw = random_il(GgufFormat::Q4_0, &mut r, n * k / 32);
+    for row in 0..n {
+        raw[row * (k / 32) * 18 + 2] = (raw[row * (k / 32) * 18 + 2] & 0xf0) | 8; // element 0 of the row: q = 8, weight 0
+    }
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Gpu).unwrap();
+    let mut xv: Vec<f32> = (0..k).map(|_| r.uniform(-1.0, 1.0)).collect();
+    xv[0] = 2.0e4;
+    let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+    let x = Array::from_slice(&xv, &[1, 1, k], Device::Gpu).unwrap();
+    let want = x.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
+        let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
+        assert!((g - w_).abs() <= 2e-6 * scale, "row {i}: {g} vs {w_} (scale {scale})");
+    }
 }

@@ -1,4 +1,4 @@
-//! Stateful `llama.cpp`-order Philox token-sampling pipeline (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
+//! Stateful reference-order Philox token-sampling pipeline (`docs/FP_CONTRACT_SAMPLING_EXT.md`).
 //!
 //! Runs identically on `Device::Gpu` (reading the 1-row `[V]` `MTLResourceStorageModeShared`
 //! logits after `eval`) and `Device::Cpu` using exclusively `reference::ops` and `reference::math`.
@@ -29,12 +29,12 @@ pub const MIROSTAT_V2_FOLD_TAG: u32 = 0x4D49_5232;
 /// so any candidate with `add(logit, GUMBEL_MAX_UPPER) < best_floor` cannot tie or beat `best_floor`.
 const GUMBEL_MAX_UPPER: f32 = 16.7;
 
-/// Default DRY sequence breakers matching `llama.cpp`.
+/// Default DRY sequence breakers matching the GGUF reference.
 pub fn default_dry_breakers() -> Vec<String> {
     vec!["\n".into(), ":".into(), "\"".into(), "*".into()]
 }
 
-/// Full `llama.cpp`-order sampling parameters (`docs/FP_CONTRACT_SAMPLING_EXT.md` §1).
+/// Full reference-order sampling parameters (`docs/FP_CONTRACT_SAMPLING_EXT.md` §1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplerChainParams {
     pub temperature: f32,

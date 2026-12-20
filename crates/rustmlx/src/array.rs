@@ -11,12 +11,13 @@ pub use reference::attention::Mask as AttnMask;
 pub use reference::dtype::Dtype;
 use reference::elementwise::{BinaryOp, CompareOp, UnaryOp};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 mod elementwise;
 mod index;
 pub use layers::{ExecMode, MatmulImpl};
 mod layers;
+pub(crate) use layers::FAST_NORM_PAIR_MAX_ROWS;
 mod quant;
 mod reduce;
 mod views;
@@ -155,6 +156,9 @@ pub(crate) enum Prim {
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
+    /// Mamba2 selective-state-space scan (`crate::mamba2`); inputs [x, dt, da, B, C, state] (f32,
+    /// row-major) -> f32 [state | y]. Never updates its state input in place.
+    Mamba2Scan,
     /// Single-token (B=1, T=1) fused GatedDeltaNet pre-GDR (0-ULP T2): causal conv +
     /// SiLU + q/k L2 norm & q_scale + v cast + beta sigmoid + alpha exp.
     GdnPreT1 { hk: u32, hv: u32, dk: u32, dv: u32, kk: u32 },
@@ -208,6 +212,13 @@ pub(crate) enum Prim {
     FastRelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
     /// Tier T1 fused Inkling 2 causal depthwise shortconv (`ExecMode::Fast`).
     FastShortConv { k: u32, h_kv: u32, scale_bits: u32 },
+    /// Tier T1 fused decode residual norm pair (`ExecMode::Fast`): inputs `[yo, w1, x, w2]`, output `[2, .., n]` =
+    /// `s = R(x + R(rms_norm(yo, w1)))` then `R(rms_norm(s, w2))` (`msl/fast/norm_t1.metal`).
+    FastNormAddNorm { eps1_bits: u32, eps2_bits: u32 },
+    /// Tier T1 split-K decode attention of one query row with the pre-`o_proj` gate folded into the reduce
+    /// (`ExecMode::Fast`): inputs `[q, k, v, gate [B, 1, H * D]]` as `FastFlashAttention` plus the gate; output
+    /// `[B, 1, H * D]` = `R(R(o) * R(sigmoid(gate)))`. Built only by `Array::try_fast_flash_decode_gated`.
+    FastFlashDecodeGated { scale_bits: u32, mask: AttnMask },
     /// Tier T2 exact Multi-head Latent Attention (MLA) over compressed single-head latent KV cache
     /// (`Q: [B, H, Tq, Dk]`, `kv_lat: [B, 1, Tk, Dk]`, `V = kv_lat[..., :dv]`).
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
@@ -298,6 +309,25 @@ impl Drop for Node {
 /// ("widen, compute, round"; see docs/FP_CONTRACT.md) and stores in the array's dtype.
 #[derive(Clone)]
 pub struct Array(pub(crate) Arc<Node>);
+
+/// The identities of some arrays' nodes, in order, for checking later that the same arrays are
+/// still in place. Holds a `Weak` per node rather than its bare address: the `Weak` keeps the
+/// address from being handed to a new node (an address key would match a replacement allocated
+/// where a dropped array was) and does not keep the node's storage alive.
+#[derive(Clone)]
+pub(crate) struct NodeIds(Vec<Weak<Node>>);
+
+impl NodeIds {
+    pub(crate) fn of<'a>(arrays: impl IntoIterator<Item = &'a Array>) -> NodeIds {
+        NodeIds(arrays.into_iter().map(|a| Arc::downgrade(&a.0)).collect())
+    }
+}
+
+impl PartialEq for NodeIds {
+    fn eq(&self, other: &NodeIds) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Weak::ptr_eq(a, b))
+    }
+}
 
 impl std::fmt::Debug for Array {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

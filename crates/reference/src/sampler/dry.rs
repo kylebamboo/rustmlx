@@ -1,5 +1,5 @@
 //! DRY ("Don't Repeat Yourself") repetition penalty (`docs/FP_CONTRACT_SAMPLING_EXT.md` §3 Stage 2),
-//! mirroring `llama.cpp` `llama_sampler_dry_apply` via exclusively `reference::ops` and
+//! mirroring the GGUF reference's DRY sampler via exclusively `reference::ops` and
 //! `reference::math`.
 
 use crate::math::{exp_f32, log_f32};

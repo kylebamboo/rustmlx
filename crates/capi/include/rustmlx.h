@@ -48,6 +48,50 @@ typedef enum rx_dtype_t {
     RX_DTYPE_U32 = 3
 } rx_dtype_t;
 
+typedef enum rx_exec_mode_t {
+    RX_EXEC_MODE_EXACT = 0, /* Tier T2: pure-FMA fixed-order kernels, GPU == CPU 0-ULP (default) */
+    RX_EXEC_MODE_FAST = 1   /* Tier T1: hardware simdgroup_matrix matmuls, faster, not bit-exact */
+} rx_exec_mode_t;
+
+/*
+ * Sampler-chain parameters for `rx_model_generate` (mirrors `rustmlx::random::SamplerChainParams`;
+ * docs/FP_CONTRACT_SAMPLING_EXT.md). Versioned by `struct_size`: always initialise with
+ * `rx_sampler_params_default(&p, sizeof p)`, then override fields. The library refuses a
+ * `struct_size` below the v1 size (144 bytes) and requires bytes past the fields it knows to be zero,
+ * so a later header may append fields (whose zero value means "default") without breaking callers.
+ */
+typedef struct rx_sampler_params_t {
+    uint32_t struct_size;          /* sizeof(rx_sampler_params_t) of the caller's header */
+    uint32_t mirostat;             /* 0 = off, 2 = Mirostat v2 (1 is rejected) */
+    uint64_t seed;                 /* Philox key = Key::new(seed); step s uses key.fold_in(s) */
+    uint64_t max_new_tokens;
+    const uint32_t *stop_tokens;   /* generation stops after emitting one of these (may be NULL if stop_len == 0) */
+    uint64_t stop_len;
+    rx_tokenizer_handle dry_tokenizer; /* 0 = none: DRY then runs without sequence breakers */
+    const char *const *dry_sequence_breakers; /* NUL-terminated UTF-8; NULL with len 0 = default {"\n", ":", "\"", "*"} */
+    uint64_t dry_sequence_breakers_len;
+    float temperature;             /* 0 = greedy */
+    uint32_t top_k;                /* 0 = off */
+    float top_p;
+    uint32_t min_keep;
+    int32_t repeat_last_n;
+    float repeat_penalty;
+    float frequency_penalty;
+    float presence_penalty;
+    float dry_multiplier;          /* 0 = DRY off */
+    float dry_base;
+    uint32_t dry_allowed_length;
+    int32_t dry_penalty_last_n;
+    float top_n_sigma;             /* <= 0 = off */
+    float typical_p;
+    float min_p;
+    float xtc_probability;
+    float xtc_threshold;
+    float mirostat_tau;
+    float mirostat_eta;
+    uint32_t reserved;             /* must be 0 */
+} rx_sampler_params_t;
+
 typedef enum rx_pooling_t {
     RX_POOLING_DEFAULT = -1,
     RX_POOLING_NONE = 0,
@@ -58,7 +102,15 @@ typedef enum rx_pooling_t {
 
 /* Version & thread-local diagnostics */
 const char *rx_version(void);
+/* The calling thread's last error message (NUL-terminated UTF-8; "" if none). The pointer is
+ * owned by the library and valid only until the next `rx_*` call on this thread (a later error or
+ * `rx_clear_error` frees it, like `dlerror`): copy it before calling again, or use
+ * `rx_last_error_copy`. */
 const char *rx_last_error(void);
+/* Copy the last error message into `buf` (truncated to `capacity - 1` bytes, NUL-terminated when
+ * `capacity > 0`) and set `*out_len` to its full length excluding the NUL. `buf` may be NULL when
+ * `capacity == 0` (size query). Never changes the stored message. */
+rx_status_t rx_last_error_copy(char *buf, size_t capacity, size_t *out_len);
 void rx_clear_error(void);
 
 /* Array lifecycle & inspection */
@@ -119,6 +171,9 @@ rx_status_t rx_tokenizer_encode(
     size_t capacity,
     size_t *out_len
 );
+/* Decoded UTF-8 is written to `out_utf8` and its byte length (excluding any NUL) to `*out_len`;
+ * a NUL terminator follows it when `capacity > *out_len`. `out_utf8 == NULL && capacity == 0`
+ * is a size query (allocate `*out_len + 1` bytes for a C string). */
 rx_status_t rx_tokenizer_decode(
     rx_tokenizer_handle handle,
     const uint32_t *ids,
@@ -157,6 +212,45 @@ rx_status_t rx_model_generate_greedy(
     size_t capacity,
     size_t *out_len
 );
+/* Fill `*out` (`struct_size` bytes, at least the v1 size) with the library defaults
+ * (`SamplerChainParams::default()`: temperature 0, i.e. greedy; seed 0; no stop tokens; default DRY
+ * breakers; no tokenizer) and set `out->struct_size = struct_size`. */
+rx_status_t rx_sampler_params_default(rx_sampler_params_t *out, size_t struct_size);
+/* Sampled generation on a fresh internal cache: the same tokens as the Rust
+ * `LlamaModel::generate_with_sampler(prompt, max_new_tokens, stop, &params,
+ * &mut SamplerState::new(&params, breakers, prompt), Key::new(seed), ..)`, where `breakers` are built
+ * from `dry_tokenizer` when DRY is active and empty otherwise. Requires `capacity >= max_new_tokens`;
+ * `out_tokens == NULL && capacity == 0` is a size query that validates `params` and the model
+ * handle (RX_ERR_INVALID_HANDLE for a bad one) and sets `*out_len = max_new_tokens` (the required
+ * capacity) without generating. `params->struct_size` (and the `struct_size` argument of
+ * `rx_sampler_params_default`) above 65536 is RX_ERR_INVALID_ARGUMENT. */
+rx_status_t rx_model_generate(
+    rx_model_handle model,
+    const uint32_t *prompt,
+    size_t prompt_len,
+    const rx_sampler_params_t *params,
+    uint32_t *out_tokens,
+    size_t capacity,
+    size_t *out_len
+);
+/* LoRA: a directory path is a PEFT adapter (`LoraAdapter::load_into`, installs `modules_to_save`),
+ * a file path a GGUF LoRA (`LoraAdapter::load_gguf` + `install_into`). Replaces any attached adapter;
+ * on error the model is unchanged. A single PEFT file (`adapter_model.safetensors`,
+ * `adapter_config.json`) is RX_ERR_INVALID_ARGUMENT: pass its directory. Detach restores the base
+ * weights bit for bit; `out_detached` (may be NULL) receives whether an adapter was attached.
+ * A successful attach / detach, and a change of the execution mode, invalidate every KV cache made
+ * earlier on that model: `rx_model_forward` then returns RX_ERR_INVALID_ARGUMENT ("stale KV cache")
+ * and the caller must free the cache and create a new one with `rx_cache_new`. A cache is also
+ * refused with a model handle other than the one it was created for. If an update panicked, the
+ * model reports RX_ERR_INTERNAL ("model unusable") until `rx_model_lora_detach` succeeds; if a LoRA
+ * install had already swapped weights, they may be half-installed: detach then refuses
+ * ("model unrecoverable") and the model can only be freed with `rx_model_free`. */
+rx_status_t rx_model_lora_load(rx_model_handle model, const char *path);
+rx_status_t rx_model_lora_detach(rx_model_handle model, bool *out_detached);
+rx_status_t rx_model_has_lora(rx_model_handle model, bool *out_attached);
+/* Execution tier of every later forward / generation on this model (default RX_EXEC_MODE_EXACT). */
+rx_status_t rx_model_set_exec_mode(rx_model_handle model, rx_exec_mode_t mode);
+rx_status_t rx_model_exec_mode(rx_model_handle model, rx_exec_mode_t *out_mode);
 rx_status_t rx_model_free(rx_model_handle handle);
 
 /* Bidirectional Encoder Models (`BertModel`: BERT & nomic-bert SafeTensors & GGUF) */

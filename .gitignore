@@ -35,3 +35,6 @@ fp-baseline-tests.log
 
 # Agent worktrees
 .claude/worktrees/
+
+# Real-template goldens (made locally by scripts/gen_template_fixtures.py local); never committed
+crates/rustmlx/tests/fixtures/local/

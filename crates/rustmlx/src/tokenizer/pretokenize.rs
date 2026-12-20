@@ -1,8 +1,8 @@
 //! The pre-tokenizer scanners: the Qwen2/3, Llama 3 and GPT-2 patterns as hand-written
-//! scanners with leftmost-first alternation, their character classes (HF's or llama.cpp's
+//! scanners with leftmost-first alternation, their character classes (HF's or the GGUF reference's
 //! tables), and the GPT-2 byte <-> character map.
 
-use super::{llama_cpp_tables, unicode_tables};
+use super::{gguf_ref_case_tables, gguf_ref_tables, unicode_tables};
 
 /// Whose regex semantics the pre-tokenizer scanners reproduce.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -10,8 +10,8 @@ pub(super) enum Classes {
     /// HF `tokenizers` (Oniguruma): its Unicode tables; `(?i:'s|...)` folds case with
     /// Unicode simple folding (U+017F LONG S matches `s`).
     Hf,
-    /// llama.cpp: its own (older) Unicode tables; contractions fold ASCII case only.
-    LlamaCpp,
+    /// The GGUF reference: its own (older) Unicode tables; contractions fold ASCII case only.
+    GgufRef,
 }
 
 pub(super) const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -27,14 +27,25 @@ pub(super) enum Pattern {
     Llama3,
     /// Qwen3.5: as Qwen, with `\p{M}` joined to the letter runs.
     Qwen35,
-    /// GPT-4o / Llama 4 (`LLAMA_VOCAB_PRE_TYPE_GPT4O`): camelCase-aware `[\p{L}\p{M}]` runs,
+    /// GPT-4o / Llama 4 (`PRE_TYPE_GPT4O`): camelCase-aware `[\p{L}\p{M}]` runs,
     /// attached contractions, 1..=3 digits, and `[\r\n/]*` punctuation tails.
     Gpt4o,
-    /// Mistral Tekken (`LLAMA_VOCAB_PRE_TYPE_TEKKEN`): camelCase-aware `\p{L}` runs (no English
+    /// Mistral Tekken (`PRE_TYPE_TEKKEN`): camelCase-aware `\p{L}` runs (no English
     /// contractions), single digits `\p{N}`, and `[\r\n/]*` punctuation tails.
     Tekken,
+    /// Kimi K2 / Kimi-Linear (`kimi-k2`): Han runs on their own, camelCase-aware letter runs without
+    /// Han, attached contractions, 1..=3 digits, `[\r\n]*` punctuation tails.
+    KimiK2,
+    /// MiniCPM5 (`minicpm5`): digit runs of 1..=3 are cut out first, the text between them is split with
+    /// the Llama 3 pattern (the reference applies the two regexes one after the other).
+    MiniCpm5,
     /// GPT-2 (ByteLevel `use_regex`).
     Gpt2,
+}
+
+/// `\p{Han}` as the GGUF reference tests it (CJK ideograph blocks and compatibility ideographs).
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0x2A700..=0x2B73F | 0x2B740..=0x2B81F | 0x2B820..=0x2CEAF | 0x2CEB0..=0x2EBEF | 0xF900..=0xFAFF | 0x2F800..=0x2FA1F)
 }
 
 /// GPT-2 byte <-> printable character map.
@@ -73,21 +84,21 @@ impl Classes {
         match (c.is_ascii(), self) {
             (true, _) => c.is_ascii_alphabetic(),
             (false, Classes::Hf) => in_table(unicode_tables::LETTER, c),
-            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::LETTER, c),
+            (false, Classes::GgufRef) => in_table(gguf_ref_tables::LETTER, c),
         }
     }
     fn n(self, c: char) -> bool {
         match (c.is_ascii(), self) {
             (true, _) => c.is_ascii_digit(),
             (false, Classes::Hf) => in_table(unicode_tables::NUMBER, c),
-            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::NUMBER, c),
+            (false, Classes::GgufRef) => in_table(gguf_ref_tables::NUMBER, c),
         }
     }
     fn s(self, c: char) -> bool {
         match (c.is_ascii(), self) {
             (true, _) => matches!(c, ' ' | '\t'..='\r'),
             (false, Classes::Hf) => in_table(unicode_tables::SPACE, c),
-            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::SPACE, c),
+            (false, Classes::GgufRef) => in_table(gguf_ref_tables::SPACE, c),
         }
     }
     /// `[^\s\p{L}\p{N}]`
@@ -99,7 +110,24 @@ impl Classes {
         match (c.is_ascii(), self) {
             (true, _) => false,
             (false, Classes::Hf) => in_table(unicode_tables::MARK, c),
-            (false, Classes::LlamaCpp) => in_table(llama_cpp_tables::MARK, c),
+            (false, Classes::GgufRef) => in_table(gguf_ref_tables::MARK, c),
+        }
+    }
+    /// A letter the `kimi-k2` pre-tokenizer counts as lowercase (the reference's lowercase flag): the
+    /// complement, within letters, of the upper class `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`.
+    fn kimi_lower_only(self, c: char) -> bool {
+        match (c.is_ascii(), self) {
+            (true, _) => c.is_ascii_lowercase(),
+            (false, Classes::Hf) => c.is_lowercase(),
+            (false, Classes::GgufRef) => in_table(gguf_ref_case_tables::LOWER_ONLY, c),
+        }
+    }
+    /// A letter in `\p{Lu}` (the `kimi-k2` lower class `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` leaves it out).
+    fn kimi_upper_only(self, c: char) -> bool {
+        match (c.is_ascii(), self) {
+            (true, _) => c.is_ascii_uppercase(),
+            (false, Classes::Hf) => c.is_uppercase(),
+            (false, Classes::GgufRef) => in_table(gguf_ref_case_tables::UPPER_ONLY, c),
         }
     }
     /// Whether `c` matches the contraction letter `want` (ASCII lowercase) case-insensitively.
@@ -119,6 +147,28 @@ pub(super) fn nfc_unstable(c: char) -> bool {
 
 /// Pre-tokenize `text` into pieces (byte ranges) with leftmost-first alternation.
 pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
+    if pattern == Pattern::MiniCpm5 {
+        // `\p{N}{1,3}` first; each piece between digit runs then through the Llama 3 branches without digits
+        let (mut out, mut start) = (vec![], 0);
+        let mut it = text.char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if !cl.n(c) {
+                continue;
+            }
+            out.extend(split(&text[start..i], Pattern::Llama3, cl));
+            let mut end = i + c.len_utf8();
+            for _ in 1..3 {
+                match it.next_if(|&(_, d)| cl.n(d)) {
+                    Some((j, d)) => end = j + d.len_utf8(),
+                    None => break,
+                }
+            }
+            out.push(&text[i..end]);
+            start = end;
+        }
+        out.extend(split(&text[start..], Pattern::Llama3, cl));
+        return out;
+    }
     let is_l = |c: char| cl.l(c);
     let is_n = |c: char| cl.n(c);
     let is_s = |c: char| cl.s(c);
@@ -137,7 +187,7 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
         j
     };
     // contraction after an apostrophe at i; `fold` = case-insensitive (HF: Unicode
-    // folding, where only U+017F LONG S folds onto one of these ASCII letters; llama.cpp:
+    // folding, where only U+017F LONG S folds onto one of these ASCII letters; the GGUF reference:
     // ASCII case only)
     let contraction = |i: usize, fold: bool| -> Option<usize> {
         if i >= n || at(i) != '\'' {
@@ -198,11 +248,11 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 if r == n || r - i < 2 { r } else { r - 1 }
             })(),
             Pattern::Gpt4o | Pattern::Tekken => (|| {
-                // Matches llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` (`llama4`) and
-                // `LLAMA_VOCAB_PRE_TYPE_TEKKEN` (`tekken`, Mistral3): Tekken drops contractions,
-                // matches single `\p{N}` digits, and uses `\p{L}` (without `\p{M}`).
+                // Matches the GGUF reference's `PRE_TYPE_GPT4O` (`llama4`) and
+                // `PRE_TYPE_TEKKEN` (`tekken` / `pixtral`, Mistral 3 / 4): Tekken drops contractions
+                // and matches single `\p{N}` digits; both join `\p{M}` marks to letters.
                 let is_tekken = matches!(pattern, Pattern::Tekken);
-                let is_lm4 = |ch: char| if is_tekken { cl.l(ch) } else { cl.l(ch) || cl.m(ch) };
+                let is_lm4 = |ch: char| cl.l(ch) || cl.m(ch);
                 let is_up = |ch: char| is_lm4(ch) && !ch.is_ascii_lowercase();
                 let is_lo = |ch: char| is_lm4(ch) && !ch.is_ascii_uppercase();
                 let has_pref = !is_crlf(c) && !is_l(c) && !is_n(c);
@@ -258,6 +308,54 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 }
                 if r == n || r - i < 2 { r } else { r - 1 }
             })(),
+            Pattern::KimiK2 => (|| {
+                // The GGUF reference's `unicode_split_kimi_k2`. `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` is a
+                // letter or mark that is not `\p{Ll}`, `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` one that is not
+                // `\p{Lu}`, both without Han: titlecase, modifier and other letters and marks belong to
+                // both (the case sets are measured from the reference, `gguf_ref_case_tables`).
+                if is_han(c) {
+                    return run(i, &is_han);
+                }
+                let up = |ch: char| (cl.m(ch) || (cl.l(ch) && !cl.kimi_lower_only(ch))) && !is_han(ch);
+                let lo = |ch: char| (cl.m(ch) || (cl.l(ch) && !cl.kimi_upper_only(ch))) && !is_han(ch);
+                let has_pref = !is_crlf(c) && !is_l(c) && !is_n(c);
+                for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
+                    let s = i + p;
+                    let u_max = run(s, &up);
+                    for u_end in (s..=u_max).rev() {
+                        let l_end = run(u_end, &lo);
+                        if l_end > u_end {
+                            return contraction(l_end, true).unwrap_or(l_end);
+                        }
+                    }
+                }
+                for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
+                    let s = i + p;
+                    let u_max = run(s, &up);
+                    if u_max > s {
+                        return contraction(run(u_max, &lo), true).unwrap_or_else(|| run(u_max, &lo));
+                    }
+                }
+                if is_n(c) {
+                    let mut j = i + 1;
+                    while j < n && j - i < 3 && is_n(at(j)) {
+                        j += 1;
+                    }
+                    return j;
+                }
+                if c == ' ' && i + 1 < n && cl.other(at(i + 1)) {
+                    return run(run(i + 1, &|ch| cl.other(ch)), &is_crlf);
+                }
+                if cl.other(c) {
+                    return run(run(i, &|ch| cl.other(ch)), &is_crlf);
+                }
+                let r = run(i, &is_s);
+                if let Some(p) = (i..r).rev().find(|&p| is_crlf(at(p))) {
+                    return p + 1;
+                }
+                if r == n || r - i < 2 { r } else { r - 1 }
+            })(),
+            Pattern::MiniCpm5 => unreachable!("handled before the scan"),
             Pattern::Gpt2 => (|| {
                 if let Some(e) = contraction(i, false) {
                     return e;

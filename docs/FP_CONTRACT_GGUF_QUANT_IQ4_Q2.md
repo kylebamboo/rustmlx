@@ -5,11 +5,11 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("GGUF quantisation (encoder)"),
 [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [QUANTIZE.md](QUANTIZE.md).
 Defines the deterministic per-row `reference::gguf_quant` encoders and `rustmlx::gguf_quantize`
 tensor-mixing rules for `Q2_K`, `Q2_K_S`, `IQ4_NL`, and `IQ4_XS` (both plain and `--imatrix`
-importance-weighted), matching Homebrew `llama.cpp` 1.1.1 / `ggml` 1.2.0 (`1579b02`, AppleClang
+importance-weighted), matching Homebrew `llama.cpp` 1.2.0 / `ggml` 1.3.0 (`7b923e60a`; derived from the 1.1.1 / `ggml` 1.2.0 source at `1579b02`, AppleClang
 arm64) byte-for-byte.
 
-All arithmetic runs exclusively through `reference::ops` (`add`, `sub`, `mul`, `div`, `fma`, `sqrt`)
-and `reference::fp` (`flush`, `f32_to_f16`, `f16_to_f32`), with non-finite input or importance
+All arithmetic runs exclusively through `reference::ops::ieee` (`add`, `sub`, `mul`, `div`, `fma`, `sqrt`: plain IEEE-754 binary32, subnormals kept, as llama.cpp on the CPU)
+and `reference::fp` (`f32_to_f16`, `f16_to_f32`), with non-finite input or importance
 weights and `f16` scale overflow rejected fail-closed (`Err`).
 
 ---

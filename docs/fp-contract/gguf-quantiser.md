@@ -17,11 +17,12 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
 
 - **Input.** One row of K f32 values (f16/bf16 widened exactly first), K a multiple of the block size. Any
   NaN or ±inf element is an error (llama.cpp would write a block that its own `ggml_validate_row_data`
-  rejects). Subnormal inputs read as zero of the same sign (DAZ, as in every op). A block whose stored f16
+  rejects). Arithmetic is plain IEEE-754 binary32 with subnormals kept (`reference::ops::ieee`), as llama.cpp
+  computes on the CPU; subnormal inputs and intermediates are kept, not flushed. A block whose stored f16
   scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error, and so is a
   sub-block whose scale search overflows to NaN (possible only for inputs far beyond any f16 scale). Optional
   per-value importance weights `qw` (one per input value; from an imatrix) select the weighted path below;
-  Q8_0 ignores them as llama.cpp does. A non-finite weight is an error; subnormal weights read as zero (DAZ).
+  Q8_0 ignores them as llama.cpp does. A non-finite weight is an error; subnormal weights are kept.
 - **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
   `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
   `clamp(l, a, b)` = `max(a, min(b, l))` in integers.
@@ -126,13 +127,16 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   `add(fma(is, 0.1f, -1), 15)` equals `add(add(mul(is, 0.1f), -1), 15)` for every is in 0..=20, and
   `fma(is, 0.1f, 32)` equals `add(mul(is, 0.1f), 32)` for every is in -9..=9 (unit test). Every other fused
   site, unfused, and the unfused `sum_x2`, fused, **change bytes** (mutants in docs/QUANTIZE.md).
-- **Where it can differ from llama.cpp.** llama.cpp computes on the CPU with IEEE subnormals; `ops` flush
-  them. The paths differ only if an intermediate falls below 2^-126 in magnitude, e.g. `x³` for
-  `|x| < 2^-42` in Q6_K's `w·x·l`. Inputs widened from f16 (smallest nonzero 2^-24) never get there; bf16 or
-  f32 inputs with tiny nonzero weights can. And llama.cpp's own bits depend on its compiler's contraction
+- **Where it can differ from llama.cpp.** Not on subnormals: like llama.cpp on the CPU, the encoder keeps
+  them (`ops::ieee`). Subnormal inputs, tiny values whose products are subnormal, and tiny weights match
+  libggml-base byte for byte (ignored `reference/tests/gguf_quant_reference.rs::subnormal_rows_match_ggml`).
+  Until Dec 2026 the encoder flushed them (GPU DAZ/FTZ), and could differ there. And llama.cpp's own bits depend on its compiler's contraction
   choices: another build (another compiler, `-ffp-contract=off`, or a different vectoriser decision) can
   quantise differently, while this encoder does not change.
-- **Measured agreement** (Homebrew llama.cpp 1.1.1 / ggml 1.2.0, commit 1579b02, AppleClang 21, M3 Ultra):
+- **Reference pin:** Homebrew llama.cpp 1.2.0 (build 13368, commit 7b923e60a) / ggml 1.3.0. The opt-in
+  parity tests are whole-file byte-identical to it; its tensor infos have 4 dimensions padded with 1s,
+  which our quantiser writes too.
+- **Measured agreement** (historical: Homebrew llama.cpp 1.1.1 / ggml 1.2.0, commit 1579b02, AppleClang 21, M3 Ultra):
   byte-identical to `quantize_row_{q8_0,q5_0,q4_K,q5_K,q6_K}_ref` on 23,040 Q8_0 / Q5_0 and 2,880 Q4_K / Q5_K /
   Q6_K blocks of 12 distributions, to the weighted `quantize_{q8_0,q5_0,q4_K,q5_K,q6_K}` on the same blocks
   with 7 weight sets and on 20,000 `make_qp_quants` stress blocks (all pinned as hashes); and the Q8_0, Q6_K
@@ -141,7 +145,7 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
 - Evidence: `reference::gguf_quant` unit tests (hand-worked Q8_0/Q4_K/Q6_K blocks, zero/subnormal/±max/
   spike rows, NaN/inf/overflow errors, round-trip bounds: Q8_0 `|x - w| <= d/2 + 127|d - f16(d)|`, k-quants
   nearest grid point; determinism; weighted: Q6_K with weights x² equals the plain path, subnormal weights
-  read as zero), `reference/tests/gguf_quant_llama.rs` (pinned hashes; ignored harness comparison),
+  read as zero), `reference/tests/gguf_quant_reference.rs` (pinned hashes; ignored harness comparison),
   `rustmlx/tests/gguf_quantize.rs` (file driver, imatrix, 70B plan; ignored `llama-quantize` comparisons).
   Mutants: listed in docs/QUANTIZE.md with the ones that survive as equivalent or unobservable forms.
 

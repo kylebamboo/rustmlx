@@ -1,7 +1,7 @@
 //! Integration tests for `Q2_K`, `Q2_K_S`, `IQ4_NL`, and `IQ4_XS` GGUF export
 //! (`docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`): tensor-mixing rules, non-256 fallbacks,
 //! `--imatrix` `ffn_down` interaction, `GPU == CPU` model inference round-trips, and
-//! whole-file byte-for-byte parity against `llama-quantize` when installed.
+//! whole-file byte-for-byte parity against the reference quantiser when installed.
 
 #![allow(clippy::unwrap_used)]
 
@@ -31,10 +31,12 @@ impl Rng {
     }
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rustmlx-q2iq4-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
+fn tmp(name: &str) -> TmpPath {
+    TmpPath::new("rustmlx-q2iq4", name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,7 +132,7 @@ fn q2_k_and_iq4_plan_fallbacks_and_gpu_cpu_roundtrip() {
     assert_eq!(p_q2[idx(&g, "blk.5.ffn_down.weight")], GgmlType::Q3_K);
     assert_eq!(p_q2[idx(&g, "blk.0.attn_q.weight")], GgmlType::Q2_K);
 
-    // Q2_K_S requires --imatrix (fail-closed without imatrix, matching llama-quantize)
+    // Q2_K_S requires --imatrix (fail-closed without imatrix, matching the reference quantiser)
     assert!(plan_with(&g, QuantType::Q2KS, false).is_err());
     // Q2_K_S (n_gqa = 4, has_imatrix = true): attn_v -> Q4_K, attn_output -> Q2_K, ffn_down[0..2] -> Q4_K, ffn_down[2..] -> Q2_K
     let p_q2s = plan_with(&g, QuantType::Q2KS, true).unwrap();
@@ -153,7 +155,7 @@ fn q2_k_and_iq4_plan_fallbacks_and_gpu_cpu_roundtrip() {
     for (tag, qt) in [("q2_k", QuantType::Q2K), ("iq4_nl", QuantType::IQ4NL), ("iq4_xs", QuantType::IQ4XS)] {
         assert_eq!(QuantType::parse(tag), Some(qt));
         let out = tmp(&format!("tiny-{tag}.gguf"));
-        quantize_gguf(&tiny, &out, qt, &QuantizeOptions { threads: 2, imatrix: None }).unwrap();
+        quantize_gguf(&tiny, &out, qt, &QuantizeOptions { threads: 2, imatrix: None, ..Default::default() }).unwrap();
         let mg = Gguf::open(&out, Device::Gpu).unwrap().load_model().unwrap();
         let mc = Gguf::open(&out, Device::Cpu).unwrap().load_model().unwrap();
         let mut cg = mg.new_cache();
@@ -174,9 +176,9 @@ fn q2_k_and_iq4_plan_fallbacks_and_gpu_cpu_roundtrip() {
 }
 
 #[test]
-#[ignore = "needs RUSTMLX_LLAMA_QUANTIZE (the llama-quantize binary)"]
+#[ignore = "needs RUSTMLX_REF_QUANTIZE (the reference quantiser binary)"]
 fn byte_identical_to_llama_quantize() {
-    let bin = PathBuf::from(std::env::var("RUSTMLX_LLAMA_QUANTIZE").unwrap());
+    let bin = PathBuf::from(std::env::var("RUSTMLX_REF_QUANTIZE").unwrap());
     let src = tmp("llama-cmp-src.gguf");
     write_synthetic_qwen3(&src, 16, 8, 2, 256, 512, false);
     let g = Gguf::open(&src, Device::Cpu).unwrap();
@@ -196,28 +198,28 @@ fn byte_identical_to_llama_quantize() {
     std::fs::write(&im_path, im.to_gguf_bytes().unwrap()).unwrap();
     let qim = QuantImatrix::open(&im_path).unwrap();
 
-    for (llama_ty, qt) in [("Q2_K", QuantType::Q2K), ("Q2_K_S", QuantType::Q2KS), ("IQ4_NL", QuantType::IQ4NL), ("IQ4_XS", QuantType::IQ4XS)] {
+    for (ref_ty, qt) in [("Q2_K", QuantType::Q2K), ("Q2_K_S", QuantType::Q2KS), ("IQ4_NL", QuantType::IQ4NL), ("IQ4_XS", QuantType::IQ4XS)] {
         for with_im in [false, true] {
             if qt == QuantType::Q2KS && !with_im {
-                // Verify both rustmlx and llama-quantize reject Q2_K_S without --imatrix
+                // Verify both rustmlx and the reference quantiser reject Q2_K_S without --imatrix
                 let ours_p = tmp("ours-Q2_K_S-err.gguf");
-                assert!(quantize_gguf(&src, &ours_p, qt, &QuantizeOptions { threads: 4, imatrix: None }).is_err());
+                assert!(quantize_gguf(&src, &ours_p, qt, &QuantizeOptions { threads: 4, imatrix: None, ..Default::default() }).is_err());
                 continue;
             }
-            let ours_p = tmp(&format!("ours-{llama_ty}-{with_im}.gguf"));
-            let theirs_p = tmp(&format!("theirs-{llama_ty}-{with_im}.gguf"));
-            let opts = QuantizeOptions { threads: 4, imatrix: if with_im { Some(qim.clone()) } else { None } };
+            let ours_p = tmp(&format!("ours-{ref_ty}-{with_im}.gguf"));
+            let theirs_p = tmp(&format!("theirs-{ref_ty}-{with_im}.gguf"));
+            let opts = QuantizeOptions { threads: 4, imatrix: if with_im { Some(qim.clone()) } else { None }, ..Default::default() };
             quantize_gguf(&src, &ours_p, qt, &opts).unwrap();
             let mut cmd = Command::new(&bin);
             if with_im {
                 cmd.arg("--imatrix").arg(&im_path);
             }
-            let st = cmd.arg(&src).arg(&theirs_p).arg(llama_ty).arg("4").output().unwrap();
-            assert!(st.status.success(), "llama-quantize {llama_ty} im={with_im} failed: {}", String::from_utf8_lossy(&st.stderr));
+            let st = cmd.arg(&src).arg(&theirs_p).arg(ref_ty).arg("4").output().unwrap();
+            assert!(st.status.success(), "the reference quantiser {ref_ty} im={with_im} failed: {}", String::from_utf8_lossy(&st.stderr));
             let ours_b = std::fs::read(&ours_p).unwrap();
             let theirs_b = std::fs::read(&theirs_p).unwrap();
-            assert_eq!(ours_b.len(), theirs_b.len(), "file size mismatch on {llama_ty} im={with_im}");
-            assert_eq!(ours_b, theirs_b, "whole-file byte mismatch on {llama_ty} im={with_im}");
+            assert_eq!(ours_b.len(), theirs_b.len(), "file size mismatch on {ref_ty} im={with_im}");
+            assert_eq!(ours_b, theirs_b, "whole-file byte mismatch on {ref_ty} im={with_im}");
         }
     }
 }

@@ -14,7 +14,7 @@ fn q8_0_blocks(r: &mut Rng, rows: usize, k: usize) -> Vec<u8> {
     out
 }
 
-/// llama.cpp's Q/K row permutation (inverse of the loader's) on raw rows.
+/// The GGUF reference's Q/K row permutation (inverse of the loader's) on raw rows.
 pub(crate) fn permute_raw(raw: &[u8], rows: usize, heads: usize) -> Vec<u8> {
     let rb = raw.len() / rows;
     let hd = rows / heads;
@@ -66,6 +66,10 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
         G::Q2K => &[(80, false), (82, false)],
         G::Q4_0 | G::Q5_0 | G::IQ4NL | G::IQ4XS | G::IQ3XXS | G::IQ3S | G::IQ2XXS | G::IQ2XS | G::IQ2S => &[(0, false)],
         G::Q4_1 | G::Q5_1 => &[(0, false), (2, true)],
+        G::MXFP4 | G::IQ1M => &[],
+        G::IQ1S => &[(0, false)],
+        G::TQ1_0 => &[(52, false)],
+        G::TQ2_0 => &[(64, false)],
         other => unreachable!("{other:?}"),
     };
     let mut out = vec![];
@@ -74,6 +78,16 @@ fn other_blocks(fmt: rustmlx::GgufFormat, r: &mut Rng, rows: usize, k: usize) ->
         for &(o, min) in fields {
             let v = if min { -r.uniform(1.0 / 64.0, 1.0 / 16.0) } else { r.uniform(1.0 / 4096.0, 1.0 / 1024.0) };
             b[o..o + 2].copy_from_slice(&(Dtype::F16.store(v) as u16).to_le_bytes());
+        }
+        if fmt == G::MXFP4 {
+            b[0] = 118 + (r.next_u32() % 4) as u8; // E8M0 scale 2^-10 .. 2^-7
+        }
+        if fmt == G::IQ1M {
+            // IQ1_M's f16 d lives in the top nibbles of its four scale u16s (bytes 49, 51, 53, 55)
+            let d = Dtype::F16.store(r.uniform(1.0 / 4096.0, 1.0 / 1024.0)) as u16;
+            for i in 0..4 {
+                b[49 + 2 * i] = (b[49 + 2 * i] & 0x0f) | ((((d >> (4 * i)) & 0xf) as u8) << 4);
+            }
         }
         out.extend(b);
     }
@@ -89,7 +103,7 @@ type FmtOf<'a> = &'a dyn Fn(&str) -> rustmlx::GgufFormat;
 
 /// The synthetic tensors of `arch`/`dims`, every 2-D weight stored as `fmt(name)` with random
 /// blocks: (tensors, the blocks, the GGUF file).
-fn write_quantised(arch: Arch, dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) -> (Tensors, QBlocks, PathBuf) {
+fn write_quantised(arch: Arch, dims: Dims, tag: &str, fmt: &dyn Fn(&str) -> rustmlx::GgufFormat) -> (Tensors, QBlocks, TmpPath) {
     use rustmlx::GgufFormat;
     let t = synth_dims(arch, 11, Dtype::F32, dims);
     let mut r = Rng::new(99);

@@ -1,11 +1,11 @@
 //! GGUF writer (version 3, little-endian): the inverse of [`crate::gguf::parse_header`].
 //!
-//! Layout (llama.cpp `ggml/docs/gguf.md`): magic `GGUF`, version (u32 3), tensor count and
+//! Layout (GGUF reference `ggml/docs/gguf.md`): magic `GGUF`, version (u32 3), tensor count and
 //! metadata count (u64), the key/value pairs (u64-length-prefixed UTF-8 key, u32 value tag,
 //! value), the tensor infos (name, u32 dimension count, u64 dims innermost first, u32 ggml type,
 //! u64 offset), zero padding to the alignment, then the data section. Every tensor's offset is a
 //! multiple of the alignment (`general.alignment` if present, else 32), and each tensor's data is
-//! followed by zero padding to the alignment, as llama.cpp's `gguf_write_to_file` does.
+//! followed by zero padding to the alignment, as the GGUF reference's `gguf_write_to_file` does.
 //!
 //! Metadata values are written with exactly the type tag they carry ([`Value`] keeps the file's
 //! tag), so a key read from one file and written to another keeps its type.
@@ -18,6 +18,10 @@ use crate::gguf::{ArrayValue, DEFAULT_ALIGNMENT, GgmlType, MAX_DEPTH, MAX_DIMS, 
 use crate::{Error, Result};
 use std::collections::HashSet;
 use std::io::Write;
+
+mod replace;
+pub use replace::{check_output, clear_interrupt, install_interrupt_handler, reraise_interrupt_signal, request_interrupt};
+pub(crate) use replace::{InterruptScope, ReplacingFile, check_interrupt};
 
 /// One tensor of the directory: name, ggml type and dims (innermost first, as in the file).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +215,18 @@ impl<W: Write> GgufWriter<W> {
         Ok(GgufWriter { out, tensors, layout, align, next: 0 })
     }
 
+    /// [`GgufWriter::new`] with every tensor's dimensions padded with 1s to [`MAX_DIMS`], as
+    /// llama.cpp 1.2.0 (ggml 1.3.0) writes them; the reader drops the padding of a file whose tensors
+    /// all have 4 dims.
+    pub fn new_padded(out: W, metadata: &[(String, Value)], mut tensors: Vec<TensorSpec>) -> Result<GgufWriter<W>> {
+        for t in &mut tensors {
+            if t.dims.len() < MAX_DIMS {
+                t.dims.resize(MAX_DIMS, 1);
+            }
+        }
+        GgufWriter::new(out, metadata, tensors)
+    }
+
     /// The next tensor still to be written, if any.
     pub fn next_tensor(&self) -> Option<&TensorSpec> {
         self.tensors.get(self.next)
@@ -282,6 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn padded_headers_write_four_dims_and_read_back_canonical() {
+        let mut w = GgufWriter::new_padded(Vec::new(), &md(), specs()).unwrap();
+        for t in specs() {
+            w.write_tensor(&vec![0u8; t.nbytes().unwrap()]).unwrap();
+        }
+        let file = w.finish().unwrap();
+        let plain = write(&md());
+        let h = parse_header(&file).unwrap();
+        assert_eq!(h.tensors.iter().map(|t| t.dims.clone()).collect::<Vec<_>>(), [vec![3], vec![64, 2], vec![256]]);
+        // each tensor info: u64 name length, name, u32 n_dims = 4, four u64 dims
+        for (name, dims) in [("a", [3u64, 1, 1, 1]), ("b", [64, 2, 1, 1]), ("c", [256, 1, 1, 1])] {
+            let mut info = (name.len() as u64).to_le_bytes().to_vec();
+            info.extend(name.as_bytes());
+            info.extend(4u32.to_le_bytes());
+            dims.iter().for_each(|d| info.extend(d.to_le_bytes()));
+            assert!(file.windows(info.len()).any(|w| w == info), "{name}");
+        }
+        // the data section keeps its size
+        assert_eq!(file.len() - h.data_start, plain.len() - parse_header(&plain).unwrap().data_start);
+    }
+
+    #[test]
     fn round_trips_through_the_reader() {
         for align in [None, Some(1u32), Some(64)] {
             let mut m = md();
@@ -303,6 +341,7 @@ mod tests {
                 }
             }
             let got: Vec<TensorSpec> = h.tensors.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
+            // a file that wrote its real dims reads them back as written: "c" stays [256, 1, 1]
             assert_eq!(got, specs());
             assert_eq!(h.data_start % a, 0);
             for (i, t) in h.tensors.iter().enumerate() {

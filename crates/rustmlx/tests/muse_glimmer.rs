@@ -5,6 +5,10 @@
 //! (`GPU == CPU`, chunked == unchunked loss through `logit_scale` + `softcap_f32`, PEFT round-trip
 //! with `self_attn.gate_proj`), and fail-closed refusal tests (`docs/FP_CONTRACT_MUSE_GLIMMER.md`).
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use rustmlx::finetune::{FullTrainConfig, FullTrainer};
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
@@ -69,6 +73,8 @@ struct SynthMuseOpts {
     weight_bf16: bool,
     omit_attn_gate: bool,
     omit_q_norm: bool,
+    /// per-head size (`8`; the Fast tier's gated decode attention needs 64 or more)
+    head_dim: usize,
 }
 
 impl Default for SynthMuseOpts {
@@ -78,13 +84,14 @@ impl Default for SynthMuseOpts {
             weight_bf16: false,
             omit_attn_gate: false,
             omit_q_norm: false,
+            head_dim: 8,
         }
     }
 }
 
 fn write_synth_muse_gguf(path: &Path, o: &SynthMuseOpts) {
     let arch = "muse-glimmer";
-    let (d, im, h, hkv, hd, swa_w, n_layers, vocab) = (32usize, 64usize, 4usize, 2usize, 8usize, 3usize, 4usize, 64usize);
+    let (d, im, h, hkv, hd, swa_w, n_layers, vocab) = (32usize, 64usize, 4usize, 2usize, o.head_dim, 3usize, 4usize, 64usize);
     let is_swa = vec![true, true, true, false];
 
     let tok_strs: Vec<String> = (0..vocab)
@@ -401,8 +408,7 @@ fn run_muse_scalar_reference(m: &LlamaModel, tokens: &[u32], mut_cfg: RefMutatio
 
 #[test]
 fn muse_glimmer_gpu_eq_cpu_eq_reference_and_mutations() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_muse_test_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_muse", "test");
     let gguf_q8 = tmp.join("muse_q8.gguf");
     write_synth_muse_gguf(&gguf_q8, &SynthMuseOpts::default());
 
@@ -466,7 +472,7 @@ fn muse_glimmer_gpu_eq_cpu_eq_reference_and_mutations() {
     let gguf_bf16 = tmp.join("muse_bf16.gguf");
     write_synth_muse_gguf(&gguf_bf16, &SynthMuseOpts { quant_q8: false, weight_bf16: true, ..Default::default() });
     for f32_res in [false, true] {
-        let opts = GgufLoadOptions { f32_residual: f32_res };
+        let opts = GgufLoadOptions { f32_residual: f32_res, ..Default::default() };
         let mg = Gguf::open(&gguf_bf16, Device::Gpu).unwrap().load_model_with(opts).unwrap();
         let mc = Gguf::open(&gguf_bf16, Device::Cpu).unwrap().load_model_with(opts).unwrap();
         let yg = mg.forward(&tokens, &mut mg.new_cache(), false).unwrap().astype(Dtype::F32).to_vec().unwrap();
@@ -487,14 +493,11 @@ fn muse_glimmer_gpu_eq_cpu_eq_reference_and_mutations() {
         let mutated = run_muse_scalar_reference(&mf_cpu, &tokens, mc);
         assert_ne!(bits(&mutated), bits(&lf_gpu), "mutation {name} was not caught!");
     }
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn muse_glimmer_qlora_gpu_eq_cpu_chunked_loss_and_peft_roundtrip() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_muse_lora_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_muse", "lora");
     let gguf_q8 = tmp.join("muse_q8.gguf");
     write_synth_muse_gguf(&gguf_q8, &SynthMuseOpts::default());
 
@@ -564,14 +567,11 @@ fn muse_glimmer_qlora_gpu_eq_cpu_chunked_loss_and_peft_roundtrip() {
     LoraAdapter::load_into(&ad_dir, &mut m_reload).unwrap();
     let reload_log = m_reload.logits_from_hidden(&m_reload.hidden_states(&tokens).unwrap()).unwrap().to_vec().unwrap();
     assert_eq!(bits(&reload_log), bits(&trained_log), "PEFT reload logits != trained logits");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn muse_glimmer_fail_closed_and_residual_tapping() {
-    let tmp = std::env::temp_dir().join(format!("rustmlx_muse_fc_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = TmpPath::dir("rustmlx_muse", "fc");
 
     // Missing attn_gate.weight -> fail closed
     let bad_gate = tmp.join("bad_gate.gguf");
@@ -613,6 +613,118 @@ fn muse_glimmer_fail_closed_and_residual_tapping() {
     for (ag, ac) in tap_g.iter().zip(&tap_c) {
         assert_eq!(bits(&ag.to_vec().unwrap()), bits(&ac.to_vec().unwrap()));
     }
+}
 
-    let _ = std::fs::remove_dir_all(&tmp);
+/// An image's projector rows replace the embedding rows of its media ids before the post-embedding
+/// norm: a prompt whose image rows are copies of three token embeddings gives the logits of
+/// those three tokens, bit for bit (a missing replacement or one after the norm differs).
+#[test]
+fn muse_image_rows_stand_in_for_embedding_rows() {
+    use rustmlx::vision::ImageEmbedding;
+    use rustmlx::vision::media::MediaStore;
+    let tmp = TmpPath::dir("rustmlx_muse", "media");
+    let path = tmp.join("muse_f32.gguf");
+    write_synth_muse_gguf(&path, &SynthMuseOpts { quant_q8: false, weight_bf16: false, ..Default::default() });
+    let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let rows = m.embed.forward(&[20, 21, 22], Device::Gpu).unwrap().try_astype(Dtype::F32).unwrap();
+    let store = std::sync::Arc::new(MediaStore::new(9, 1 << 20));
+    let entry = store.get_or_encode([7; 32], || Ok(ImageEmbedding { embeds: rows, nx: 3, ny: 1 })).unwrap();
+    m.media = Some(store);
+    let with_image: Vec<u32> = [4, 17].into_iter().chain(entry.token_ids()).chain([8]).collect();
+    let as_text = [4u32, 17, 20, 21, 22, 8];
+    let a = m.logits_from_hidden(&m.hidden_states(&with_image).unwrap()).unwrap().to_vec().unwrap();
+    let b = m.logits_from_hidden(&m.hidden_states(&as_text).unwrap()).unwrap().to_vec().unwrap();
+    assert_eq!(bits(&a), bits(&b));
+    let other = [4u32, 17, 23, 21, 22, 8];
+    let c = m.logits_from_hidden(&m.hidden_states(&other).unwrap()).unwrap().to_vec().unwrap();
+    assert_ne!(bits(&a), bits(&c));
+}
+
+/// The Fast tier fuses each layer's norm / add / norm (`Prim::FastNormAddNorm`) for decode rows, and chains the closing pair
+/// into the next layer's input norm when nothing reads the residual in between. Each variant stays within round-off of the
+/// exact tier and the graph holds the expected number of fused nodes (7 of 4 layers: 4 + 3 chained; 4 when a steer hook or a
+/// tap needs the residual; none past 16 rows).
+#[test]
+fn muse_glimmer_fast_decode_chains_norm_pairs_within_roundoff_of_exact() {
+    let tmp = TmpPath::dir("rustmlx_muse", "fast");
+    let path = tmp.join("muse_fast.gguf");
+    write_synth_muse_gguf(&path, &SynthMuseOpts { quant_q8: false, weight_bf16: true, ..Default::default() });
+    let tokens: Vec<u32> = (0..24u32).map(|i| (i * 7 + 4) % 58).collect();
+    let fused = |a: &rustmlx::Array| rustmlx::graph_stats(&[a]).into_iter().find(|(n, _)| n == "FastNormAddNorm").map_or(0, |(_, c)| c);
+    let steer = || {
+        let dir = rustmlx::Array::from_slice(&(0..32).map(|i| (i as f32 * 0.37).sin() * 0.1).collect::<Vec<f32>>(), &[32], Device::Gpu).unwrap();
+        rustmlx::steer::ResidualSteer::add_direction(1, rustmlx::steer::PositionTarget::All, dir, 0.5).unwrap()
+    };
+    let close = |f: &[f32], e: &[f32], what: &str| {
+        let scale = e.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        for (i, (a, b)) in f.iter().zip(e).enumerate() {
+            assert!((a - b).abs() <= 0.02 * scale, "{what} logit {i}: fast {a} vs exact {b} (scale {scale})");
+        }
+    };
+    for (what, with_steer, rows_prefill, want_fused) in [("decode", false, 3usize, 7usize), ("steer", true, 3, 4), ("long prefill", false, 20, 0)] {
+        let run = |mode: rustmlx::ExecMode| -> (Vec<f32>, usize) {
+            let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+            m.exec_mode = mode;
+            if with_steer {
+                m.steer = Some(steer());
+            }
+            let mut ca = m.new_cache_with(KvCacheConfig::default()).unwrap();
+            let pre = m.forward(&tokens[..rows_prefill], &mut ca, true).unwrap();
+            let mut count = fused(&pre);
+            let mut out = pre.to_vec().unwrap();
+            for &t in &tokens[rows_prefill..rows_prefill + 4] {
+                let step = m.forward(&[t], &mut ca, true).unwrap();
+                if want_fused > 0 {
+                    count = count.max(fused(&step));
+                }
+                out.extend(step.to_vec().unwrap());
+            }
+            (out, count)
+        };
+        let ((fast, nf), (exact, ne)) = (run(rustmlx::ExecMode::Fast), run(rustmlx::ExecMode::Exact));
+        assert_eq!(ne, 0, "{what}: the exact tier fuses nothing");
+        assert_eq!(nf, if rows_prefill > 16 { 0 } else { want_fused }, "{what}: fused norm pairs in the Fast graph");
+        close(&fast, &exact, what);
+    }
+    // a tapped forward (the closing pairs must not swallow the tapped residual)
+    let m_fast = {
+        let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+        m.exec_mode = rustmlx::ExecMode::Fast;
+        m
+    };
+    let m_exact = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let (tf, te) = (m_fast.hidden_states_at(&tokens[..3], &[0, 2]).unwrap(), m_exact.hidden_states_at(&tokens[..3], &[0, 2]).unwrap());
+    assert_eq!(fused(&tf[1]), 3, "tapped: the attention pairs of layers 0..=2 only");
+    for (a, b) in tf.iter().zip(&te) {
+        close(&a.to_vec().unwrap(), &b.to_vec().unwrap(), "tapped");
+    }
+}
+
+/// With a head size the decode kernels take (64), the Fast tier folds each layer's attention gate into the split-K reduce
+/// (`FastFlashDecodeGated`, 4 nodes in a 4-layer decode step) and stays within round-off of the exact tier.
+#[test]
+fn muse_glimmer_fast_decode_folds_the_attention_gate() {
+    let tmp = TmpPath::dir("rustmlx_muse", "gate");
+    let path = tmp.join("muse_hd64.gguf");
+    write_synth_muse_gguf(&path, &SynthMuseOpts { quant_q8: false, weight_bf16: true, head_dim: 64, ..Default::default() });
+    let tokens = [4u32, 17, 29, 8, 42, 13, 5, 21];
+    let run = |mode: rustmlx::ExecMode| -> (Vec<f32>, usize) {
+        let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+        m.exec_mode = mode;
+        let mut ca = m.new_cache_with(KvCacheConfig::default()).unwrap();
+        m.forward(&tokens[..3], &mut ca, true).unwrap().to_vec().unwrap();
+        let (mut out, mut folded) = (vec![], 0);
+        for &t in &tokens[3..] {
+            let step = m.forward(&[t], &mut ca, true).unwrap();
+            folded = folded.max(rustmlx::graph_stats(&[&step]).into_iter().find(|(n, _)| n == "FastFlashDecodeGated").map_or(0, |(_, c)| c));
+            out.extend(step.to_vec().unwrap());
+        }
+        (out, folded)
+    };
+    let ((fast, nf), (exact, ne)) = (run(rustmlx::ExecMode::Fast), run(rustmlx::ExecMode::Exact));
+    let scale = exact.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    assert_eq!((nf, ne), (4, 0), "gated decode nodes per step (Fast, Exact)");
+    for (i, (f, e)) in fast.iter().zip(&exact).enumerate() {
+        assert!((f - e).abs() <= 0.05 * scale, "logit {i}: fast {f} vs exact {e} (scale {scale})");
+    }
 }

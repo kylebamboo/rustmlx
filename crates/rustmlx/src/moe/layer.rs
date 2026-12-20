@@ -15,25 +15,30 @@ struct FusedRouterGate {
     fused: Linear,
 }
 
-static ROUTER_GATE_CACHE: OnceLock<RwLock<HashMap<(usize, usize), FusedRouterGate>>> = OnceLock::new();
+/// (node id, element offset) of a weight's first array.
+type WeightKey = (usize, usize);
 
-fn linear_handle(l: &Linear) -> Option<(usize, Arc<Storage>, bool)> {
+static ROUTER_GATE_CACHE: OnceLock<RwLock<HashMap<(WeightKey, WeightKey), FusedRouterGate>>> = OnceLock::new();
+
+/// `((node id, element offset), storage, solo)`: the offset keeps two tensors of one mapped weight file (one storage
+/// for the whole file) apart, and a node id reused after its array was freed names the same bytes only at the same offset.
+fn linear_handle(l: &Linear) -> Option<((usize, usize), Arc<Storage>, bool)> {
     match l {
         Linear::Dense { w, bias } => {
             let solo = w.ref_count() == 1 && bias.as_ref().is_none_or(|b| b.ref_count() == 1);
-            Some((w.ptr_id() as usize, w.storage()?, solo))
+            Some(((w.ptr_id() as usize, w.offset()), w.storage()?, solo))
         }
         Linear::Quantized { wq, scales, biases, bias, .. } => {
             let solo = wq.ref_count() == 1
                 && scales.ref_count() == 1
                 && biases.ref_count() == 1
                 && bias.as_ref().is_none_or(|b| b.ref_count() == 1);
-            Some((wq.ptr_id() as usize, wq.storage()?, solo))
+            Some(((wq.ptr_id() as usize, wq.offset()), wq.storage()?, solo))
         }
         Linear::Gguf { w, bias } => {
             let (qs, meta) = w.planes();
             let solo = bias.as_ref().is_none_or(|b| b.ref_count() == 1) && meta.storage().is_some();
-            Some((qs.ptr_id() as usize, qs.storage()?, solo))
+            Some(((qs.ptr_id() as usize, qs.offset()), qs.storage()?, solo))
         }
     }
 }
@@ -177,8 +182,7 @@ impl Experts {
             Experts::Dense { w } => vec![w.clone()],
             Experts::Quantized { wq, scales, biases, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
             Experts::Gguf { w } => {
-                let (qs, meta) = w.planes();
-                vec![qs.clone(), meta.clone()]
+                w.distinct_planes().into_iter().cloned().collect()
             }
         }
     }
@@ -538,7 +542,20 @@ impl SparseMoe {
         }
     }
 
+    /// The routed forward with every projection under `mm`: it does not apply Mistral Small 4's exact down
+    /// projection (use [`SparseMoe::forward_down_with`], which the decoder does).
     pub fn forward_traced_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<MoeTrace> {
+        self.forward_traced_down(x, mm, mm)
+    }
+
+    /// [`SparseMoe::forward_with`] with the down projection under `mm_down` (the rest under `mm`).
+    /// Mistral Small 4's SwiGLU outputs exceed the half range the T1 tile kernels stage their input
+    /// in, so its down projection takes the f32 `Exact` schedule.
+    pub fn forward_down_with(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
+        Ok(self.forward_traced_down(x, mm, mm_down)?.out)
+    }
+
+    fn forward_traced_down(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<MoeTrace> {
         let d = x.shape().last().copied().unwrap_or(0);
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
@@ -557,7 +574,7 @@ impl SparseMoe {
         // Emit shared-expert MLP before routed experts so the concurrent scheduler overlaps it
         // with `RouteTopK`, `RouteWeights`, and `moe_bucket` barriers (`0-ULP` identical).
         let sh_mlp_out = match &self.shared {
-            Some(s) => Some(s.mlp.forward_with(&h, mm)?),
+            Some(s) => Some(s.mlp.forward_down_with(&h, mm, mm_down)?),
             None => None,
         };
         let (idx, w, hb) = if self.sigmoid_pre_input {
@@ -590,7 +607,7 @@ impl SparseMoe {
             ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
             _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
         };
-        let y = self.down.forward_with(&a, &idx, mm)?;
+        let y = self.down.forward_with(&a, &idx, mm_down)?;
         let mut out = if self.sigmoid_pre_input {
             let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
             for s in 1..self.top_k {

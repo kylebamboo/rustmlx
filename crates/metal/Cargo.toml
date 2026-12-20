@@ -2,10 +2,10 @@
 name = "metal"
 description = "Zero-dependency Apple Metal Objective-C FFI bindings for rustmlx"
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

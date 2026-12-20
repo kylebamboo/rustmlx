@@ -14,12 +14,14 @@ use std::path::Path;
 const CHKTXT: &str = "\n \n\n \n\n\n \t \t\t \t\n  \n   \n    \n     \n🚀 (normal) 😶\u{200d}🌫️ (multiple emojis concatenated) ✅ 🦙🦙 3 33 333 3333 33333 333333 3333333 33333333 3.3 3..3 3...3 កាន់តែពិសេសអាច😁 ?我想在apple工作1314151天～ ------======= нещо на Български ''''''```````\"\"\"\"......!!!!!!?????? I've been 'told he's there, 'RE you sure? 'M not sure I'll make it, 'D you like some tea? We'Ve a'lL";
 
 /// Fingerprints of the supported families (`conversion/base.py` `get_vocab_base_pre`).
-const PRE_HASHES: [(&str, &str); 5] = [
+const PRE_HASHES: [(&str, &str); 7] = [
     ("0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5", "llama-bpe"),
     ("e636dc30a262dcc0d8c323492e32ae2b70728f4df7dfe9737d9f920a282b8aea", "qwen2"),
     ("d4540891389ea895b53b399da6ac824becc30f2fba0e9ddbb98f92e55ca0e97c", "qwen2"),
     ("6e040dfe72e4b85855588c53acf4909ac4e98e55bc3a33cd7db499180dc42a78", "qwen2"),
     ("d30d75d9059f1aa2c19359de71047b3ae408c70875e8a3ccf8c5fba56c9d8af4", "qwen35"),
+    ("b3f499bb4255f8ca19fccd664443283318f2fd2414d5e0b040fbdd0cc195d6c5", "deepseek-r1-qwen"),
+    ("0e9433cbbb161f89e264eb32e8e64bfe69e834973ffca5d41d3948a604a3e2a3", "pixtral"),
 ];
 
 /// The converter's fingerprint of a tokenizer: SHA-256 of Python's `str()` of the token ids
@@ -66,10 +68,68 @@ fn converter_tokenizer(tj: &Json, tokenizer_config: Option<&Json>) -> Result<Tok
     {
         *v = Json::Bool(want);
     }
+    if let Some(pp) = llama_fast_post_processor(&tj, tokenizer_config)?
+        && let Json::Object(o) = &mut tj
+    {
+        match o.iter_mut().find(|(k, _)| k == "post_processor") {
+            Some((_, v)) => *v = pp,
+            None => o.push(("post_processor".into(), pp)),
+        }
+    }
     Tokenizer::from_json(&tj)
 }
 
-/// The pre-tokenizer fingerprint `convert_hf_to_gguf.py` computes for the model directory `dir`
+/// The post-processor transformers (4.57.6) installs when `tokenizer_config.json` names
+/// `LlamaTokenizerFast` (as DeepSeek-R1-Distill-Qwen does): `update_post_processor` replaces
+/// tokenizer.json's with a template that adds the bos (`add_bos_token`, default true) and eos
+/// (`add_eos_token`, default false), so the fingerprinted encoding starts with the bos. `None`
+/// for any other tokenizer class. The class also adds a default `"<unk>"` token, which changes
+/// the vocabulary; only an explicit `unk_token` of null or an existing token is accepted.
+fn llama_fast_post_processor(tj: &Json, tokenizer_config: Option<&Json>) -> Result<Option<Json>> {
+    let Some(tc) = tokenizer_config.filter(|t| t.get("tokenizer_class").and_then(Json::as_str) == Some("LlamaTokenizerFast")) else {
+        return Ok(None);
+    };
+    let content = |k: &str| -> Option<String> {
+        let e = tc.get(k)?;
+        e.as_str().map(str::to_string).or_else(|| e.get("content").and_then(Json::as_str).map(str::to_string))
+    };
+    let id_of = |t: &str| -> Option<u64> {
+        let added = tj.get("added_tokens").and_then(Json::as_array).unwrap_or(&[]);
+        added.iter().find(|a| a.get("content").and_then(Json::as_str) == Some(t)).and_then(|a| a.get("id")).and_then(Json::as_u64).or_else(|| tj.get("model")?.get("vocab")?.get(t)?.as_u64())
+    };
+    match tc.get("unk_token") {
+        Some(Json::Null) => {}
+        Some(_) if content("unk_token").is_some_and(|u| id_of(&u).is_some()) => {}
+        _ => return Err(unsup("tokenizer_class LlamaTokenizerFast without an unk_token that is null or in the vocabulary (transformers would add \"<unk>\")")),
+    }
+    let flag = |k: &str, default: bool| -> Result<bool> {
+        match tc.get(k) {
+            None | Some(Json::Null) => Ok(default),
+            Some(v) => v.as_bool().ok_or_else(|| ferr(format!("tokenizer_config {k} is not a boolean"))),
+        }
+    };
+    let (add_bos, add_eos) = (flag("add_bos_token", true)?, flag("add_eos_token", false)?);
+    let mut single = vec![];
+    let mut specials = vec![];
+    for (on, key, at_start) in [(add_bos, "bos_token", true), (add_eos, "eos_token", false)] {
+        if !on {
+            continue;
+        }
+        let t = content(key).ok_or_else(|| unsup(format!("LlamaTokenizerFast add_{key} without a {key}")))?;
+        let id = id_of(&t).ok_or_else(|| unsup(format!("LlamaTokenizerFast {key} {t:?} is not in the vocabulary")))?;
+        let name = Json::String(t).to_json();
+        let item = format!(r#"{{"SpecialToken":{{"id":{name},"type_id":0}}}}"#);
+        if at_start { single.insert(0, item) } else { single.push(item) }
+        specials.push(format!(r#"{name}:{{"id":{name},"ids":[{id}],"tokens":[{name}]}}"#));
+    }
+    let a = r#"{"Sequence":{"id":"A","type_id":0}}"#;
+    let pos = usize::from(add_bos);
+    single.insert(pos, a.to_string());
+    let text = format!(r#"{{"type":"TemplateProcessing","single":[{}],"pair":[],"special_tokens":{{{}}}}}"#, single.join(","), specials.join(","));
+    crate::json::parse(&text).map(Some).map_err(|e| Error::Internal(format!("LlamaTokenizerFast template: {e:?}")))
+}
+
+/// The pre-tokenizer fingerprint the reference converter computes for the model directory `dir`
 /// ([`pre_tokenizer_hash`] of its tokenizer as transformers loads it; see `converter_tokenizer`).
 pub fn dir_pre_tokenizer_hash(dir: &Path) -> Result<String> {
     let tj = read_json(&dir.join("tokenizer.json"))?;
@@ -127,9 +187,9 @@ pub(super) fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cf
     let hash = pre_tokenizer_hash(&tok)?;
     let pre = match (PRE_HASHES.iter().find(|(h, _)| *h == hash), pre_override) {
         (Some((_, p)), _) => *p,
-        (None, Some(p @ ("llama-bpe" | "qwen2" | "qwen35" | "deepseek-r1-qwen"))) => p,
-        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe, qwen2, qwen35 or deepseek-r1-qwen)"))),
-        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not llama.cpp's llama-bpe, qwen2, qwen35 or deepseek-r1-qwen"))),
+        (None, Some(p @ ("llama-bpe" | "qwen2" | "qwen35" | "deepseek-r1-qwen" | "pixtral"))) => p,
+        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe, qwen2, qwen35, deepseek-r1-qwen or pixtral)"))),
+        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not the GGUF reference's llama-bpe, qwen2, qwen35, deepseek-r1-qwen or pixtral"))),
     };
     let mut tokens = Vec::with_capacity(vocab_size);
     let mut types = Vec::with_capacity(vocab_size);

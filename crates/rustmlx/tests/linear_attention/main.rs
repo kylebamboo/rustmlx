@@ -4,6 +4,10 @@
 //! (each a non-equivalent change of the definition) are detected.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_arguments)]
 
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
+use tmp_path::TmpPath;
+
 use reference::dtype::Dtype;
 use reference::linear_attention::GdrDims;
 use reference::math::{exp_f32, log_f32};
