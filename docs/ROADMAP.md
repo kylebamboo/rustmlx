@@ -18,7 +18,7 @@ tests and measurements live in the history ([index](roadmap-history.md)):
 | Area | Status | History |
 |------|--------|---------|
 | Phases 0–6 (FP contract, array runtime, primitives, attention, I/O, fusion + autodiff, pool) | done | [Phases 0–6](roadmap-history.md#done) |
-| The four capabilities (quant compatibility, training, long context & serving, speed `≤ 1.27x` llama.cpp) | done | [table and order](roadmap-history.md#from-exact-runtime-to-practical-alternative) |
+| The four capabilities (quant compatibility, training, long context & serving, speed) | done for the original three flagship models (within 1.27x of llama.cpp at ~14k context); the 0.4.0 matrix shows where it still trails, see [0.4.0](#shipped-in-040) and [What remains](#what-remains-prioritised) | [table and order](roadmap-history.md#from-exact-runtime-to-practical-alternative) |
 | 1. GGUF: 25 types, multi-shard, tokenizers, native quantiser + `imatrix` | done; gaps [below](#open-items-within-the-shipped-capabilities) | [GGUF](roadmap-history-capabilities.md#gguf-item-1-file-config-tokenizer-quantised-types-quantiser) |
 | 2. LoRA / QLoRA / DoRA / IA³ / DPO / full fine-tune | done | [LoRA / QLoRA](roadmap-history-capabilities.md#lora--qlora-item-2) |
 | 3. Long context: KV modes, window + sinks, chunked prefill | done; open issues [below](#open-items-within-the-shipped-capabilities) | [Long context](roadmap-history-capabilities.md#long-context-item-3), [q8 log](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log) |
@@ -27,6 +27,17 @@ tests and measurements live in the history ([index](roadmap-history.md)):
 | Dual-mode execution (T1 `ExecMode::Fast` / T2 `--exact`) | shipped | [Dual-mode](roadmap-history.md#dual-mode-execution-t1-fast-vs-t2-exact) |
 | Hybrid linear attention (Qwen3.5) v1 | done; open issues in [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md) | [Hybrid](roadmap-history.md#hybrid-linear-attention-qwen35-v1-done) |
 | Benchmark logs, T2-safe kernel rounds | — | [PERFORMANCE.md](PERFORMANCE.md) |
+
+## Shipped in 0.4.0
+
+Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md) and [QUANT_MATRIX.md](QUANT_MATRIX.md).
+
+- **Models:** Mistral Small 4 (119B-A6B, with HF conversion), Muse Glimmer 1.5, gpt-oss (MXFP4, Harmony template, `gpt-4o` pre-tokenizer), Nemotron-H (Nemotron-3 Nano), Kimi-Linear, Nanbeige4.3 (looped), MiniCPM5-15B-A2.5B.
+- **Vision:** `--mmproj` for Qwen4, Gemma 4, Mistral Small 4, Muse Glimmer 1.5; zero-crate JPEG, PNG, GIF, BMP and WebP (lossy and lossless) decoders ([VISION.md](VISION.md)).
+- **Tool calling:** parity with llama-server across the Gemma 4, DeepSeek, GLM, Mistral, Muse, Inkling 2, Kimi, MiniCPM and Harmony families ([SERVE_TOOLS_PARITY.md](SERVE_TOOLS_PARITY.md)).
+- **Quant layouts and loading:** interleaved in-memory rows for Q4_K, Q5_K, Q6_K and Q4_0 with new decode kernels ([QUANT_LAYOUT.md](QUANT_LAYOUT.md)); Q4_K zero-copy from the mapped file ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)); inline GGUF repack on a parallel pool; streaming HF to GGUF to quantised output in one pass ([CLI_QUANTIZE.md](CLI_QUANTIZE.md)).
+- **Speed:** MLA matrix decode kernel (GLM-4.7-Flash +30% at 32k), Qwen4 prefill (about 1.44 to 1.5k tok/s), gpt-oss split-K rel-sink decode attention, Muse and Gemma 4 fusions ([PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md)).
+- **Memory and tooling:** KV reserve hint with 4096-row growth steps; repeatable benchmark matrix (`scripts/bench_matrix.py`); GPU shader-archive cache lint in `make lint` ([developing.md](developing.md)).
 
 ## Open items within the shipped capabilities
 
@@ -72,7 +83,29 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
    - **Gemma 4 MTP: gated, not planned now:** official Gemma 4 checkpoints ship no NextN weights; `--draft-model` and `--spec-ngram` already work on Gemma 4.
 6. **Demand-driven extensions (parked):**
    - **More vision and other media:** image input ships for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer 1.5 (`--mmproj`, [VISION.md](VISION.md)); parked: Qwen3/3.5-VL and Llama 4 projectors, animated WebP, video and audio input.
-   - **Niche GGUF quants:** an `NVFP4` decoder, T1 kernels for `IQ1_*`/`TQ*`, and `IQ1`/`IQ2`/`IQ3`/`TQ` encoders.
+   - **Niche GGUF quants** (see also item 9): an `NVFP4` decoder, T1 kernels for `IQ1_*`/`TQ*`, and `IQ1`/`IQ2`/`IQ3`/`TQ` encoders.
+7. **Speed gaps found by the 0.4.0 matrix** (measured in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md) and [QUANT_MATRIX.md](QUANT_MATRIX.md); priority order):
+   - **High, in progress: prefill is 0.68 to 0.80 of llama.cpp on every quant type** (gpt-oss 0.77), the largest and most uniform gap: the tiled `t1_gguf_mm` GEMM and prefill attention (an agent is on it in worktree `bl-prefill2`). Why first: it affects every model and 90% of Qwen3-8B Q8_0 prefill time is that kernel.
+   - **Medium: Q5_0 decode 0.86 / 0.72 (64 / 8k tokens):** generic planar kernel, no interleaved layout; no supported model file uses Q5_0, so only if one appears.
+   - **Medium: gpt-oss expert bias + SwiGLU fusion** (`gpt_oss.rs` `moe_ffn`, `moe_qmv_t1.metal`): about 240 fewer dispatches per token, estimated 5 to 8% (decode is 0.83 / 0.75 of llama.cpp at 64 / 8k).
+   - **Medium: rel-sink decode attention at depth:** one simdgroup per key, 2.2 ms per token at 8k against about 0.3 ms of K/V bytes; a two-key-per-lane or tiled variant. Inkling 2 gates the same attention on `t >= 16` (`inkling2/forward.rs`), so its decode could take the new kernel.
+   - **Medium: Gemma 4 prefill (0.72 to 0.75) and the head-group attention kernel:** dense Q4_0 and MoE bucket matmuls plus D=512 / SWA flash prefill; depends on the prefill GEMM work above.
+   - **Low, conditional: Exact-tier MLA split-K,** only if the matrix shows an occupancy-bound long-context MLA model (Mistral Small 4 is not yet measured): define the split tree in `reference` and regenerate the golden hashes.
+   - **Low, only after the matrix: indirect command buffers and a quantised latent cache** (`--kv-quant` is refused for MLA; the MLA kernel is not bandwidth-limited yet).
+8. **Models not done:**
+   - **Mistral Small 4 clean run on a 96 GB machine** (high, blocks its benchmark row): needs the 16 GiB view window lifted and a mappable Q6_K layout; only 25.7 of 72.6 GB stays mapped today.
+   - **Laguna-S-2.1 (117.6B)** (medium): needs an exclusive machine to validate.
+   - **NemoChonk / Mistral NemoChonk** (low): re-check stability before claiming support.
+   - **LFM2-8B-A1B** (low): licence "other", so no template copying; a clean-room template is required.
+9. **Formats and media not done:** `Q1_0`, `Q2_0`, `PTQ1_0` and `NVFP4` quant formats (low, no demand); audio and video input and animated WebP (low, parked with the vision work in item 6).
+10. **Speculative decoding and memory:** EAGLE / DFlash drafters and locally trained drafters (low); MoE expert streaming from NVMe for models above RAM (low, large design); paged KV in `serve` stays under item 1.
+11. **Test and hygiene backlog (small, do alongside related work):**
+   - Huge-activation cancellation tests for the Q4_K / Q5_K / Q6_K decode kernels (they use the regrouped `d * (sum(q x) - c * sum(x))` form that cancelled for Q4_0; 300-step KLs were 1e-5, but the unit test as for Q4_0 has not been run).
+   - D=256 vector-load alignment gate in `fast_rel_sink.rs`; remove the unnecessary `simdgroup_f16_f32` gate on decode kernels that only use `simd_sum`.
+   - Stale Q4_0 storage text (planar rows) in `docs/fp-contract/quant.md`, `gguf.metal`, `gguf_quant.rs`, `repack.rs` and `gguf.rs`.
+   - Nemotron real-template local check never run (24.6 GB GGUF; the shipped template is clean-room); the string-arguments retry path is untested.
+   - Qwen3-style idioms in the Nanbeige and MiniCPM5 synthetic templates (a possible Apache notice); Gemma 4 KV-reserve before / after not measured; radix prefix export is not trimmed.
+   - `tests/tool_formats.rs` is at 611 of its 800-line cap.
 
 Not planned (by decision): standalone GQA `glm4moe` MTP; GLM MTP targets `glm4_moe_lite`, `glm_moe_dsa` and `glm5next` only.
 
