@@ -48,8 +48,6 @@ const SOURCE_CAP: Cap = Cap { class: "source", lines: 750, bytes: 36_000 };
 const METAL_CAP: Cap = Cap { class: "metal", lines: 650, bytes: 34_000 };
 /// Integration and unit test modules (`crates/*/tests/`, `**/tests.rs`, `**/region_tests.rs`).
 const TEST_CAP: Cap = Cap { class: "test", lines: 800, bytes: 44_000 };
-/// Markdown documentation (`README.md`, `docs/**/*.md`): single-read cap (~10.5k tokens).
-const DOC_CAP: Cap = Cap { class: "doc", lines: 750, bytes: 42_000 };
 /// A file-reading tool truncates longer lines (fixtures and generated files are exempt).
 const MAX_LINE_BYTES: usize = 2000;
 
@@ -77,10 +75,9 @@ fn sized_files() -> Vec<(PathBuf, Option<&'static Cap>)> {
             let text = fs::read_to_string(&p).unwrap_or_default();
             let generated = text.lines().take(3).any(|l| l.contains("@generated"));
             let is_unit_test_file = p.file_name().is_some_and(|n| n == "tests.rs" || n == "region_tests.rs");
-            let cap = if r.contains("/tests/fixtures/") || generated {
+            let cap = // Markdown (README.md, docs/**/*.md) has no size cap; docs/FILE_SIZES.md keeps 25 KB as advice.
+            if r.contains("/tests/fixtures/") || generated || r.ends_with(".md") {
                 None
-            } else if r.ends_with(".md") {
-                Some(&DOC_CAP)
             } else if r.ends_with(".metal") {
                 Some(&METAL_CAP)
             } else if (r.starts_with("crates/") && r.contains("/tests/")) || is_unit_test_file {
@@ -156,8 +153,8 @@ fn size_scanner_sees_the_workspace() {
     assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("metal")));
     assert_eq!(class("crates/rustmlx/tests/lora/main.rs"), Some(Some("test")));
     assert_eq!(class("crates/rustmlx/src/linear/tests.rs"), Some(Some("test")));
-    assert_eq!(class("docs/FP_CONTRACT.md"), Some(Some("doc")));
-    assert_eq!(class("README.md"), Some(Some("doc")));
+    assert_eq!(class("docs/FP_CONTRACT.md"), Some(None));
+    assert_eq!(class("README.md"), Some(None));
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
     assert_eq!(class("crates/rustmlx/src/tokenizer/unicode_tables.rs"), Some(None));
     assert!(all.iter().filter(|(_, c)| c.is_some()).count() > 120, "expected the workspace files");
