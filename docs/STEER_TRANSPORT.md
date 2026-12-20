@@ -2,7 +2,7 @@
 
 One map, three contrastive directions, orthogonal transport against unrestricted least squares, same pairs, same lexicon margin. Residual-blend `flip@1` results stay in [STEER_RESULTS.md](STEER_RESULTS.md).
 
-> **Not part of this release:** the experiment's code (`steer_transport` example, the transport and linear-map routines, the `concepts.txt` prompt list and the three small direction files under `steer_data/qwen35-0.8b-l20-l22/`) lives on the `feat/steer` branch. This page records the results only; the commands and paths below refer to files that are on that branch, not in this tree.
+> **Results only:** the experiment's code (the `steer_transport` example, the transport and linear-map routines, the `concepts.txt` prompt list and the small direction files) was not kept in the repository. The commands and paths below describe how the run was made, not files in this tree.
 
 Run on 2026-12-18, release GPU, Qwen3.5-0.8B (24 layers, width 1024). Donor layer 20 (depth 0.833), recipient layer 22 (depth 0.917). Calibration 160 prompts, held-out 24. Each concept has 12 pairs and 8 eval stems (`crates/rustmlx/examples/steer_data/concepts.txt`).
 
