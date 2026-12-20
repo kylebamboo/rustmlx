@@ -87,6 +87,7 @@ sides, flash attention (Qwen4: exact).
 | gemma4-26b | **ratio** | 0.69 | 0.60 | 0.68 | 0.64 | 0.48 | | |
 | gemma4-26b | rustmlx `f4bbde17` (growth step untimed) | 1471.0 (725.6-1473.0) | 1424.0 (1423.0-1459.8) | 98.3 (98.1-98.7) | 93.6 (92.3-94.6) | 80.4 (80.3-80.5) | 17.0 | 34.4 |
 | gemma4-26b | rustmlx `e2b652b4` | 1470.7 (1414.3-1470.7) | 1435.9 (1429.2-1510.1) | 100.2 (100.1-100.4) | 92.5 (92.4-92.7) | 81.5 (81.5-81.6) | 3.1 | 34.4 |
+| gemma4-26b | rustmlx `bl-wideattn` vs `c7ad06d6` (`bench-prefill`, not `bench_matrix`: 1503-1539 / 1583-1670 before, 1547-1552 / 1621-1700 after) | +3 % | +2 % | | | | | |
 | gemma4-26b | **ratio `f4bbde17`** | 0.75 | 0.72 | 0.82 | 0.83 | 0.86 | | |
 | gemma4-26b | **ratio `e2b652b4`** | 0.75 | 0.73 | 0.83 | 0.82 | 0.87 | | |
 | gemma4-26b | first decode step ms, before / after the 4096-row growth step | - | - | - | 190-206 / 162-203 | 783-916 / 573-610 | | |

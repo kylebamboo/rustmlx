@@ -10,7 +10,7 @@ fine-tuning. All arithmetic inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP
 Gemma 4 has no shader file of its own, but it added code to shared ones: the T2 MoE decode node
 `Prim::GatherGgufGeglu` runs `rx_geglu_f32` (§1) inside the fused gate + up kernels of
 `gguf_moe.metal`, and the T1 (`ExecMode::Fast`) GGUF MoE tiles in `fast/gguf_mm_t1.metal` have a GeGLU
-epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` (prefill) and the split-K decode kernels
+epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` and `fast/flash_attn_wide_t1.metal` (prefill) and the split-K decode kernels
 also run the `d = 512` global layers (§2.3).
 
 ---

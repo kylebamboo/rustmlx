@@ -34,6 +34,34 @@ re-reading the row tile) is not the limit either (halving it by 128-wide N tiles
 issue rate of this kernel structure itself (an `simdgroup_half8x8` MMA microbenchmark was not written; it would tell
 whether 15 TFLOP/s is the hardware ceiling of half operands on M3 Ultra or a scheduling limit).
 
+## Fast flash prefill, D = 256 / 512 (December 2026)
+
+`t1_attn_flash_prefill_wide` (Gemma 4 SWA layers at D 256, global layers at D 512, Inkling) moved to its own file
+`flash_attn_wide_t1.metal` and got the same treatment as the D 64 / 128 kernel, adapted to its simdgroup layout (2 query row
+blocks x NSG_D simdgroups, O split over output dims). S = Q K^T is now split over keys instead of over the head dim: each
+simdgroup multiplies its 8 Q rows by two 8-key tiles over the whole head dim, so the scores stay in registers; the row max is a
+shuffle-xor max and a 2-to-4 slot exchange through threadgroup memory that rides on the last K chunk's barrier (no `Ss` store,
+no per-row `simd_max` / `simd_sum` loops, no store / scale / load rescale of O: `diag(alpha) * O` is a matrix multiply, skipped
+when no row max moved). P goes to half fragments and then to a small `Ps` tile (P V is split over output dims, every simdgroup
+needs all keys of its rows); the row sums are per-lane partials reduced once in the epilogue. K / V tiles load with vec4, or
+scalar when the Q / K / V offsets or the kv head stride are not 4-aligned (before, D >= 256 with such a view left the Fast
+kernel for the exact path; now it takes the scalar staging). D 512 uses 64-key tiles (256 threads, 4 threads per row) so that
+a Q fragment load feeds two MMAs: with 32-key tiles and one key tile per simdgroup it was 8 % slower than the old kernel at
+10k keys. Tried and dropped: Q fragments kept in registers for the whole kernel (D 256: 2.8 TFLOP/s, D 512: 1.4, spills),
+64-key tiles at D 256 (no gain: 9.7 / 10.2 against 9.9 / 10.1).
+`bench_flash --fast --flash-only` (32 heads, 8 kv heads, bf16, Tq 2048, load average 4 to 7, build before / after interleaved,
+repeat runs within 1 %): D 256 Tk 2048: 7.67 -> 6.93 ms (8.9 -> 9.9 TFLOP/s), Tk 10240: 64.0 -> 61.1 ms (9.7 -> 10.1); D 512
+Tk 2048: 18.6 -> 16.3 ms (7.4 -> 8.4), Tk 10240: 162.6 -> 154.7 ms (7.6 -> 8.0). Attention is a small part of a Gemma 4 prefill
+(about 15 % at 4096), so `bench-prefill` on Gemma 4 26B-A4B Q4_0 (two interleaved passes, 3 reps each, 60 s apart) moves by
+1.5 to 3 %: 512 tokens 327.7-335.8 -> 325.1-325.8 ms GPU (1503-1539 -> 1547-1552 tok/s), 4096 tokens 2443-2555 -> 2407-2464 ms
+(1583-1670 -> 1621-1700 tok/s). Quality: Gemma 4's MoE routing amplifies any change of bits, so `decode_logits` (3000 or 1500
+prefill tokens, teacher-forced, 10 to 100 steps) against the previous build gives top-1 89 / 100 and 9 / 10 with mean KL 5e-2 and
+6e-2, which is the noise floor of this model, not a kernel error: moving one norm weight element by one ulp (`DL_NUDGE=1`) in
+the previous build gives mean KL 3.7e-2 and top-1 8 / 10 against itself, and the previous and the new build are equally far
+from the Exact tier (KL 3.8e-2 and 4.8e-2). The kernel itself is checked against the exact attention in
+`fast_t1_moe_attn` (D 256 / 512, causal, windowed, bidirectional, 600 tokens, sharp unit-scale scores, f32 / f16 / bf16,
+aligned and unaligned views). Exact tier and CPU are untouched. Not measured: Inkling prefill (no D 512 model file run here).
+
 ## Memory: Q4_K weights used in place, 2026-12-19
 
 Q4_K GGUF tensors are the file's own bytes and are used in place from the mapping ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)),
