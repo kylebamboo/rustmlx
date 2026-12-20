@@ -87,7 +87,9 @@ on the 30B ones).
 ## What the matrix shows
 
 - **Decode** is at or close to parity where the layouts were ported (Q4_K_M 1.03, Q5_K_M 1.04, Muse Q6_K 0.99 at 64 tokens), lags
-  most on Q5_0 (0.86 / 0.72: its generic planar kernel; no supported model file uses it) and on Q6_K / Q8_0 at 8k on Qwen3-8B
+  most on Q5_0 (0.86 / 0.72 in the table, whose median was hit by other jobs: on a quiet GPU `bench-decode` gives 71.5 tok/s,
+  409 GB/s effective, against 77 for llama.cpp = 0.93; Q5_K_M reads 461 and Q8_0 594 GB/s, so an interleaved Q5_0 layout could
+  gain up to about 8 %; not ported, no supported model file uses Q5_0) and on Q6_K / Q8_0 at 8k on Qwen3-8B
   (0.82 / 0.83: attention at depth, not the weights). Muse Q8_0 decode is 0.93 / 0.91 of the best runs (its medians were hit by
   other jobs).
 - **Prefill** lags on every type, 0.68 to 0.80 (gpt-oss 0.77): the largest and most uniform gap, the tiled `t1_gguf_mm` GEMM (90% of

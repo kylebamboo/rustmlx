@@ -19,6 +19,21 @@ Tk 8192 3.5 -> 9.0. End to end (`bench-prefill`, Qwen3-8B Q4_K_M, 2 interleaved 
 (600-629 -> 785-806 tok/s), 512 tokens 838-864 -> 858-882. `decode_logits` after a 3000-token prefill, 100 teacher-forced
 steps against the previous build: top-1 100/100, mean KL 8.7e-6, max KL 7.6e-5.
 
+### Prefill GEMM: what was tried and did not pay (same session)
+
+After the attention change `t1_gguf_mm` is about 80 % of an 8192-token Qwen3-8B prefill, at 15 TFLOP/s on `bench_gguf_mm 2048 30
+"gate+up"` (the Q4_K, Q5_0 and Q8_0 gate+up shapes of Qwen3-8B, added to its list): **the same 15 to 15.6 for all three, so the
+dequantisation is not the limit** (dense bf16 on the same example: 13.5). Tried, each bit-identical to the shipped kernel
+(logits hash unchanged) and measured interleaved with it, shared GPU (browsers were running; +-3 %): (1) software-pipelined
+K loop, loads of tile t issued before the MMAs of tile t - 1: +2 to +3 % at 512 and 8192 tokens, inside the noise, not kept;
+(2) 128 x 64 tile (BM = 128, 8 SGs of 32 x 32): -1 to -4 %; (3) 64 x 64 with 4 SGs of 32 x 32 (BK = 32, 128 threads, the
+tile shape of `mm32` at 64 rows): +1.6 % (Q4_K) to +7 % (Q8_0, Q5_0) in two of three rounds; (4) 64 x 128 tile (BK = 32):
++2.5 %; (5) dropping the 16 KiB f32 epilogue tile for a 256-byte staging tile per simdgroup (smaller threadgroup memory):
+no change. None is the 20 to 30 % the 512-token gap needs, and A re-read traffic (f32 activations, 384 N tiles each
+re-reading the row tile) is not the limit either (halving it by 128-wide N tiles gave 2.5 %). What is left is the MMA
+issue rate of this kernel structure itself (an `simdgroup_half8x8` MMA microbenchmark was not written; it would tell
+whether 15 TFLOP/s is the hardware ceiling of half operands on M3 Ultra or a scheduling limit).
+
 ## Memory: Q4_K weights used in place, 2026-12-19
 
 Q4_K GGUF tensors are the file's own bytes and are used in place from the mapping ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)),
