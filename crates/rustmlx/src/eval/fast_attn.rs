@@ -25,6 +25,8 @@ struct T1FlashAttnParams {
     offset: u32,
     window: u32,
     causal: u32,
+    /// 1 when the Q/K/V element offsets and the head stride are 4-element aligned (vec4 loads).
+    vec4: u32,
     scale: f32,
     kv_hs: u64,
     k_off: u64,
@@ -43,6 +45,7 @@ impl T1FlashAttnParams {
         out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
         out[28..32].copy_from_slice(&self.window.to_ne_bytes());
         out[32..36].copy_from_slice(&self.causal.to_ne_bytes());
+        out[36..40].copy_from_slice(&self.vec4.to_ne_bytes());
         out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
         out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
         out[56..64].copy_from_slice(&self.k_off.to_ne_bytes());
@@ -365,6 +368,7 @@ pub(crate) fn encode_gpu(
         offset,
         window,
         causal,
+        vec4: u32::from(((q.offset() | k.offset() | v.offset() | kv_hs as usize) & 3) == 0),
         scale: f32::from_bits(scale_bits),
         kv_hs,
         k_off: k.offset() as u64,

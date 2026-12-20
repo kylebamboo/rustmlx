@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! GPU time of one attention call, default (exact) vs opt-in flash, at decode and prefill
 //! shapes. Variants interleaved in every repetition (the GPU may be shared): min / median.
-//! `cargo run --release -p rustmlx --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--flash-only] [--f32]`
+//! `cargo run --release -p rustmlx --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--flash-only] [--fast] [--f32]`
 //! `--depth`: instead of the default shapes, a 2048-token prefill chunk (Tq 2048) at each cache
 //! depth (Tk = depth + 2048, causal offset = depth), as a chunked long-context prefill runs it.
 //! `BENCH_HASH=1`: also print a hash of each shape's flash output bits (a reschedule must keep it).
@@ -12,6 +12,7 @@ fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<usize> = all.iter().filter_map(|a| a.parse().ok()).collect();
     let (h, hkv, reps) = (args.first().copied().unwrap_or(32), args.get(1).copied().unwrap_or(8), args.get(2).copied().unwrap_or(50));
+    let fast = all.iter().any(|a| a == "--fast"); // the Fast-tier T1 kernels (Prim::FastFlashAttention)
     let flash_only = all.iter().any(|a| a == "--flash-only");
     let dt = match all.iter().find_map(|a| a.strip_prefix("--dtype=")) {
         Some("f32") => Dtype::F32,
@@ -50,7 +51,7 @@ fn main() {
             rustmlx::eval(&[&q, &k, &v]).unwrap();
             let mask = AttnMask::Causal { offset: (tk - tq) as u32, window: 0 };
             let scale = 1.0 / (d as f32).sqrt();
-            let runs: [&dyn Fn() -> Array; 2] = [&|| Array::attention(&q, &k, &v, scale, mask), &|| Array::flash_attention(&q, &k, &v, scale, mask)];
+            let runs: [&dyn Fn() -> Array; 2] = [&|| Array::attention(&q, &k, &v, scale, mask), &|| if fast { Array::try_fast_flash_attention(&q, &k, &v, scale, mask).unwrap() } else { Array::flash_attention(&q, &k, &v, scale, mask) }];
             let mut t = [vec![], vec![]];
             for rep in 0..reps + 2 {
                 for (i, run) in runs.iter().enumerate() {

@@ -346,3 +346,25 @@ fn t1_gated_decode_attention_folds_the_gate_and_every_fallback_applies_it() {
     let bad_gate = Array::from_slice(&[0.0f32; 32], &[1, 1, 32], Device::Gpu).unwrap();
     assert!(Array::try_fast_flash_decode_gated(&q, &kv, &kv, &bad_gate, 0.125, AttnMask::None).is_err(), "gate shape");
 }
+
+/// Q / K / V views at an odd element offset cannot use the vec4 tile loads of the D <= 128 prefill
+/// kernel; the scalar staging path must give the same answer as the aligned one, for both head dims
+/// and with a sliding window.
+#[test]
+fn t1_flash_prefill_misaligned_views_match_exact() {
+    for (d, window) in [(64usize, 0u32), (128, 0), (128, 40)] {
+        let (h, hkv, tq, tk) = (4usize, 2usize, 70usize, 70usize);
+        let flat = |n: usize, seed: f32| -> Array {
+            let vals: Vec<f32> = (0..n + 1).map(|i| ((i as f32) * seed).sin() * 0.7).collect();
+            Array::from_slice(&vals, &[n + 1], Device::Gpu).unwrap().try_slice(0, 1, n + 1).unwrap()
+        };
+        let q = flat(h * tq * d, 0.013).try_reshape(&[1, h, tq, d]).unwrap();
+        let k = flat(hkv * tk * d, 0.017).try_reshape(&[1, hkv, tk, d]).unwrap();
+        let v = flat(hkv * tk * d, 0.023).try_reshape(&[1, hkv, tk, d]).unwrap();
+        assert!(q.offset() % 4 != 0 && k.offset() % 4 != 0, "views must be misaligned");
+        let mask = AttnMask::Causal { offset: 0, window };
+        let fast = Array::try_fast_flash_attention(&q, &k, &v, 0.1, mask).unwrap().to_vec().unwrap();
+        let exact = Array::try_attention(&q, &k, &v, 0.1, mask).unwrap().to_vec().unwrap();
+        check_close(&fast, &exact, 3e-3, 3e-3, &format!("misaligned prefill D={d} window={window}"));
+    }
+}

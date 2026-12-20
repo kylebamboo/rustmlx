@@ -2,6 +2,23 @@
 
 Short measurement notes split out of [PERFORMANCE.md](PERFORMANCE.md) to keep it under the doc size cap.
 
+## Fast flash prefill, D = 64 / 128 (December 2026)
+
+Profile of an 8192-token Qwen3-8B Q4_K_M prefill (`bench-prefill --trace`, quiet machine, 12.97 s GPU): `t1_gguf_mm` 62 %
+(14 TFLOP/s on the big shapes), `t1_flash_attn` 34 % (4.4 s, 4.1 TFLOP/s: the matmuls ran 3x faster per FLOP). The old kernel
+did not recompute scores, but it moved every S and P tile through threadgroup memory, split K / V loads into two scalar
+64-column slices (four barriers per 32 keys) and rescaled O through a store / scale / load round trip.
+The new kernel (`t1_attn_flash_prefill`, D in {64, 128}) keeps S in registers: the online softmax runs on each lane's
+fragment elements (row max and sum by shuffle-xor over lane bits 0 and 3), P is written straight into half fragments for P V,
+K / V tiles load with vec4 (scalar when the element offsets are not 4-aligned) over the whole head dim, and O is rescaled
+by `diag(alpha) * O` as a matrix multiply, skipped when no row max moved (writing accumulator elements through
+`thread_elements()` made the kernel 3x slower; reading the S fragment is cheap). Fast tier only; reduction tree: per row,
+float32 fragment MMA over 8-column steps, key blocks of 32 in order, row sum accumulated per lane then summed over the four
+lanes of the row. `bench_flash --fast` (32 heads, 8 kv heads, D 128, f32 Q, bf16 KV, Tq 2048): Tk 2048 3.6 -> 10.1 TFLOP/s,
+Tk 8192 3.5 -> 9.0. End to end (`bench-prefill`, Qwen3-8B Q4_K_M, 2 interleaved passes, +-3 %): 8192 tokens 13.0-13.7 -> 10.2-10.4 s
+(600-629 -> 785-806 tok/s), 512 tokens 838-864 -> 858-882. `decode_logits` after a 3000-token prefill, 100 teacher-forced
+steps against the previous build: top-1 100/100, mean KL 8.7e-6, max KL 7.6e-5.
+
 ## Memory: Q4_K weights used in place, 2026-12-19
 
 Q4_K GGUF tensors are the file's own bytes and are used in place from the mapping ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)),
