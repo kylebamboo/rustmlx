@@ -65,7 +65,7 @@ pub struct NhMoe {
 pub struct NemotronHConfig {
     /// The Mamba2 mixer (`None` on LFM2).
     pub mamba: Option<Mamba2Config>,
-    /// LFM2's convolution and RoPE parameters (`None` on Nemotron-H).
+    /// LFM2's short-convolution parameters (`None` on Nemotron-H).
     pub lfm2: Option<Lfm2Config>,
     /// The mixer kind of each block.
     pub kinds: Vec<NhKind>,

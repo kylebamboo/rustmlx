@@ -98,6 +98,16 @@ impl Gguf {
         if conv_kernel < 2 {
             return Err(md_err(format!("{} must be at least 2", k("shortconv.l_cache"))));
         }
+        let rope_scaling = RopeScaling {
+            kind: self.get(&k("rope.scaling.type")).map(|v| v.as_str().map(str::to_string).ok_or_else(|| md_err("rope.scaling.type must be a string"))).transpose()?,
+            factor: self.f64_key(&k("rope.scaling.factor"))?,
+            scale_linear: self.f64_key(&k("rope.scale_linear"))?,
+            freq_factors: self.info("rope_freqs.weight").is_some() || (0..layers).any(|i| self.info(&format!("blk.{i}.rope_freqs.weight")).is_some()),
+            ..RopeScaling::default()
+        };
+        if !rope_scaling.is_identity() {
+            return Err(Error::Unsupported(format!("{name}: RoPE scaling {rope_scaling:?} (plain RoPE only)")));
+        }
         let rope_theta = self.f64_key(&k("rope.freq_base"))?.unwrap_or(10000.0);
         let vocab_size = match self.usize_key(&k("vocab_size"))? {
             Some(v) => v,

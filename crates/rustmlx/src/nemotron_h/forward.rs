@@ -16,7 +16,7 @@ fn attention(model: &LlamaModel, a: &Attention, i: usize, h: &Array, cache: Opti
     let (b, t) = (h.shape()[0], h.shape()[1]);
     let mm = model.effective_matmul();
     let qkv = a.qkv.forward_with(h, mm)?;
-    let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("Nemotron-H qkv yields three outputs".into())) };
+    let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal(format!("{} qkv yields three outputs", model.nemotron_h.as_ref().map_or("", |nh| nh.config.label())))) };
     let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>, rotate: bool| -> Result<Array> {
         let y = y.try_reshape(&[b, t, n, c.head_dim])?;
         let y = match norm {

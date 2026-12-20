@@ -291,6 +291,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
                 crate::nemotron_h::NhMixer::Attention(a) => {
                     proj(&a.qkv, &mut v);
                     lin(&a.o, &mut v);
+                    v.extend(a.q_norm.iter().chain(&a.k_norm).flat_map(|n| std::iter::once(n.weight.clone()).chain(n.zc_raw.clone())));
                 }
                 crate::nemotron_h::NhMixer::Mlp { up, down } => {
                     lin(up, &mut v);

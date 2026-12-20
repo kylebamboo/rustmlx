@@ -324,6 +324,7 @@ fn unsupported_features_are_refused_by_name() {
 fn files_the_loader_cannot_run_are_refused() {
     let _g = serial();
     for (key, val, want) in [
+        ("rope.scaling.type", Value::String("yarn".into()), "RoPE scaling"),
         ("attention.sliding_window", Value::U32(64), "sliding-window"),
         ("decision_block_count", Value::U32(1), "decision"),
         ("expert_gating_func", Value::U32(1), "sigmoid"),
