@@ -60,7 +60,7 @@ layouts and a benchmark matrix against llama.cpp.
   or the `mmproj` key of `--models-config`); `--image-min-tokens` / `--image-max-tokens`. Zero-crate JPEG
   (baseline + progressive), PNG, GIF, BMP and WebP (lossy + lossless) decoders ([VISION.md](docs/VISION.md)).
 - **Models:** Mistral Small 4 119B-A6B (`mistral4`, with HF to GGUF conversion), Muse Glimmer 1.5 (1M context,
-  `reasoning_effort` levels), gpt-oss (`gpt-oss` GGUF, MXFP4; validated on synthetic files only), Llama 3.1
+  `reasoning_effort` levels), gpt-oss (`gpt-oss` GGUF, MXFP4, Harmony template; 20B and 120B files checked against llama.cpp, [EVAL.md](docs/EVAL.md)), Llama 3.1
   `rope_freqs` GGUFs, Mistral / Mixtral / Phi-3 sliding windows, GLM-5 Next and Mistral 3 (YaRN + Tekken), the
   encoder family (RoBERTa, ModernBERT, Jina v2, NeoBERT, EuroBERT, EmbeddingGemma, T5; `rustmlx embed`,
   `/v1/embeddings`), MTP drafting for DeepSeek2 / GLM / GLM-5.
@@ -131,7 +131,7 @@ layouts and a benchmark matrix against llama.cpp.
   [PERFORMANCE.md](docs/PERFORMANCE.md).
 - Mistral Small 4 (72.6 GB Q4_K_M) loads and passes its checks, but only 25.7 GB of it stays mapped (16 GiB per view),
   so a clean decode benchmark on a 96 GB machine is not recorded.
-- gpt-oss is checked on synthetic files and the 20B MXFP4 GGUF; the Nemotron template is a clean-room synthetic one
+- The Nemotron template is a clean-room synthetic one
   (NVIDIA's license is not permissive), so its real-template check is not part of this release.
 - Not on this release: video or audio input, animated WebP, `NVFP4`, `Q1_0`/`Q2_0`, EAGLE / DFlash drafters, MoE expert
   streaming from disk, paged KV in `serve` ([ROADMAP.md](docs/ROADMAP.md)).
