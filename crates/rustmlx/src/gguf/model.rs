@@ -171,6 +171,11 @@ impl Gguf {
                     }
                     let raw = owned_raw.as_deref().unwrap_or(raw_slice);
                     let scales = if format == crate::GgufFormat::NVFP4 { Some(self.tensor_scale(&t.name, shape[..shape.len() - 1].iter().product(), shape[0])?) } else { None };
+                    // a scale vector follows the file's rows: it cannot follow rows that were un-permuted, un-tiled or sliced
+                    // out of a stacked tensor (a scalar is the same everywhere)
+                    if scales.as_ref().is_some_and(|s| s.len() > 1) && (owned_raw.is_some() || !whole || tiled.is_some()) {
+                        return Err(Error::Unsupported(format!("GGUF tensor {:?}: a per-row NVFP4 scale on a tensor whose rows are reordered or split", t.name)));
+                    }
                     // the file's own words (Q4_K): used in place from the mapping, no repack, unless rows were permuted
                     if owned_raw.is_none()
                         && let Some(w) = self.mapped_weight(range.0, range.1, range.2, format, &shape)?

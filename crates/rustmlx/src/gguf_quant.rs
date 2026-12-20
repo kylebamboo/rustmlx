@@ -123,6 +123,14 @@ impl GgufWeight {
         if raw.len() != len {
             return Err(invalid(format!("{}: {} bytes for [{n}, {k}], expected {len}", format.name(), raw.len())));
         }
+        if let Some(scales) = scales {
+            if format != GgufFormat::NVFP4 {
+                return Err(invalid(format!("{}: a tensor scale applies to NVFP4 only", format.name())));
+            }
+            if !(scales.len() == 1 || scales.len() == n || (shape.len() >= 3 && scales.len() == shape[0])) {
+                return Err(invalid(format!("NVFP4: {} tensor scales for shape {shape:?}", scales.len())));
+            }
+        }
         let q_row = format.qs_per_row(k);
         let m_row = format.meta_per_row(k);
         let q_shape = [n, q_row];
@@ -136,12 +144,7 @@ impl GgufWeight {
         let mut meta_mem = if m_row == 0 { None } else { Some(HostMem::zeroed(m_elems * m_dt.size())?) };
         repack_rows_into(format, raw, n, k, &mut qs_mem.as_mut_slice::<u32>()[..q_elems], meta_mem.as_mut(), m_elems, parallel)?;
         if let Some(scales) = scales {
-            let (Some(mm), GgufFormat::NVFP4) = (meta_mem.as_mut(), format) else {
-                return Err(invalid(format!("{}: a tensor scale applies to NVFP4 only", format.name())));
-            };
-            if !(scales.len() == 1 || scales.len() == n || (shape.len() >= 3 && scales.len() == shape[0])) {
-                return Err(invalid(format!("NVFP4: {} tensor scales for shape {shape:?}", scales.len())));
-            }
+            let mm = meta_mem.as_mut().ok_or_else(|| invalid("NVFP4: no meta plane".into()))?;
             reference::gguf::apply_nvfp4_scales(&mut mm.as_mut_slice::<u32>()[..m_elems], n, k, scales).map_err(invalid)?;
         }
         let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;

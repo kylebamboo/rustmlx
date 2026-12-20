@@ -35,10 +35,11 @@ impl Gguf {
         Ok(raw.as_chunks::<4>().0.iter().map(|&w| f32::from_le_bytes(w)).collect())
     }
 
-    /// `Unsupported` when `weight` has a `.scale` tensor that the caller's loading path would drop.
+    /// `Unsupported` when `weight` is NVFP4: the caller rebuilds its rows from raw bytes and cannot apply the tensor
+    /// scale (other formats are untouched, whatever sibling `.scale` tensor they have).
     pub(crate) fn refuse_tensor_scale(&self, weight: &str) -> Result<()> {
-        match base(weight).map(|b| format!("{b}.scale")) {
-            Some(n) if self.info(&n).is_some() => Err(Error::Unsupported(format!("GGUF tensor {weight:?} has a scale tensor {n:?}, which this loader does not apply"))),
+        match self.info(weight) {
+            Some(t) if t.ty == GgmlType::NVFP4 => Err(Error::Unsupported(format!("GGUF tensor {weight:?} is NVFP4: this loader cannot apply its weight scale tensor"))),
             _ => Ok(()),
         }
     }

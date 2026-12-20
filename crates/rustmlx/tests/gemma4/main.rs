@@ -192,6 +192,8 @@ pub(crate) struct SynthGemma4Opts {
     pub(crate) shared_kv_layers: u32,
     pub(crate) ple_dim: u32,
     pub(crate) fused_qkv: bool,
+    /// `ffn_down_exps` an NVFP4 tensor (zeros; the loader must refuse it before reading it)
+    pub(crate) nvfp4_down_exps: bool,
 }
 
 impl Default for SynthGemma4Opts {
@@ -203,6 +205,7 @@ impl Default for SynthGemma4Opts {
             shared_kv_layers: 0,
             ple_dim: 0,
             fused_qkv: false,
+            nvfp4_down_exps: false,
         }
     }
 }
@@ -351,7 +354,11 @@ pub(crate) fn write_synth_gemma4_gguf(path: &Path, o: &SynthGemma4Opts) {
                 synth_vals(d, 1200 + i as u64, 0.3).into_iter().map(|v| 1.1 + v).collect(),
             );
             add(&mut entries, p("ffn_gate_up_exps.weight"), w_ty, vec![d, 2 * eff, n_exp], 0.45);
-            add(&mut entries, p("ffn_down_exps.weight"), w_ty, vec![eff, d, n_exp], 0.45);
+            if o.nvfp4_down_exps {
+                add(&mut entries, p("ffn_down_exps.weight"), GgmlType::NVFP4, vec![64, d, n_exp], 0.45);
+            } else {
+                add(&mut entries, p("ffn_down_exps.weight"), w_ty, vec![eff, d, n_exp], 0.45);
+            }
             push_vals(
                 &mut entries,
                 p("ffn_down_exps.scale"),
@@ -469,6 +476,8 @@ fn gemma4_fail_closed_and_residual_tapping() {
         ("skv", SynthGemma4Opts { shared_kv_layers: 2, ..Default::default() }),
         ("ple", SynthGemma4Opts { ple_dim: 64, ..Default::default() }),
         ("fqkv", SynthGemma4Opts { fused_qkv: true, ..Default::default() }),
+        // the model's own `ffn_down_exps.scale` would be applied on top of an NVFP4 weight scale of the same name
+        ("nvfp4down", SynthGemma4Opts { nvfp4_down_exps: true, ..Default::default() }),
     ] {
         let p = tmp.join(format!("bad_{tag}.gguf"));
         write_synth_gemma4_gguf(&p, &bad);

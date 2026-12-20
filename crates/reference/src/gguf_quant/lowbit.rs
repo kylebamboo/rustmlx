@@ -7,7 +7,7 @@ use crate::gguf::{ue4m3_to_f32, GgufFormat};
 use crate::ops::ieee::{add, div, mul, round};
 
 /// GGUF reference `ggml_fp32_to_ue4m3` for a non-negative `x`: round-half-up to a 3-bit mantissa,
-/// saturating at 0x7e (448), subnormals (`man * 2^-9`) for exponents below the E4M3 range.
+/// saturating at 0x7e (448) from E4M3 exponent 15 on, so (as in ggml) any x >= 256 encodes as 448, subnormals (`man * 2^-9`) for exponents below the E4M3 range.
 fn f32_to_ue4m3(x: f32) -> u8 {
     if x.is_nan() || x <= 0.0 {
         return 0;

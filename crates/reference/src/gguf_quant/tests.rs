@@ -491,6 +491,17 @@ fn nvfp4_and_low_bit_match_pinned_reference_quantize() {
     }
 }
 
+/// The UE4M3 scale of a 16-weight group saturates at 0x7e (448) from amax / 6 = 256 on, as ggml's `ggml_fp32_to_ue4m3`
+/// does (checked against ggml 1.3.0 `ggml_quantize_chunk` with amax 1530, 1800, 2000, 2700 and 1.5).
+#[test]
+fn nvfp4_scale_saturates_like_the_reference() {
+    for (amax, want) in [(1800.0f32, 0x7eu8), (1530.0, 0x7e), (2000.0, 0x7e), (2700.0, 0x7e), (1.5, 0x28)] {
+        let mut x = [0.5f32; 64];
+        x[0] = amax;
+        assert_eq!(quantize(GgufFormat::NVFP4, &x, None).unwrap()[0], want, "amax {amax}");
+    }
+}
+
 /// Round trips: values on each format's grid survive exactly; the others decode to the nearest grid point.
 #[test]
 fn nvfp4_and_low_bit_round_trip() {

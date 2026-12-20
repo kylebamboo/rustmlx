@@ -298,6 +298,12 @@ fn nvfp4_scale_tensors_are_applied_when_loading() {
     }
     let bad = with_scales(&qpath, &[("output.scale", vec![1.0; 3])], "nvfp4-scale-bad.gguf");
     assert!(matches!(Gguf::open(&bad, Device::Cpu).unwrap().load_model(), Err(Error::Unsupported(m)) if m.contains("output.scale")));
+    // a per-row scale on rows the loader reorders (Llama's un-permuted attn_q) is refused, a scalar one is not
+    let q_rows = g.tensors.iter().find(|t| t.name == "blk.0.attn_q.weight").unwrap().dims[1] as usize;
+    let q_vec = with_scales(&qpath, &[("blk.0.attn_q.scale", vec![0.5; q_rows])], "nvfp4-scale-qrows.gguf");
+    assert!(matches!(Gguf::open(&q_vec, Device::Cpu).unwrap().load_model(), Err(Error::Unsupported(m)) if m.contains("reordered")));
+    let q_one = with_scales(&qpath, &[("blk.0.attn_q.scale", vec![0.5])], "nvfp4-scale-q1.gguf");
+    assert!(Gguf::open(&q_one, Device::Cpu).unwrap().load_model().is_ok());
     // no scale tensor at all: refused, naming the tensor
     let raw_file = std::fs::read(&qpath).unwrap();
     let g = gguf::parse_header(&raw_file).unwrap();

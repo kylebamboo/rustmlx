@@ -424,6 +424,11 @@ impl Gguf {
                         load_experts_3d(&p("ffn_up_exps.weight"), e, eff, c.hidden_size, &mut detach_list)?,
                     )
                 };
+                // Gemma 4's own `ffn_down_exps.scale` (per expert) is applied by the model: an NVFP4 weight scale of the same
+                // name would be applied twice
+                if self.info(&p("ffn_down_exps.weight")).is_some_and(|t| t.ty == super::GgmlType::NVFP4) {
+                    return Err(Error::Unsupported("Gemma 4 ffn_down_exps in NVFP4: its .scale tensor is the model's own down-projection scale".into()));
+                }
                 let down_exps = load_experts_3d(&p("ffn_down_exps.weight"), e, c.hidden_size, eff, &mut detach_list)?;
                 let down_exps_scale = if self.info(&p("ffn_down_exps.scale")).is_some() {
                     Some(load_f32_1d(&p("ffn_down_exps.scale"), e, &mut detach_list)?)

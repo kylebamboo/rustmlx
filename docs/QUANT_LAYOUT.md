@@ -250,7 +250,7 @@ gathered, LoRA merge, dequantise) sees the scaled weight. This costs 1.5 bits pe
 UE4M3 byte per 16 weights becomes an f32); a 16-bit meta would lose the scale's low bits. `<name>.input_scale` (the W4A4
 activation scale) is not needed: without activation quantisation it cancels, so `y = (w x) s` is the same as the reference's
 `(w (x / i)) i s` up to the activation rounding the reference adds. Loaders that rebuild expert stacks from raw rows (fused
-`gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse a tensor with a scale tensor instead of dropping it.
+`gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
 
 **Not done: interleaved rows.** These formats do not use the interleaved layout of Q4_0 / Q4_K, so their decode matvec still reads
 two address streams, and Q1_0 stores 2-bit codes (a 1-bit plane needs a half-word segment in the 16-element kernels). Decode matvec,
