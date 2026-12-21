@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! Tier T1 (`ExecMode::Fast`) Q4_K consumers: dense matvec and tiled product, the fused gate/up
 //! activation, gathered experts (sparse decode, bucketed decode, prefill) and the fused expert
-//! SwiGLU hash to the values recorded before the quant words moved to the file's own byte order
-//! (docs/QUANT_LAYOUT.md). The kernels regroup nothing: every hash is unchanged.
+//! SwiGLU. The `gather` hashes and `BF16`/`F16` dense hashes match the values recorded before the
+//! quant words moved to the file's own byte order (docs/QUANT_LAYOUT.md); the three `F32` dense
+//! hashes reflect the cancellation-free per-element `fma(d * sc, q, -dmin * m)` decode formulation
+//! in `gguf_q4k_t1.metal`.
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
@@ -68,19 +70,19 @@ fn run() -> Vec<(String, u64)> {
 }
 
 const GOLDEN: &[(&str, u64)] = &[
-    ("dense n40 k256 F32", 0x6c0c5bf2ff80c64b),
+    ("dense n40 k256 F32", 0x1991ab88be899b43),
     ("dense n40 k256 BF16", 0x41ab396e9475c504),
     ("dense n40 k256 F16", 0x1da4747e2b8623ea),
     ("gather n40 k256 rows2", 0x21314f649126a95e),
     ("gather n40 k256 rows12", 0xbf4a8db7c99068a4),
     ("gather n40 k256 rows40", 0x40f2539dfd3f99d8),
-    ("dense n70 k768 F32", 0x3978e060361b3aae),
+    ("dense n70 k768 F32", 0xb2e4cd6326cc76a5),
     ("dense n70 k768 BF16", 0xdfa49c4e839c8d4c),
     ("dense n70 k768 F16", 0xe2d632cd08bc14ad),
     ("gather n70 k768 rows2", 0x6bc8a7e5b31892d0),
     ("gather n70 k768 rows12", 0x115f25f56d954a42),
     ("gather n70 k768 rows40", 0x48688baf9a99a496),
-    ("dense n18 k1536 F32", 0xf822926389fb8242),
+    ("dense n18 k1536 F32", 0xbfa45c7c911a9d32),
     ("dense n18 k1536 BF16", 0x87f8627ad7398c89),
     ("dense n18 k1536 F16", 0x845050c185af666b),
     ("gather n18 k1536 rows2", 0xce0fcf8ba5dcc5bd),

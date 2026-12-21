@@ -262,15 +262,17 @@ impl GgufFormat {
         if self.interleaved() { 0 } else { self.meta_per_block() * (k / self.block_elems()) }
     }
 
-    /// Whether the weights are stored interleaved: one `u32` array per row holding, per super-block,
-    /// the [`meta_per_block`](Self::meta_per_block) header words followed by the block's `qs` words
-    /// (Q4_K: 4 + 32 words = the file's 144 bytes, verbatim; Q5_K: 12 + 32 = 44 words, the file's 176 bytes repacked; Q6_K: 21 + 32 = 53 words, 212 bytes), instead of a
-    /// `qs` plane and a `meta` plane. A kernel
+    /// Whether the weights are stored interleaved: one `u32` array per row instead of separate `qs` and
+    /// `meta` planes (for Q4_K/Q5_K/Q6_K, per 256-element super-block the [`meta_per_block`](Self::meta_per_block)
+    /// header words followed by the 32 `qs` words — Q4_K: 4 + 32 words = the file's 144 bytes verbatim, Q5_K:
+    /// 12 + 32 = 44 words / 176 bytes repacked, Q6_K: 21 + 32 = 53 words / 212 bytes against the file's 210;
+    /// for Q4_0, pair-interleaved [`Q40_PAIR_WORDS`] (9) words per two 32-element blocks — one word holding both
+    /// f16 `d` then 4 quant words each — plus [`Q40_TAIL_WORDS`] (5) words for an odd trailing block). A kernel
     /// then streams one address range per output row. Such a weight has no `meta` plane; the `meta`
     /// binding of its kernels is the same array. Q4_K's words are the file's own little-endian bytes
     /// ([`verbatim`](Self::verbatim): a mapped file's tensor is the weight; the quants keep the file's nibble order,
-    /// byte `32c + l` of the block's quants being element `64c + l` low, `64c + 32 + l` high); Q5_K and Q6_K are
-    /// repacked into their rows (212 bytes per Q6_K block against the file's 210).
+    /// byte `32c + l` of the block's quants being element `64c + l` low, `64c + 32 + l` high); Q5_K, Q6_K and Q4_0
+    /// are repacked into their rows.
     pub const fn interleaved(self) -> bool {
         matches!(self, GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q4_0)
     }
@@ -321,8 +323,9 @@ impl GgufFormat {
         }
     }
 
-    /// Dtype of the metadata plane: F16 `d` for Q8_0, Q4_0 and IQ4_NL (and MXFP4's E8M0 byte,
-    /// zero-extended raw 16-bit bits never read as f16); U32 words otherwise.
+    /// Dtype of the metadata plane (unused for [`interleaved`](Self::interleaved) formats, where
+    /// [`meta_per_row`](Self::meta_per_row) is 0): F16 `d` for Q8_0, IQ4_NL, IQ1_*, TQ*, Q1_0, Q2_0 and
+    /// PTQ1_0 (and MXFP4's E8M0 byte, zero-extended raw 16-bit bits never read as f16); U32 words otherwise.
     pub const fn meta_dtype(self) -> Dtype {
         match self {
             GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::MXFP4 => Dtype::F16,
@@ -480,7 +483,9 @@ fn k_high_bits_into(out: &mut Vec<u32>, h: &[u8]) {
 
 /// Repack raw GGUF blocks (`n` rows of `k` weights, rows back to back) into [`Planes`].
 /// Exact: moves bits only. Errors on an invalid K or a length mismatch. Meta per block:
-/// Q8_0, Q4_0, IQ4_NL: f16 `d`; Q4_1: `d | m << 16`; Q5_0: `d`, `qh`; Q5_1: `d | m << 16`,
+/// Q8_0, IQ4_NL: f16 `d`; Q4_0: no meta plane, pair-interleaved in `qs` ([`Q40_PAIR_WORDS`] = 9 words per
+/// two 32-element blocks — both f16 `d` in word 0, then 4 quant words per block — plus [`Q40_TAIL_WORDS`] = 5
+/// words for an odd last block); Q4_1: `d | m << 16`; Q5_0: `d`, `qh`; Q5_1: `d | m << 16`,
 /// `qh`; Q2_K: `d | dmin << 16`, 4 scale words; Q3_K: `d`, 3 scale words, 8 high-bit words;
 /// Q4_K: no meta plane, the file's bytes as little-endian words (per super-block the 16 header bytes as 4
 /// words, then the 128 quant bytes as 32 words, 36 per block: see [`GgufFormat::interleaved`]); Q5_K: the 16

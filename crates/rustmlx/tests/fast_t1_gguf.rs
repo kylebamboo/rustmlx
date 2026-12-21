@@ -327,6 +327,88 @@ fn t1_q4_0_decode_does_not_cancel_on_a_massive_activation() {
     }
 }
 
+/// Massive activation over an exact-zero weight in `Q4_K`, `Q5_K`, and `Q6_K`: both the plain decode
+/// matvec (`t1_gguf_q{4,5,6}k_qmv`) and the fused gate/up activation (`t1_gguf_q{4,5,6}k_act`) must
+/// match T2 Exact without catastrophic cancellation (the regrouped `d * sc * sum(q * x) - dmin * m * sum(x)`
+/// and `sum(q * x) - 32 * sum(x)` forms drifted by `1.6e-5..3.2e-5` of scale at `x[0] = 6e4`).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn t1_k_quants_decode_do_not_cancel_on_a_massive_activation() {
+    let mut r = reference::rng::Rng::new(0x3a57);
+    let (n, k) = (64usize, 2048usize);
+    let nsb = k / 256;
+    for fmt in [GgufFormat::Q4K, GgufFormat::Q5K, GgufFormat::Q6K] {
+        let mut raw = random_il(fmt, &mut r, n * nsb);
+        let bsz = fmt.block_bytes();
+        for row in 0..n {
+            let blk = &mut raw[row * nsb * bsz..row * nsb * bsz + bsz];
+            match fmt {
+                GgufFormat::Q4K => {
+                    // dmin = 8 * d (exponent +3 in f16), sc = 48, m = 48, q[0] = 8 => w[0] = d * 48 * 8 - 8*d * 48 = 0.0
+                    let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    let dmin_bits = d_bits + (3 << 10);
+                    blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+                    blk[4] = (blk[4] & 0xc0) | 48;
+                    blk[8] = (blk[8] & 0xc0) | 48;
+                    blk[16] = (blk[16] & 0xf0) | 8;
+                }
+                GgufFormat::Q5K => {
+                    // dmin = 16 * d (exponent +4 in f16), sc = 48, m = 48, q[0] = 16 => w[0] = d * 48 * 16 - 16*d * 48 = 0.0
+                    let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    let dmin_bits = d_bits + (4 << 10);
+                    blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+                    blk[4] = (blk[4] & 0xc0) | 48;
+                    blk[8] = (blk[8] & 0xc0) | 48;
+                    blk[16] |= 1;
+                    blk[48] &= 0xf0;
+                }
+                GgufFormat::Q6K => {
+                    // q[0] = 32 (lo = 0, hi = 2) with non-zero scale => w[0] = d * sc * (32 - 32) = 0.0
+                    blk[0] &= 0xf0;
+                    blk[128] = (blk[128] & 0xfc) | 2;
+                    blk[192] = 64;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+        let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+        for row in 0..n {
+            assert_eq!(wd[row * k], 0.0, "{fmt:?} row {row}: element 0 must be exact zero");
+        }
+        let mut xv: Vec<f32> = (0..k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        xv[0] = 6.0e4;
+        let x = Array::from_slice(&xv, &[1, 1, k], Device::Gpu).unwrap();
+        let want = x.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
+            let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
+            assert!(
+                (g - w_).abs() <= 2e-6 * scale,
+                "{fmt:?} qmv row {i}: {g} vs {w_} diff={} (tol={}, scale={scale})",
+                (g - w_).abs(),
+                2e-6 * scale
+            );
+        }
+        // Fused gate/up SwiGLU (`t1_gguf_q{4,5,6}k_act`): rows 0..n/2 = gate, n/2..n = up
+        let x2 = Array::from_slice(&xv, &[1, k], Device::Gpu).unwrap();
+        let half = n / 2;
+        let gu = x2.try_gguf_matmul(&w).unwrap();
+        let want_act = Array::try_swiglu(&gu.try_slice(-1, 0, half).unwrap(), &gu.try_slice(-1, half, n).unwrap())
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let got_act = x2.try_fast_gguf_act(&w, false).unwrap().to_vec().unwrap();
+        let act_scale = want_act.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
+        for (i, (g, w_)) in got_act.iter().zip(&want_act).enumerate() {
+            assert!(
+                (g - w_).abs() <= 1e-5 * act_scale,
+                "{fmt:?} act row {i}: {g} vs {w_} (scale={act_scale})"
+            );
+        }
+    }
+}
+
 /// The decode kernels of the formats that decode to f32 weights directly (no regrouped `sum(q * x) - c * sum(x)`
 /// algebra) stay exact on a massive activation at an element whose weight is zero.
 #[test]

@@ -12,10 +12,12 @@
 // value before R in 256-element K-segment chains folded in order, one rounding to T
 // (docs/FP_CONTRACT.md "Quantised matmul family"). Planes: QS = u32 quant words
 // [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders); META = an F16 d
-// plane [N, K/32] (Q8_0, Q4_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
-// as `reference::gguf::repack` documents. Q4_K, Q5_K and Q6_K are interleaved: one u32 array per row, per
-// super-block the header words (4 / 12 / 21) then the 32 quant words (36 / 44 / 53 words), bound as both QS and META
-// (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md). Q4_K's words are the file's own bytes (`GgufFormat::verbatim`).
+// plane [N, K/32] (Q8_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
+// as `reference::gguf::repack` documents. Q4_K, Q5_K, Q6_K and Q4_0 are interleaved: one u32 array per row,
+// bound as both QS and META (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md) — for Q4_K/Q5_K/Q6_K,
+// per 256-element super-block the header words (4 / 12 / 21) then the 32 quant words (36 / 44 / 53 words);
+// for Q4_0, pair-interleaved 9 words per two 32-element blocks (both f16 `d` in word 0, then 4 quant words
+// each; 5 words for an odd last block). Q4_K's words are the file's own bytes (`GgufFormat::verbatim`).
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
 // holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
@@ -93,9 +95,9 @@ struct RxGgufQ4K {
 };
 
 // Index in the QS array of the word holding element k of row `col` (k % PER == 0). The QS and META
-// planes of a format are separate arrays [N, K / PER] and [N, ..], except Q4_K, whose rows are
-// interleaved (per 256-element super-block: the 4 header words read through META, then the 32 quant
-// words) in one array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
+// planes of a format are separate arrays [N, K / PER] and [N, ..], except the interleaved formats
+// (Q4_K, Q5_K, Q6_K and pair-interleaved Q4_0), which specialise `RxQL` to index their single row
+// array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
 template <typename F>
 struct RxQL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }

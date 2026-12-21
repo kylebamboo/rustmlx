@@ -2,29 +2,31 @@
 // over the interleaved rows of `reference::gguf` (one u32 array per row: per 256-element super-block
 // 44 words, the 4 header words `[d | dmin << 16, s0, s1, s2]`, the 8 words of fifth bits (word `j`: the
 // 32 elements of sub-block `j`, element `i` at bit `i`), then the 32 quant words; the array is bound as
-// both QS and META). As `gguf_q4k_t1.metal` (lane `l` owns the 32-element sub-block `l & 7` of
-// super-block `l >> 3`, per sub-block `d * sc * sum(q * x) - dmin * m * sum(x)`), with the fifth bit
-// OR-ed into the nibble bytes; the activation loader is that file's `t1_q4k_load_x_whole` (the sub-block's 32 consecutive activations).
-// Not the exact tier: the f32 sums regroup the per-element `fma(d * sc, q, -dmin * m)` of the T2 kernel.
+// both QS and META). Lane `l` owns the 32-element sub-block `l & 7` of super-block `l >> 3`; each
+// element evaluates `fma(d * sc, q, -dmin * m)` before multiplying by `x` (avoiding massive-activation
+// cancellation on zero weights).
+// Not the exact tier: the f32 sums reassociate the 256-element chains of the T2 kernel.
 
 // the fifth bits of 4 elements (bits 0, 2, 4, 6 of `b8`) as bit 4 of the 4 bytes of a word
 static inline uint t1_q5k_hi_bytes(uint b8) {
     return ((b8 & 0x55u) * 0x00410410u) & 0x10101010u;
 }
 
-static inline float t1_q5k_row_dot(device const uint* blk, uint j, const thread float4 (&x)[8], float sumx) {
+// the sub-block's 32 activations, regrouped so that each quant word's even and odd nibbles are float4s
+template <typename T>
+static inline void t1_q5k_load_x(device const vec<T, 4>* a4, uint sb, uint j, thread float4 (&xe)[4][2]) {
+    device const vec<T, 4>* xp = a4 + (ulong(sb) * 64ul + ulong(j) * 8ul);
+    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
+        const float4 xa = float4(xp[2u * w]), xb = float4(xp[2u * w + 1u]);
+        xe[w][0] = float4(xa.x, xa.z, xb.x, xb.z);
+        xe[w][1] = float4(xa.y, xa.w, xb.y, xb.w);
+    }
+}
+
+static inline float t1_q5k_row_dot(device const uint* blk, uint j, const thread float4 (&xe)[4][2]) {
     const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(blk + 12u + j * 4u);
     const uint4 m = *reinterpret_cast<device const uint4*>(blk);
     const uint hq = blk[4u + j];
-    float dq = 0.0f;
-    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
-        const uint word = q[w];
-        const uint hb = hq >> (8u * w);
-        const float4 qe = float4(as_type<uchar4>((word & 0x0f0f0f0fu) | t1_q5k_hi_bytes(hb)));
-        const float4 qo = float4(as_type<uchar4>(((word >> 4) & 0x0f0f0f0fu) | t1_q5k_hi_bytes(hb >> 1)));
-        const float4 xa = x[2u * w], xb = x[2u * w + 1u];
-        dq += dot(float4(xa.x, xa.z, xb.x, xb.z), qe) + dot(float4(xa.y, xa.w, xb.y, xb.w), qo);
-    }
     const half2 dd = as_type<half2>(m.x);
     const uint sh = (j & 3u) << 3;
     uint sc, mn;
@@ -35,7 +37,17 @@ static inline float t1_q5k_row_dot(device const uint* blk, uint j, const thread 
         sc = ((m.w >> sh) & 0x0fu) | (((m.y >> sh) & 0xc0u) >> 2);
         mn = (((m.w >> sh) & 0xf0u) >> 4) | (((m.z >> sh) & 0xc0u) >> 2);
     }
-    return float(dd.x) * float(sc) * dq - float(dd.y) * float(mn) * sumx;
+    const float d1 = float(dd.x) * float(sc);
+    const float neg_m1 = -(float(dd.y) * float(mn));
+    float acc = 0.0f;
+    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
+        const uint word = q[w];
+        const uint hb = hq >> (8u * w);
+        const float4 qe = fma(float4(as_type<uchar4>((word & 0x0f0f0f0fu) | t1_q5k_hi_bytes(hb))), d1, neg_m1);
+        const float4 qo = fma(float4(as_type<uchar4>(((word >> 4) & 0x0f0f0f0fu) | t1_q5k_hi_bytes(hb >> 1))), d1, neg_m1);
+        acc += dot(xe[w][0], qe) + dot(xe[w][1], qo);
+    }
+    return acc;
 }
 
 template <typename T, uint NR, uint NSG>
@@ -62,10 +74,9 @@ template <typename T, uint NR, uint NSG>
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
     for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 x[8];
-        float sumx;
-        t1_q4k_load_x_whole<T>(a4, sb, j, x, sumx);
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q5k_row_dot(rows[r] + ulong(sb) * 44ul, j, x, sumx);
+        float4 xe[4][2];
+        t1_q5k_load_x<T>(a4, sb, j, xe);
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q5k_row_dot(rows[r] + ulong(sb) * 44ul, j, xe);
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
@@ -102,12 +113,11 @@ template <typename T, uint NR, uint NSG>
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
     for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 x[8];
-        float sumx;
-        t1_q4k_load_x_whole<T>(a4, sb, j, x, sumx);
+        float4 xe[4][2];
+        t1_q5k_load_x<T>(a4, sb, j, xe);
         _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            acc_g[r] += t1_q5k_row_dot(g_rows[r] + ulong(sb) * 44ul, j, x, sumx);
-            acc_u[r] += t1_q5k_row_dot(u_rows[r] + ulong(sb) * 44ul, j, x, sumx);
+            acc_g[r] += t1_q5k_row_dot(g_rows[r] + ulong(sb) * 44ul, j, xe);
+            acc_u[r] += t1_q5k_row_dot(u_rows[r] + ulong(sb) * 44ul, j, xe);
         }
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {

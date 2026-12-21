@@ -169,7 +169,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     IQ4_NL and IQ4_XS map a nibble n through `kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22,
     -10, 1, 13, 25, 38, 53, 69, 89, 113}`.
   - **MXFP4** (ggml_type 39, OCP MX): QK = 32, 17 bytes: `e` (E8M0), `qs[16]` (E2M1 nibbles, Q4_0 order).
-    Planes: `qs` as Q4_0, meta 16-bit holding `e`. A nibble n maps through `kvalues_mxfp4[16] = {0, 1, 2, 3, 4,
+    Planes: 4-bit `qs` [N, K/8] (MLX order), meta 16-bit holding `e`. A nibble n maps through `kvalues_mxfp4[16] = {0, 1, 2, 3, 4,
     6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}` (E2M1 doubled; -0 reads +0) and the scale is
     `GGML_E8M0_TO_FP32_HALF(e)` = 2^(e - 128) (f32 bits `(e - 1) << 23`, subnormal `0x00200000 << e` for e < 2;
     e = 0xff is 2^127, not NaN).
@@ -260,23 +260,27 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
-  `d` F16 [N, K/32]. Q4_K, Q5_K and Q6_K are
-  **interleaved** (one `u32` array per row, bound as both `qs` and `meta`: per 256-element super-block the header
-  words, then the 32 quant words: Q4_K 4 + 32 words = the file's 144 bytes, `d | dmin << 16` and `scales` as three LE
-  words; Q5_K 12 + 32 = the file's 176 bytes, those 4 words then 8 words of fifth bits, element k at bit k mod 32 of
-  word k/32; Q6_K 21 + 32 = 212 bytes against GGUF's 210, 6.625 bpw against 6.5625: `d` zero-extended, `scales` as
-  four LE words, 16 `qh` words with the high 2 bits of element k at bits `2(k mod 16)` of word k/16, the MLX 2-bit
-  order); the quant words hold the low 4 bits of element k in nibble k mod 8 of word k/8 (the MLX order). Layout,
+  `d` F16 [N, K/32]. Q4_K, Q5_K, Q6_K and Q4_0 are
+  **interleaved** (one `u32` array per row, bound as both `qs` and `meta`): for the K-quants, per 256-element
+  super-block the header words, then the 32 quant words (Q4_K: 4 + 32 words = the file's 144 bytes verbatim,
+  `d | dmin << 16`, `scales` as three LE words, and the 128 quant bytes in the file's own nibble order; Q5_K:
+  12 + 32 = the file's 176 bytes, those 4 words then 8 words of fifth bits, element k at bit k mod 32 of word
+  k/32, and 32 quant words in MLX order; Q6_K: 21 + 32 = 212 bytes against GGUF's 210, 6.625 bpw against
+  6.5625: `d` zero-extended, `scales` as four LE words, 16 `qh` words with the high 2 bits of element k at bits
+  `2(k mod 16)` of word k/16 in MLX 2-bit order, and 32 quant words in MLX order); for Q4_0, pair-interleaved
+  with 9 words per two 32-element blocks (one word holding both f16 `d`, block `2p` in the low half, then the 4
+  MLX-order quant words of block `2p` and of block `2p + 1`; an odd last block takes 5 words: `d`, then 4 quant
+  words; 18 bytes per block, no padding). Layout,
   consumers and measurements: [QUANT_LAYOUT.md](../QUANT_LAYOUT.md). Same bits per weight as GGUF, 4-byte aligned
-  word loads, and one nibble order for every 4-bit kernel.
+  word loads, and one nibble order for every repacked 4-bit kernel.
   The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
   of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
   plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or
-  super-block (256): Q4_0 and IQ4_NL: meta F16 `d` (18 bytes, as GGUF). Q4_1: one word `d | m << 16` (20).
+  super-block (256): IQ4_NL: meta F16 `d` (18 bytes, as GGUF). Q4_1: one word `d | m << 16` (20).
   Q5_0: `d` (zero-extended), then `qh` (24 bytes against GGUF's 22: 6.0 against 5.5 bpw). Q5_1: `d | m << 16`,
   `qh` (24). Q2_K: 2-bit `qs`; meta `d | dmin << 16` and `scales` as four LE words (84). Q3_K: 2-bit `qs`;
   meta `d` (zero-extended), `scales` as three LE words, 8 `hmask` words (112 against 110: 3.5 against 3.4375
-  bpw). Q5_K: the Q4_K `qs` and header words, then 8 high-bit words (176). IQ2_XXS: `qs` as 16 words (`PER` 16,
+  bpw). IQ2_XXS: `qs` as 16 words (`PER` 16,
   each packing two 8-bit grid indices in bits `0..15` and two 7-bit `s7` sign groups in bits `16..29`); meta `d`
   (zero-extended) and one LE word packing the eight 4-bit scales (72 against 66: 2.25 against 2.0625 bpw). IQ2_XS:
   `qs` as 16 verbatim LE words (`PER` 16, two `q16` groups per word); meta `d` (zero-extended) and 2 LE `scales`

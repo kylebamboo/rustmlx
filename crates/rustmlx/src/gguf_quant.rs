@@ -15,8 +15,8 @@ use reference::dtype::Dtype;
 use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`; Q4_K as the file's own bytes (which a mapped file serves in place), Q5_K and Q6_K
-/// repacked, each into one interleaved array per row, docs/QUANT_LAYOUT.md).
+/// `reference::gguf::repack`; Q4_K as the file's own bytes (which a mapped file serves in place), Q5_K, Q6_K
+/// and pair-interleaved Q4_0 repacked, each into one interleaved array per row, docs/QUANT_LAYOUT.md).
 /// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
 pub struct GgufWeight {
@@ -194,13 +194,15 @@ impl GgufWeight {
     }
 
     /// The aligned planes `(qs U32 [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. For a planar format
-    /// `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0, Q4_0 and IQ4_NL, U32 words otherwise (layouts:
-    /// `reference::gguf::repack`).
+    /// `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0 and IQ4_NL (plus 16-bit metadata for MXFP4,
+    /// IQ1_*, TQ*, Q1_0, Q2_0 and PTQ1_0), U32 words otherwise (layouts: `reference::gguf::repack`).
     ///
-    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K and Q6_K) has one array per row: `qs` is
-    /// `[N, qs_per_row(K)]` (per super-block the 4 / 12 / 21 header words, then the 32 quant words; e.g. Q5_K:
-    /// the file's 16 header bytes, 8 words of fifth bits; Q6_K: `d`, 4 scale words, 16 words of high 2-bit
-    /// pairs) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
+    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K and Q4_0) has one array per row:
+    /// `qs` is `[N, qs_per_row(K)]` (for Q4_K / Q5_K / Q6_K, per super-block the 4 / 12 / 21 header words then
+    /// the 32 quant words; e.g. Q5_K: the file's 16 header bytes, 8 words of fifth bits; Q6_K: `d`, 4 scale words,
+    /// 16 words of high 2-bit pairs; for Q4_0, pair-interleaved 9 words per two 32-element blocks: word 0 holds
+    /// both f16 `d`, then 4 quant words per block, or 5 words for an odd last block) and the returned `meta` is
+    /// the same array again (no second copy; kernels bind it as both planes).
     /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.
     ///
     /// A [`GgufWeight::try_split_expert_rows`] view has no planes of its own: the first call copies its rows into

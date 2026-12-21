@@ -1,6 +1,7 @@
-//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q4_K, Q5_K and Q6_K rows
-//! are interleaved in `qs` (the header words, then the quant words, per super-block) with no `meta` plane; Q4_K's are
-//! the file's own bytes as words.
+//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q4_K, Q5_K, Q6_K and
+//! Q4_0 rows are interleaved in `qs` with no `meta` plane (Q4_K/Q5_K/Q6_K: the header words then the quant words per
+//! super-block, with Q4_K being the file's own bytes as words; Q4_0: pair-interleaved, 9 words per two 32-element
+//! blocks, or 5 words for an odd trailing block).
 
 use super::pack;
 use super::{le16, le32, GgufFormat};
