@@ -14,7 +14,7 @@ mod load;
 pub(crate) mod ops;
 pub(crate) use config::{discover_sentence_transformers, parse_quantization};
 pub use ops::{erf_f32, gelu_erf_f32, l2_normalize_f32};
-pub(crate) use ops::{bidirectional_attention, pool_and_project, pool_and_project_batch};
+pub(crate) use ops::{bidirectional_attention, bidirectional_attention_with, pool_and_project, pool_and_project_batch};
 
 use crate::nn::{Embedding, Linear, Projections};
 use crate::{Array, Device, Error, MatmulImpl, Result};

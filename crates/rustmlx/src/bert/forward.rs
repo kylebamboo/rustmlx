@@ -1,6 +1,6 @@
 //! The encoder stack's forward pass ([`BertModel::encode_hidden`]).
 
-use super::ops::{alibi_bias_f32, apply_gelu, bidirectional_attention};
+use super::ops::{alibi_bias_f32, apply_gelu, bidirectional_attention_with};
 use super::{BertArch, BertFfn, BertModel};
 use crate::{Array, AttnMask, BinaryOp, Error, Result};
 
@@ -132,7 +132,16 @@ impl BertModel {
                 q = q.try_rope(cos, sin, c.rope_interleaved)?;
                 k = k.try_rope(cos, sin, c.rope_interleaved)?;
             }
-            let attn_out = bidirectional_attention(&q, &k, &v, scale, attn_mask, alibi.as_ref(), key_mask)?;
+            let attn_out = bidirectional_attention_with(
+                &q,
+                &k,
+                &v,
+                scale,
+                attn_mask,
+                alibi.as_ref(),
+                key_mask,
+                self.exec_mode,
+            )?;
             let merged = attn_out
                 .try_transpose(&[0, 2, 1, 3])?
                 .try_reshape(&[b, t, c.num_heads * c.head_dim])?;

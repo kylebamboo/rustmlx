@@ -24,7 +24,8 @@ struct T1FlashAttnParams {
     d: u32,
     offset: u32,
     window: u32,
-    causal: u32,
+    /// 0 = None, 1 = Causal (optional window), 2 = BidirectionalWindow (`|i - j| <= window`).
+    mask_mode: u32,
     /// 1 when the Q/K/V element offsets and the head stride are 4-element aligned (vec4 loads).
     vec4: u32,
     scale: f32,
@@ -44,7 +45,7 @@ impl T1FlashAttnParams {
         out[20..24].copy_from_slice(&self.d.to_ne_bytes());
         out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
         out[28..32].copy_from_slice(&self.window.to_ne_bytes());
-        out[32..36].copy_from_slice(&self.causal.to_ne_bytes());
+        out[32..36].copy_from_slice(&self.mask_mode.to_ne_bytes());
         out[36..40].copy_from_slice(&self.vec4.to_ne_bytes());
         out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
         out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
@@ -139,11 +140,10 @@ impl T1FlashDecodeParams {
     }
 }
 
-/// `Array::try_fast_flash_attention` refuses `AttnMask::BidirectionalWindow`: the T1 kernels
-/// and the T2 flash fallbacks implement only the causal mask, and the CPU stream is the flash
-/// definition, so no GPU schedule here may substitute another attention for it.
+/// Split-K decode and asymmetric (`DK=192, DV=128`) T1 kernels implement only full/causal
+/// masks, so `AttnMask::BidirectionalWindow` is never dispatched to them.
 fn bidirectional_refused() -> Error {
-    Error::Internal("FastFlashAttention got AttnMask::BidirectionalWindow (refused at op construction)".into())
+    Error::Internal("FastFlashAttention decode/asymmetric kernel got AttnMask::BidirectionalWindow".into())
 }
 
 /// 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
@@ -319,12 +319,14 @@ pub(crate) fn encode_gpu(
         return Ok(1);
     }
 
+    let is_bi_window = matches!(mask, AttnMask::BidirectionalWindow { .. });
     let br = if d >= 256 { 16 } else { 32 };
     let prefill_tgs = tq.div_ceil(br).saturating_mul(b).saturating_mul(h);
     let small_tq_decode = (1..=T1_FLASH_MIN_TQ).contains(&tq)
         && (is_q8 || tk > 0)
         && prefill_tgs < 64;
-    if (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
+    if !is_bi_window
+        && (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
         && matches!(d, 64 | 128 | 256 | 512)
         && (is_q8 || ctx.caps.simdgroup_f16_f32)
     {
@@ -332,7 +334,7 @@ pub(crate) fn encode_gpu(
     }
 
     if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 128 | 256 | 512) {
-        if d <= crate::flash::MAX_D {
+        if !is_bi_window && d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
             return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
         }
@@ -344,17 +346,17 @@ pub(crate) fn encode_gpu(
             ks as u64
         }
         _ => {
-            if d <= crate::flash::MAX_D {
+            if !is_bi_window && d <= crate::flash::MAX_D {
                 let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
                 return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
             }
             return super::attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask);
         }
     };
-    let (causal, offset, window) = match mask {
+    let (mask_mode, offset, window) = match mask {
         AttnMask::None => (0u32, 0u32, 0u32),
         AttnMask::Causal { offset, window } => (1u32, offset, window),
-        AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
+        AttnMask::BidirectionalWindow { half_window } => (2u32, 0u32, half_window),
     };
     let params = T1FlashAttnParams {
         b: b as u32,
@@ -365,7 +367,7 @@ pub(crate) fn encode_gpu(
         d: d as u32,
         offset,
         window,
-        causal,
+        mask_mode,
         vec4: u32::from(((q.offset() | k.offset() | v.offset() | kv_hs as usize) & 3) == 0),
         scale: f32::from_bits(scale_bits),
         kv_hs,

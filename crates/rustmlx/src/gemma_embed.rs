@@ -4,7 +4,7 @@
 //! `2_Dense` + `3_Dense` projection head (`docs/FP_CONTRACT_ENCODERS.md`).
 
 use crate::bert::{
-    Pooling, bidirectional_attention, discover_sentence_transformers, parse_quantization,
+    Pooling, bidirectional_attention_with, discover_sentence_transformers, parse_quantization,
     pool_and_project, pool_and_project_batch,
 };
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
@@ -471,7 +471,7 @@ impl GemmaEncoderModel {
             } else {
                 AttnMask::BidirectionalWindow { half_window: swa_half }
             };
-            let attn_out = bidirectional_attention(&q, &k, &v, attn_scale, mask, None, key_mask)?;
+            let attn_out = bidirectional_attention_with(&q, &k, &v, attn_scale, mask, None, key_mask, self.exec_mode)?;
             let merged = attn_out
                 .try_transpose(&[0, 2, 1, 3])?
                 .try_reshape(&[b, t, c.num_heads * c.head_dim])?;

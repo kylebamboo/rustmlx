@@ -3,13 +3,13 @@
 // `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` and `fast::exp2` online
 // softmax.
 //   - 128 threads (4 simdgroups), Br = 32 query rows (8 per SG), Bc = 32 key/value rows
-//   - Supports GQA (H % Hkv == 0), causal mask + offset, sliding window, and strided KV head views
+//   - Supports GQA (H % Hkv == 0), causal mask + offset, sliding window, symmetric bidirectional window, and strided KV head views
 //   - Head dimensions D in {64, 128} (here) and {256, 512} (`t1_attn_flash_prefill_wide` in flash_attn_wide_t1.metal), Q/O in {f32, f16, bf16}, KV in {Q's dtype, f16, bf16}.
 
 struct T1FlashAttnParams {
     uint b, h, hkv, tq;
     uint tk, d, offset, window;
-    uint causal, vec4; // vec4: 1 when Q/K/V element offsets and the kv head stride allow vec4 loads
+    uint mask_mode, vec4; // mask_mode: 0 = None, 1 = Causal, 2 = BidirectionalWindow (|i - j| <= window); vec4: 1 when Q/K/V offsets and kv_hs allow vec4 loads
     float scale;
     float _pad2;
     ulong kv_hs;
@@ -133,10 +133,16 @@ template <typename QT, typename KVT, uint D>
     }
 
     const uint q_last = min(q0 + BR - 1u, P.tq - 1u);
-    const uint k_end = (P.causal != 0u) ? min(P.tk, P.offset + q_last + 1u) : P.tk;
     uint k_start = 0u;
-    if (P.causal != 0u && P.window > 0u && P.offset + q0 + 1u > P.window) {
-        k_start = (P.offset + q0 + 1u - P.window) & ~31u;
+    uint k_end = P.tk;
+    if (P.mask_mode == 1u) {
+        k_end = min(P.tk, P.offset + q_last + 1u);
+        if (P.window > 0u && P.offset + q0 + 1u > P.window) {
+            k_start = (P.offset + q0 + 1u - P.window) & ~31u;
+        }
+    } else if (P.mask_mode == 2u) {
+        k_start = (q0 > P.window) ? (q0 - P.window) : 0u;
+        k_end = uint(min(ulong(P.tk), ulong(q_last) + ulong(P.window) + 1ul));
     }
 
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
@@ -170,11 +176,14 @@ template <typename QT, typename KVT, uint D>
             _Pragma("unroll") for (uint e = 0; e < 2u; ++e) {
                 const uint k_pos = k0 + j * 8u + fn + e;
                 bool ok = (k_pos < P.tk) && (gq_row < P.tq);
-                if (ok && P.causal != 0u) {
+                if (ok && P.mask_mode == 1u) {
                     ok = (k_pos <= q_abs);
                     if (ok && P.window > 0u) {
                         ok = (q_abs < P.window || k_pos > q_abs - P.window);
                     }
+                } else if (ok && P.mask_mode == 2u) {
+                    const uint dist = (gq_row >= k_pos) ? (gq_row - k_pos) : (k_pos - gq_row);
+                    ok = (dist <= P.window);
                 }
                 const float v = ok ? s_acc[j].thread_elements()[e] * scale_log2 : NEG_LARGE;
                 valid[j * 2u + e] = ok;

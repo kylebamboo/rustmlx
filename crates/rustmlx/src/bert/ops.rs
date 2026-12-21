@@ -2,7 +2,7 @@
 //! and the shared bidirectional attention used by every encoder family.
 
 use crate::nn::Linear;
-use crate::{Array, AttnMask, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result};
+use crate::{Array, AttnMask, BinaryOp, CompareOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 use super::{GeluKind, Pooling};
 
 /// Owned 2-region `F32` `erf(z)` graph (`|err| <= 1.8e-7`, `<= 3` ULP everywhere):
@@ -231,11 +231,7 @@ pub(crate) fn pool_and_project_batch(
     if normalize { l2_normalize_f32(&out) } else { out.try_astype(Dtype::F32) }
 }
 
-/// Shared Tier-2 (`0-ULP GPU == CPU`) bidirectional attention supporting:
-/// - Fused `Array::try_attention` (`AttnMask::None` or `AttnMask::BidirectionalWindow`) when no
-///   additive bias or ragged key-padding mask is present.
-/// - Exact `F32`-accumulated biased attention when `bias` (ALiBi / T5 relative position bias)
-///   and/or `key_mask_f32` (`[B, 1, 1, T]` with `0.0` / `-inf`) is provided.
+/// Shared bidirectional attention defaulting to Tier-2 exact (`ExecMode::Exact`).
 pub(crate) fn bidirectional_attention(
     q: &Array,
     k: &Array,
@@ -245,7 +241,31 @@ pub(crate) fn bidirectional_attention(
     bias_f32: Option<&Array>,
     key_mask_f32: Option<&Array>,
 ) -> Result<Array> {
+    bidirectional_attention_with(q, k, v, scale, mask, bias_f32, key_mask_f32, ExecMode::Exact)
+}
+
+/// Shared bidirectional attention supporting:
+/// - Tier-1 `Array::try_fast_flash_attention` (`AttnMask::None` or `AttnMask::BidirectionalWindow`)
+///   when `exec_mode == ExecMode::Fast` and no additive bias or ragged key-padding mask is present.
+/// - Tier-2 (`0-ULP GPU == CPU`) fused `Array::try_attention` under `ExecMode::Exact` when no
+///   additive bias or ragged key-padding mask is present.
+/// - Exact `F32`-accumulated biased attention when `bias` (ALiBi / T5 relative position bias)
+///   and/or `key_mask_f32` (`[B, 1, 1, T]` with `0.0` / `-inf`) is provided.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bidirectional_attention_with(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: AttnMask,
+    bias_f32: Option<&Array>,
+    key_mask_f32: Option<&Array>,
+    exec_mode: ExecMode,
+) -> Result<Array> {
     if bias_f32.is_none() && key_mask_f32.is_none() {
+        if exec_mode == ExecMode::Fast {
+            return Array::try_fast_flash_attention(q, k, v, scale, mask);
+        }
         return Array::try_attention(q, k, v, scale, mask);
     }
     let dt = q.dtype();

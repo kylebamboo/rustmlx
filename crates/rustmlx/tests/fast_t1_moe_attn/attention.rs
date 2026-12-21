@@ -417,3 +417,183 @@ fn t1_flash_prefill_wide_sharp_scores_match_exact() {
         check_close(&fast, &exact, 1e-2, 1e-2, &format!("sharp wide prefill D={d} window={window}"));
     }
 }
+
+/// T1 flash attention for `AttnMask::BidirectionalWindow` and full bidirectional `AttnMask::None`
+/// across `D in {64, 128, 256, 512}`, `F32`/`F16`/`BF16`/mixed KV, GQA, aligned & misaligned views,
+/// edge windows (`0`, small, large, `u32::MAX`, rectangular `tq != tk` with empty rows), fallback
+/// shapes (`tq < 16`, `d = 32`), and long sequences (`T = 512`, `half_window in {32, 100}`) that
+/// exercise key-tile skipping on BOTH left and right sides.
+#[test]
+fn t1_flash_attention_bidirectional_window_matches_exact() {
+    let cases = [
+        // (b, h, hkv, d, tq, tk, mask)
+        (2usize, 8usize, 2usize, 64usize, 48usize, 48usize, AttnMask::BidirectionalWindow { half_window: 0 }),
+        (2, 8, 2, 64, 48, 48, AttnMask::BidirectionalWindow { half_window: 3 }),
+        (2, 8, 2, 128, 65, 65, AttnMask::BidirectionalWindow { half_window: 17 }),
+        (2, 8, 2, 256, 50, 50, AttnMask::BidirectionalWindow { half_window: 12 }),
+        (1, 4, 2, 512, 40, 40, AttnMask::BidirectionalWindow { half_window: 15 }),
+        // Large window >= T and u32::MAX (overflow guard on q_last + half_window + 1)
+        (1, 4, 2, 64, 40, 40, AttnMask::BidirectionalWindow { half_window: 600 }),
+        (1, 4, 2, 256, 40, 40, AttnMask::BidirectionalWindow { half_window: u32::MAX }),
+        // Rectangular tq > tk where trailing queries have zero visible keys (-> NaN)
+        (1, 4, 2, 64, 64, 40, AttnMask::BidirectionalWindow { half_window: 5 }),
+        (1, 4, 2, 256, 48, 24, AttnMask::BidirectionalWindow { half_window: 4 }),
+        // Long sequences exercising tile skipping on BOTH left and right sides
+        (1, 4, 2, 64, 512, 512, AttnMask::BidirectionalWindow { half_window: 32 }),
+        (1, 4, 2, 128, 512, 512, AttnMask::BidirectionalWindow { half_window: 100 }),
+        (1, 4, 2, 256, 512, 512, AttnMask::BidirectionalWindow { half_window: 32 }),
+        (1, 4, 2, 256, 512, 512, AttnMask::BidirectionalWindow { half_window: 100 }),
+        (1, 2, 1, 512, 512, 512, AttnMask::BidirectionalWindow { half_window: 32 }),
+        // Full bidirectional AttnMask::None across all T1 head dims
+        (1, 4, 2, 64, 256, 256, AttnMask::None),
+        (1, 4, 2, 128, 256, 256, AttnMask::None),
+        (1, 4, 2, 256, 256, 256, AttnMask::None),
+        (1, 2, 1, 512, 256, 256, AttnMask::None),
+    ];
+
+    for (b, h, hkv, d, tq, tk, mask) in cases {
+        let scale = (d as f32).recip().sqrt();
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.037).sin() * 0.7).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.053 + 0.2).cos() * 0.7).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.071 - 0.1).sin() * 0.7).collect();
+
+        for (q_dt, kv_dt, abs_tol, rel_tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2, 2e-2),
+            (Dtype::F32, Dtype::F16, 4e-3, 4e-3),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let fast = Array::try_fast_flash_attention(&q, &k, &v, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let exact = Array::try_attention(&q, &k, &v, scale, mask)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                abs_tol,
+                rel_tol,
+                &format!("T1 BiSWA D={d} Tq={tq} Tk={tk} mask={mask:?} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+
+    // Fallback paths for BidirectionalWindow (tq < 16 or D not in {64, 128, 256, 512}):
+    // must fall back to T2 exact attention and match bit-for-bit.
+    for (tq, tk, d, hw) in [(7usize, 32usize, 64usize, 3u32), (1, 16, 256, 4), (32, 32, 32, 5)] {
+        let (b, h, hkv) = (1usize, 4usize, 2usize);
+        let qv: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.043).sin() * 0.6).collect();
+        let kv: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.059).cos() * 0.6).collect();
+        let vv: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.071).sin() * 0.6).collect();
+        let q = Array::from_slice(&qv, &[b, h, tq, d], Device::Gpu).unwrap();
+        let k = Array::from_slice(&kv, &[b, hkv, tk, d], Device::Gpu).unwrap();
+        let v = Array::from_slice(&vv, &[b, hkv, tk, d], Device::Gpu).unwrap();
+        let mask = AttnMask::BidirectionalWindow { half_window: hw };
+        let scale = (d as f32).recip().sqrt();
+        let fast = Array::try_fast_flash_attention(&q, &k, &v, scale, mask).unwrap().to_bits().unwrap();
+        let exact = Array::try_attention(&q, &k, &v, scale, mask).unwrap().to_bits().unwrap();
+        assert_eq!(fast, exact, "BiSWA fallback tq={tq} tk={tk} d={d} hw={hw} must be bit-exact");
+    }
+
+    // Misaligned views (odd offsets and unaligned KV head strides) for BidirectionalWindow.
+    for (d, hw) in [(64usize, 18u32), (128, 20), (256, 24), (512, 24)] {
+        for (q_dt, kv_dt, tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3f32),
+            (Dtype::F16, Dtype::F16, 6e-3),
+            (Dtype::BF16, Dtype::BF16, 4e-2),
+        ] {
+            for stride_only in [false, true] {
+                let (h, hkv, tq, tk) = (4usize, 2usize, 70usize, 70usize);
+                let vals = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32) * seed).sin() * 0.7).collect() };
+                let odd = |n: usize, seed: f32, dt: Dtype| -> Array {
+                    let a = Array::from_slice(&vals(n + 1, seed), &[n + 1], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                    a.try_slice(0, 1, n + 1).unwrap()
+                };
+                let padded = |seed: f32, dt: Dtype| -> Array {
+                    let row = tk * d + 2;
+                    let a = Array::from_slice(&vals(hkv * row, seed), &[hkv, row], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                    a.try_slice(1, 0, tk * d).unwrap().try_reshape(&[1, hkv, tk, d]).unwrap()
+                };
+                let (q, k, v) = if stride_only {
+                    let q = Array::from_slice(&vals(h * tq * d, 0.013), &[1, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+                    (q, padded(0.017, kv_dt), padded(0.023, kv_dt))
+                } else {
+                    let q = odd(h * tq * d, 0.013, q_dt).try_reshape(&[1, h, tq, d]).unwrap();
+                    (
+                        q,
+                        odd(hkv * tk * d, 0.017, kv_dt).try_reshape(&[1, hkv, tk, d]).unwrap(),
+                        odd(hkv * tk * d, 0.023, kv_dt).try_reshape(&[1, hkv, tk, d]).unwrap(),
+                    )
+                };
+                let mask = AttnMask::BidirectionalWindow { half_window: hw };
+                let scale = (d as f32).recip().sqrt();
+                let fast = Array::try_fast_flash_attention(&q, &k, &v, scale, mask)
+                    .unwrap()
+                    .try_astype(Dtype::F32)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+                let exact = Array::try_attention(&q, &k, &v, scale, mask)
+                    .unwrap()
+                    .try_astype(Dtype::F32)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+                check_close(
+                    &fast,
+                    &exact,
+                    tol,
+                    tol,
+                    &format!("misaligned BiSWA D={d} hw={hw} {q_dt:?}/{kv_dt:?} stride_only={stride_only}"),
+                );
+            }
+        }
+    }
+
+    // Exact inclusive boundary check |i - j| <= half_window on BOTH left and right sides
+    // (exercises both narrow D=64 and wide D=256 kernels).
+    for d in [64usize, 256usize] {
+        let (t, hw, qi) = (256usize, 32usize, 128usize);
+        let qv: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.029).sin() * 0.6).collect();
+        let kv: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.041).cos() * 0.6).collect();
+        let vv: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.067).sin() * 0.6).collect();
+        let run_row = |v_mod: &[f32]| -> Vec<u32> {
+            let q = Array::from_slice(&qv, &[1, 1, t, d], Device::Gpu).unwrap();
+            let k = Array::from_slice(&kv, &[1, 1, t, d], Device::Gpu).unwrap();
+            let v = Array::from_slice(v_mod, &[1, 1, t, d], Device::Gpu).unwrap();
+            Array::try_fast_flash_attention(&q, &k, &v, (d as f32).recip().sqrt(), AttnMask::BidirectionalWindow { half_window: hw as u32 })
+                .unwrap()
+                .try_slice(2, qi, qi + 1)
+                .unwrap()
+                .to_bits()
+                .unwrap()
+        };
+        let base = run_row(&vv);
+        // Keys at distance hw + 1 (left and right) must be completely invisible.
+        for outside in [qi - hw - 1, qi + hw + 1] {
+            let mut vm = vv.clone();
+            for c in 0..d {
+                vm[outside * d + c] += 100.0;
+            }
+            assert_eq!(run_row(&vm), base, "D={d}: key {outside} outside half_window {hw} leaked into row {qi}");
+        }
+        // Keys at distance hw (left and right) must be visible.
+        for edge in [qi - hw, qi + hw] {
+            let mut vm = vv.clone();
+            for c in 0..d {
+                vm[edge * d + c] += 100.0;
+            }
+            assert_ne!(run_row(&vm), base, "D={d}: key {edge} at edge half_window {hw} was masked for row {qi}");
+        }
+    }
+}

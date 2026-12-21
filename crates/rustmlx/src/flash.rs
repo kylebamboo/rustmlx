@@ -129,7 +129,9 @@ impl Array {
     }
 
     /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16` for
-    /// `D in {64, 128, 256, 512}`, and split-K decode P·V for `Tq <= 4, Tk >= 512`).
+    /// `D in {64, 128, 256, 512}` supporting full bidirectional, causal, and symmetric
+    /// `AttnMask::BidirectionalWindow`, plus split-K decode P·V for `Tq <= 4`). Falls back to
+    /// T2 exact/flash attention when `Tq < 16` or `D` is outside `{64, 128, 256, 512}`.
     pub fn try_fast_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         q.require_float("fast flash attention")?;
         let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
@@ -151,7 +153,9 @@ impl Array {
             )));
         }
         kernels::row_len(ks[2])?;
-        refuse_bidirectional_window("fast flash attention", mask)?;
+        if dv != d {
+            refuse_bidirectional_window("asymmetric fast flash attention", mask)?;
+        }
         if let AttnMask::Causal { offset, .. } = mask
             && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
         {
@@ -195,6 +199,7 @@ impl Array {
             && q.device() == crate::Device::Gpu
             && matches!(d, 64 | 128 | 256 | 512)
             && k.dtype() != Dtype::U32
+            && !matches!(mask, AttnMask::BidirectionalWindow { .. })
             && o.shape() == [b, h, 1, d];
         // everything the encoder needs, decided here: hardware simdgroup matrices and head-strided K/V
         let strided = |ins: &[Array]| matches!((kv_head_stride(ins[1].shape(), ins[1].strides()), kv_head_stride(ins[2].shape(), ins[2].strides())), (Some(a), Some(b)) if a == b);
@@ -322,9 +327,10 @@ impl Array {
     }
 }
 
-/// The flash kernels implement only the causal (optionally windowed) mask: a symmetric
-/// bidirectional window would run as a causal one on the GPU while the CPU stream honours it,
-/// so it is refused on every device. Encoders use [`Array::try_attention`] for it.
+/// The T2 opt-in flash kernels, asymmetric (`DK=192, DV=128`), and Q8 decode kernels implement
+/// only full/causal masks: a symmetric bidirectional window would run as causal on the GPU while
+/// the CPU stream honours it, so it is refused on every device. Encoders use [`Array::try_attention`]
+/// (Exact) or [`Array::try_fast_flash_attention`] (Fast) for it.
 fn refuse_bidirectional_window(what: &str, mask: AttnMask) -> Result<()> {
     match mask {
         AttnMask::BidirectionalWindow { .. } => Err(Error::Unsupported(format!(
