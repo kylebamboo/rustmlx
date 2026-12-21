@@ -39,6 +39,13 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
 - **Speed:** MLA matrix decode kernel (GLM-4.7-Flash +30% at 32k), Qwen4 prefill (about 1.44 to 1.5k tok/s), gpt-oss split-K rel-sink decode attention, Muse and Gemma 4 fusions ([PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md)).
 - **Memory and tooling:** KV reserve hint with 4096-row growth steps; repeatable benchmark matrix (`scripts/bench_matrix.py`); GPU shader-archive cache lint in `make lint` ([developing.md](developing.md)).
 
+## Shipped since 0.4.0 (on `main`)
+
+- **Models & formats:** Liquid AI LFM2-8B-A1B (`lfm2moe` and dense `lfm2`, [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md)); GGUF `NVFP4`, `Q1_0`, `Q2_0`, and `PTQ1_0` (Exact, Fast, and encoders; [QUANT_LAYOUT.md](QUANT_LAYOUT.md)); fail-closed refusal for `prism.hadamard.*` rotated GGUFs.
+- **Serving ingress:** dual-lane blocking HTTP ingress (`serve/ingress.rs`) across single-model, router, and encoder servers — dedicated control lane (`/health`, `/metrics`, `/v1/models`, `/slots`, lifecycle), `total_slots + max_queue_depth` generation worker sizing with endpoint-native `429` + `Retry-After: 1`, blocking `accept()` with loopback-safe wakeup, and whole-request `408` read deadlines.
+- **Fast-tier kernels & encoders:** register-resident Fast flash prefill for `D ∈ {64, 128, 256, 512}` (`flash_attn_t1.metal`, `flash_attn_wide_t1.metal`), including symmetric `AttnMask::BidirectionalWindow` tile-skipping on both sides routed for ModernBERT and EmbeddingGemma under `ExecMode::Fast`; gpt-oss Fast MoE decode bias + clamped `swiglu_oai` fusion; Inkling 2 decode (`t <= 4`) wired to split-K `t1_attn_rel_sink_decode`.
+- **Correctness & hygiene:** fixed massive-activation catastrophic cancellation in T1 `Q4_K`, `Q5_K`, and `Q6_K` decode kernels (`~1.6e-5..3.2e-5` → `~2.1e-8..2.6e-8`); `EPT = D / 32` alignment gate and `simdgroup_f16_f32` cleanup in `fast_rel_sink.rs`; Q4_0 doc cleanup; `tests/tool_formats/` split and Nemotron string-arguments retry coverage.
+
 ## Open items within the shipped capabilities
 
 Left (GGUF):
@@ -60,6 +67,13 @@ Hybrid linear attention (Qwen3.5): open issues in [LINEAR_ATTENTION.md](LINEAR_A
 recurrence is the only schedule; a faster prefill needs a proof of identical bits (FP_CONTRACT_LINEAR_ATTENTION.md).
 
 ## What remains (prioritised)
+
+### Next parallel wave (disjoint, ready to pick up)
+
+- **Cross-encoder reranking (`/v1/rerank`)** on `BertModel` (`Tokenizer::encode_pair`, `cls.*` GGUF, classification head) — item 4 below.
+- **HF → GGUF export for encoders** (`modules.json`, inverse encoder tensor maps, WordPiece/Unigram writers) — item 4 below.
+- **MTP polish & batched DeepSeek2 / Glm5Next verify** (`--mtp-min-accept`, per-model avg-accept-length gauge in `/metrics`, `nn/batch_decode.rs`) — item 5 below.
+- **Memory & mapped weights:** `KvCache::shrink_to_fit` / `shrink_to` ([COMPACTION.md](COMPACTION.md)) and/or lifting the 16 GiB view window + mappable `Q6_K` layout for Mistral Small 4 — Open items & item 8 below.
 
 1. **Serving internals:** ragged `B > 1` batched decode (up to 16 slots per weight read) and dual-lane blocking HTTP ingress (`serve/ingress.rs`: dedicated control lane, `total_slots + max_queue_depth` sizing with `429` + `Retry-After`, blocking `accept()`, and whole-request `408` read deadline) already ship; what is left:
    - **Paged KV in serve (Plan E):** `kvcache::PagedKvPool` (refcounted 256-token blocks, CoW) exists as a library primitive, but serve slots still use one contiguous `KvCache` each plus the radix prefix cache, and no attention kernel reads through a block table.
