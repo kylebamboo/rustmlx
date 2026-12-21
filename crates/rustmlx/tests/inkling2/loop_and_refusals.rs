@@ -87,6 +87,80 @@ fn synthetic_inkling2_loop_gpu_eq_cpu_and_cache_modes() {
     assert_eq!(bits(&yg_nl), bits(&yc_nl), "non-looped inkling2 GPU != CPU");
 }
 
+/// Inkling 2 `ExecMode::Fast` decode (`t = 1` and `t = 2..=4`) routes to `FastRelSinkAttention`
+/// (taking the split-K `t1_attn_rel_sink_decode_d64` kernel) and matches `ExecMode::Exact`.
+#[test]
+fn inkling2_fast_decode_uses_rel_sink_decode_and_matches_exact() {
+    let tmp = TmpPath::dir("rustmlx_inkling2", "fast_dec");
+    let path = tmp.join("synth_d64.gguf");
+    write_synth_inkling_gguf(
+        &path,
+        &SynthInklingOpts {
+            dims_override: Some((64, 2, 1, 64)),
+            ..Default::default()
+        },
+    );
+
+    let me = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let mut mf = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    mf.exec_mode = rustmlx::ExecMode::Fast;
+    let slots = me.inkling2.as_ref().unwrap().config.cache_slots();
+
+    let count_op = |a: &Array, name: &str| -> usize {
+        rustmlx::graph_stats(&[a]).into_iter().find(|(n, _)| n == name).map_or(0, |(_, c)| c)
+    };
+
+    // Graph wiring check: Fast emits FastRelSinkAttention for t <= 4 and t >= 16, exact prim for t = 5..15.
+    for (t, want_fast) in [(1usize, slots), (2, slots), (4, slots), (5, 0), (16, slots)] {
+        let toks: Vec<u32> = (0..t as u32).map(|i| (i * 3 + 1) % 45).collect();
+        let hf = mf.hidden_states(&toks).unwrap();
+        assert_eq!(
+            count_op(&hf, "FastRelSinkAttention"),
+            want_fast,
+            "Fast Inkling 2 t={t}: expected {want_fast} FastRelSinkAttention nodes"
+        );
+        let he = me.hidden_states(&toks).unwrap();
+        assert_eq!(count_op(&he, "FastRelSinkAttention"), 0, "Exact must never emit FastRelSinkAttention");
+    }
+
+    // 1. Exact-prefilled KV/conv cache -> Fast vs Exact decode (`t = 1`, `t = 2..=4`): isolates the
+    //    split-K `t1_attn_rel_sink_decode_d64` decode path from half8x8 prefill drift.
+    let f32_kv = KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() };
+    let prompt: Vec<u32> = (0..18u32).map(|i| (i * 5 + 2) % 45).collect();
+    let mut ce = me.new_cache_with(f32_kv).unwrap();
+    let mut cf = me.new_cache_with(f32_kv).unwrap();
+    let _ = me.forward(&prompt, &mut ce, true).unwrap().to_vec().unwrap();
+    let _ = me.forward(&prompt, &mut cf, true).unwrap().to_vec().unwrap();
+
+    for step in [&[7u32][..], &[13], &[4, 21], &[9, 15, 29], &[2, 11, 24, 38]] {
+        let le = me.forward(step, &mut ce, false).unwrap().to_vec().unwrap();
+        let lf = mf.forward(step, &mut cf, false).unwrap().to_vec().unwrap();
+        assert_eq!(le.len(), lf.len());
+        let scale = le.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+        let max_err = le
+            .iter()
+            .zip(&lf)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs() / scale));
+        assert!(max_err < 1e-3, "Inkling 2 Fast decode (identical prefill) t={} max_rel_err={max_err}", step.len());
+    }
+
+    // 2. End-to-end Fast prefill (18 tokens -> T1 Flash prefill) + Fast decode (`t = 1..=4`) vs Exact.
+    let mut ce2 = me.new_cache_with(f32_kv).unwrap();
+    let mut cf2 = mf.new_cache_with(f32_kv).unwrap();
+    let _ = me.forward(&prompt, &mut ce2, true).unwrap().to_vec().unwrap();
+    let _ = mf.forward(&prompt, &mut cf2, true).unwrap().to_vec().unwrap();
+    for step in [&[7u32][..], &[4, 21], &[2, 11, 24, 38]] {
+        let le = me.forward(step, &mut ce2, false).unwrap().to_vec().unwrap();
+        let lf = mf.forward(step, &mut cf2, false).unwrap().to_vec().unwrap();
+        let scale = le.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+        let max_err = le
+            .iter()
+            .zip(&lf)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs() / scale));
+        assert!(max_err < 5e-2, "Inkling 2 Fast prefill+decode t={} max_rel_err={max_err}", step.len());
+    }
+}
+
 #[test]
 fn non_equivalent_mutations_change_logits() {
     let tmp = TmpPath::dir("rustmlx_inkling2", "mut");

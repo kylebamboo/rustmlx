@@ -176,7 +176,9 @@ fn run_layer(
     } else {
         (0, cfg.relative_extent)
     };
-    let use_fast_rel = model.exec_mode == crate::ExecMode::Fast && t >= 16;
+    // Decode (t <= 4) takes the split-K rel-sink kernel; prefill (t >= 16) takes Flash prefill;
+    // 5..15 keeps the differentiable exact prim (matching gpt_oss.rs).
+    let use_fast_rel = model.exec_mode == crate::ExecMode::Fast && (t <= 4 || t >= 16);
     let attn_ctx = match state.cache {
         None => {
             if use_fast_rel {

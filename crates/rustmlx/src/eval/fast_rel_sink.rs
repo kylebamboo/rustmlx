@@ -5,7 +5,7 @@ use super::NodeEncoder;
 use super::fast_attn::T1_FLASH_MIN_TQ;
 use crate::alloc::Storage;
 use crate::array::Array;
-use crate::layout::kv_head_stride;
+use crate::layout::{is_row_major, kv_head_stride};
 use crate::{Error, Result};
 use kernels::metal::MTLSize;
 use std::sync::Arc;
@@ -54,8 +54,10 @@ impl T1RelSinkParams {
 }
 
 /// Encode `Prim::FastRelSinkAttention` on GPU via `t1_attn_rel_sink_prefill_d{64,128,256}_{dt}`
-/// when `Tq >= 16`, or the split-K `t1_attn_rel_sink_decode_d{D}_{dt}` + `_reduce` when `Tq <= 4`
-/// (`D in {64, 128, 256}`, K/V head-strided and 4-element aligned), else the T2 `inkling2::encode_rel_sink_gpu`.
+/// when `Tq >= 16` (`simdgroup_f16_f32`), or the split-K `t1_attn_rel_sink_decode_d{D}_{dt}` +
+/// `_reduce` when `Tq <= 4` (`D in {64, 128, 256}`, K/V head-strided and `EPT = D / 32` element
+/// aligned for `vec<KVT, EPT>` loads: 2/4/8 elements for D=64/128/256; only uses `simd_sum`, no
+/// `simdgroup_f16_f32` required), else the T2 `inkling2::encode_rel_sink_gpu`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_rel_sink_gpu(
     ctx: &kernels::Context,
@@ -75,13 +77,21 @@ pub(crate) fn encode_rel_sink_gpu(
         return Err(Error::Internal("FastRelSinkAttention K is not 4-D".into()));
     };
 
+    // Decode loads `vec<KVT, EPT>` where `EPT = D / 32` (2 for D=64, 4 for D=128, 8 for D=256),
+    // requiring `EPT`-element alignment on `k_off`, `v_off`, and `kv_hs`. Prefill uses scalar
+    // global loads + `simdgroup_half8x8`, so it needs `simdgroup_f16_f32` but no vector alignment.
+    let ept = d / 32;
     let kv_hs = match (kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())) {
         (Some(ks), Some(vs))
             if ks == vs
-                && ctx.caps.simdgroup_f16_f32
-                && (tq >= T1_FLASH_MIN_TQ
-                    || (tq <= REL_DECODE_MAX_TQ && k.offset() % 4 == 0 && v.offset() % 4 == 0 && ks % 4 == 0))
-                && matches!(d, 64 | 128 | 256) =>
+                && is_row_major(q.shape(), q.strides())
+                && is_row_major(rt.shape(), rt.strides())
+                && matches!(d, 64 | 128 | 256)
+                && ((tq >= T1_FLASH_MIN_TQ && ctx.caps.simdgroup_f16_f32)
+                    || (tq <= REL_DECODE_MAX_TQ
+                        && k.offset().is_multiple_of(ept)
+                        && v.offset().is_multiple_of(ept)
+                        && ks.is_multiple_of(ept))) =>
         {
             ks as u64
         }

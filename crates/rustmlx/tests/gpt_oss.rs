@@ -286,6 +286,56 @@ fn gpt_oss_forward_matches_reference_on_both_streams_and_cache_modes() {
     assert!(ef < 2e-2, "fast tier error {ef}");
 }
 
+/// gpt-oss Fast-tier decode (`t = 1` and `t = 2..=4`) uses the fused `FastGatherGgufSwiGluOai`
+/// and `FastGatherGgufMatmulBias` kernels on every layer, produces strictly fewer graph ops than
+/// Exact decode, and matches Exact logits closely while leaving `ExecMode::Exact` untouched.
+#[test]
+fn gpt_oss_fast_decode_fuses_moe_epilogues_and_matches_exact() {
+    let dir = TmpPath::dir("rustmlx_gpt_oss", "fast_dec");
+    let path = dir.join("gpt_oss.gguf");
+    write_synth(&path);
+
+    let me = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let mut mf = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    mf.exec_mode = ExecMode::Fast;
+
+    let count_op = |a: &Array, name: &str| -> usize {
+        rustmlx::graph_stats(&[a]).into_iter().find(|(n, _)| n == name).map_or(0, |(_, c)| c)
+    };
+    let total_nodes = |a: &Array| -> usize {
+        rustmlx::graph_stats(&[a]).into_iter().map(|(_, c)| c).sum()
+    };
+
+    // Inspect a t=1 decode graph: Fast must use both fused MoE epilogues and far fewer ops.
+    let h_exact = me.hidden_states(&[7u32]).unwrap();
+    let h_fast = mf.hidden_states(&[7u32]).unwrap();
+    assert_eq!(count_op(&h_exact, "FastGatherGgufSwiGluOai"), 0, "Exact must never emit FastGatherGgufSwiGluOai");
+    assert_eq!(count_op(&h_exact, "FastGatherGgufMatmulBias"), 0, "Exact must never emit FastGatherGgufMatmulBias");
+    assert_eq!(count_op(&h_fast, "FastGatherGgufSwiGluOai"), L, "Fast decode must fuse gate+up+bias+swiglu_oai per layer");
+    assert_eq!(count_op(&h_fast, "FastGatherGgufMatmulBias"), L, "Fast decode must fuse down+bias per layer");
+    assert!(
+        total_nodes(&h_fast) + 12 * L <= total_nodes(&h_exact),
+        "Fast decode graph ({}) should eliminate >= 12 nodes/layer vs Exact ({})",
+        total_nodes(&h_fast),
+        total_nodes(&h_exact)
+    );
+
+    // Cached prefill + token-by-token decode (t=1) and multi-token decode (t=2, t=4): Fast vs Exact.
+    let f32_kv = KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() };
+    let mut ce = me.new_cache_with(f32_kv).unwrap();
+    let mut cf = mf.new_cache_with(f32_kv).unwrap();
+    let prompt = [3u32, 17, 40, 9, 22, 31];
+    let _ = me.forward(&prompt, &mut ce, true).unwrap().to_vec().unwrap();
+    let _ = mf.forward(&prompt, &mut cf, true).unwrap().to_vec().unwrap();
+
+    for step in [&[5u32][..], &[44], &[12, 28], &[1, 19, 35, 6]] {
+        let le = me.forward(step, &mut ce, false).unwrap().to_vec().unwrap();
+        let lf = mf.forward(step, &mut cf, false).unwrap().to_vec().unwrap();
+        let err = max_rel_err(&lf, &le.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        assert!(err < 1e-2, "gpt-oss Fast decode len={} max_rel_err={err}", step.len());
+    }
+}
+
 #[test]
 fn swiglu_oai_and_selected_softmax_match_hand_values() {
     let g = [-9.0f32, -1.0, 0.0, 0.5, 3.0, 7.0, 7.5, 20.0];

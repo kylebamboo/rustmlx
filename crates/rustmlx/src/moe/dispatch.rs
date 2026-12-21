@@ -139,6 +139,26 @@ pub(crate) fn encode_gpu(
             let fallback = if is_geglu { Prim::GatherGgufGeglu(fmt) } else { Prim::GatherGgufSwiGlu(fmt) };
             encode_gpu((ctx, enc), fallback, node, inputs, ins, out, bucket)
         }
+        Prim::FastGatherGgufSwiGluOai { fmt, alpha_bits, limit_bits } => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, k, e) = (node.shape()[2], x.shape()[2], inputs[2].shape()[0]);
+            let rows = x.shape()[0] * x.shape()[1];
+            let mut p = gather_params(x, idx, e, n, k)?;
+            p.w_es = gguf_expert_rows(&inputs[2])?;
+            super::fast_dispatch::encode_oai(
+                ctx, enc, fmt, alpha_bits, limit_bits, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+            )
+        }
+        Prim::FastGatherGgufMatmulBias(fmt) => {
+            let (x, idx) = (&inputs[0], &inputs[1]);
+            let (n, k, e) = (node.shape()[2], x.shape()[2], inputs[2].shape()[0]);
+            let rows = x.shape()[0] * x.shape()[1];
+            let mut p = gather_params(x, idx, e, n, k)?;
+            p.w_es = gguf_expert_rows(&inputs[2])?;
+            super::fast_dispatch::encode_qmv_bias(
+                ctx, enc, fmt, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+            )
+        }
         Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (n, k) = (node.shape()[2], x.shape()[2]);

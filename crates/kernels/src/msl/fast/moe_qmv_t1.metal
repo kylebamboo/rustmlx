@@ -1,6 +1,6 @@
-// Tier T1 coalesced K-parallel MoE GGUF QMV (`ExecMode::Fast`, decode `rows <= 15`):
-//   - `t1_moe_gguf_qmv_<fmt>_<dt>`: single gathered GGUF expert matvec (`down_proj`)
-//   - `t1_moe_gguf_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1)`
+// Tier T1 coalesced K-parallel MoE GGUF QMV (`ExecMode::Fast`, decode `rows < 32`):
+//   - `t1_moe_gguf_qmv_<fmt>_<dt>`: single gathered GGUF expert matvec (`down_proj`, optional expert bias when `aux==1`)
+//   - `t1_moe_gguf_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1) | biased swiglu_oai (aux==2)`
 // 128 threads (4 SGs), NR = 2 output columns/SG = 8 columns/TG, 0 SRAM, 0 TG barriers.
 // Grid: `(ceil(N / 8), rows, 1)`.
 
@@ -36,13 +36,14 @@ static inline void t1_moe_load_seg_words(device const uint* QS, ulong qbase, thr
 
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_qmv(
-    device const T*               X   [[buffer(0)]],
-    device const uint*            QS  [[buffer(1)]],
-    device const uint*            MT  [[buffer(2)]],
-    device T*                     Y   [[buffer(4)]],
-    constant T1MoeGatherParams&   P   [[buffer(5)]],
-    device const uint*            IDX [[buffer(6)]],
-    uint3                         tg  [[threadgroup_position_in_grid]],
+    device const T*               X    [[buffer(0)]],
+    device const uint*            QS   [[buffer(1)]],
+    device const uint*            MT   [[buffer(2)]],
+    device const T*               BIAS [[buffer(3)]],
+    device T*                     Y    [[buffer(4)]],
+    constant T1MoeGatherParams&   P    [[buffer(5)]],
+    device const uint*            IDX  [[buffer(6)]],
+    uint3                         tg   [[threadgroup_position_in_grid]],
     uint                          sg_id [[simdgroup_index_in_threadgroup]],
     uint                          lane  [[thread_index_in_simdgroup]]
 ) {
@@ -109,10 +110,13 @@ template <typename T, typename F>
         }
     }
 
+    const bool has_bias = (P.aux != 0u);
+    const ulong b_base = has_bias ? (ulong(e) * P.n) : 0ul;
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-        const float sum = simd_sum(acc[r]);
+        float sum = simd_sum(acc[r]);
         const uint col = n_base + r;
         if (lane == 0u && col < P.n) {
+            if (has_bias) sum += t1_to_f32(BIAS[b_base + col]);
             Y[ulong(row) * P.n + col] = t1_from_f32<T>(sum);
         }
     }
@@ -120,17 +124,19 @@ template <typename T, typename F>
 
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_qmv_act(
-    device const T*               X    [[buffer(0)]],
-    device const uint*            G_QS [[buffer(1)]],
-    device const uint*            G_MT [[buffer(2)]],
-    device const uint*            U_QS [[buffer(3)]],
-    device const uint*            U_MT [[buffer(4)]],
-    device T*                     Y    [[buffer(5)]],
-    constant T1MoeGatherParams&   P    [[buffer(6)]],
-    device const uint*            IDX  [[buffer(7)]],
-    uint3                         tg   [[threadgroup_position_in_grid]],
-    uint                          sg_id [[simdgroup_index_in_threadgroup]],
-    uint                          lane  [[thread_index_in_simdgroup]]
+    device const T*               X      [[buffer(0)]],
+    device const uint*            G_QS   [[buffer(1)]],
+    device const uint*            G_MT   [[buffer(2)]],
+    device const uint*            U_QS   [[buffer(3)]],
+    device const uint*            U_MT   [[buffer(4)]],
+    device T*                     Y      [[buffer(5)]],
+    constant T1MoeGatherParams&   P      [[buffer(6)]],
+    device const uint*            IDX    [[buffer(7)]],
+    device const T*               G_BIAS [[buffer(8)]],
+    device const T*               U_BIAS [[buffer(9)]],
+    uint3                         tg     [[threadgroup_position_in_grid]],
+    uint                          sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                          lane   [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2;
     constexpr uint W_PER_SEG = 16u / F::PER;
@@ -213,19 +219,33 @@ template <typename T, typename F>
         }
     }
 
+    const bool is_oai = (P.aux == 2u);
+    const ulong b_base = is_oai ? (ulong(e) * P.n) : 0ul;
+    const float oai_alpha = is_oai ? as_type<float>(uint(P.w_ns)) : 0.0f;
+    const float oai_limit = is_oai ? as_type<float>(uint(P.w_ks)) : 0.0f;
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const float g = simd_sum(acc_g[r]);
         const float u = simd_sum(acc_u[r]);
         const uint col = n_base + r;
         if (lane == 0u && col < P.n) {
-            float act;
-            if (P.aux != 0u) {
-                const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-                act = 0.5f * g * (1.0f + fast::tanh(clamp(inner, -15.0f, 15.0f)));
+            float out_v;
+            if (is_oai) {
+                const float x = min(g + t1_to_f32(G_BIAS[b_base + col]), oai_limit);
+                const float y = clamp(u + t1_to_f32(U_BIAS[b_base + col]), -oai_limit, oai_limit);
+                const float ax = oai_alpha * x;
+                const float glu = (ax < -80.0f) ? 0.0f : (x / (1.0f + fast::exp(-ax)));
+                out_v = glu * (y + 1.0f);
             } else {
-                act = (g >= -80.0f) ? (g / (1.0f + fast::exp(-g))) : 0.0f;
+                float act;
+                if (P.aux != 0u) {
+                    const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+                    act = 0.5f * g * (1.0f + fast::tanh(clamp(inner, -15.0f, 15.0f)));
+                } else {
+                    act = (g >= -80.0f) ? (g / (1.0f + fast::exp(-g))) : 0.0f;
+                }
+                out_v = act * u;
             }
-            Y[ulong(row) * P.n + col] = t1_from_f32<T>(act * u);
+            Y[ulong(row) * P.n + col] = t1_from_f32<T>(out_v);
         }
     }
 }
@@ -233,13 +253,14 @@ template <typename T, typename F>
 #define RX_T1_MOE_QMV_INST(FTAG, FTYPE, DTAG, DTYPE)                                               \
     template [[host_name("t1_moe_gguf_qmv_" #FTAG "_" #DTAG)]]                                     \
     [[kernel]] void t1_moe_gguf_qmv<DTYPE, FTYPE>(                                                 \
-        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
-        constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);                       \
+        device const DTYPE*, device const uint*, device const uint*, device const DTYPE*,          \
+        device DTYPE*, constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);        \
     template [[host_name("t1_moe_gguf_qmv_act_" #FTAG "_" #DTAG)]]                                 \
     [[kernel]] void t1_moe_gguf_qmv_act<DTYPE, FTYPE>(                                             \
         device const DTYPE*, device const uint*, device const uint*,                               \
         device const uint*, device const uint*, device DTYPE*,                                     \
-        constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);
+        constant T1MoeGatherParams&, device const uint*,                                           \
+        device const DTYPE*, device const DTYPE*, uint3, uint, uint);
 
 #define RX_T1_MOE_QMV_FMT(FTAG, FTYPE)                                                             \
     RX_T1_MOE_QMV_INST(FTAG, FTYPE, f32, float)                                                    \

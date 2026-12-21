@@ -91,6 +91,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
         Prim::FastGatherGgufAct { .. } => "t1_moe_gguf_qmv_act".into(),
+        Prim::FastGatherGgufSwiGluOai { .. } => "t1_moe_gguf_qmv_oai".into(),
+        Prim::FastGatherGgufMatmulBias(_) => "t1_moe_gguf_qmv_bias".into(),
         Prim::FastFlashAttention { .. } => "t1_flash_attn".into(),
         Prim::FastFlashDecodeBatch { .. } => "t1_flash_decode_batch".into(),
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),

@@ -74,7 +74,7 @@ pub fn route_softmax_selected(logits: &Array, top_k: usize, dt: Dtype) -> Result
 }
 
 /// `y [T, k, N] + bias[idx]` with `bias [E, N]`.
-fn add_expert_bias(y: &Array, bias: &Array, idx: &Array) -> Result<Array> {
+pub(crate) fn add_expert_bias(y: &Array, bias: &Array, idx: &Array) -> Result<Array> {
     let &[t, k, n] = y.shape() else {
         return Err(Error::Internal(format!("expert output {:?} is not [T, k, N]", y.shape())));
     };
@@ -91,10 +91,30 @@ fn moe_ffn(model: &LlamaModel, layer: usize, ex: &GptOssLayerExtra, h: &Array, t
     let logits = moe.router.forward_with(h, mm)?;
     let (idx, w) = route_softmax_selected(&logits, top_k, h.dtype())?;
     let hb = h.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
-    let g = add_expert_bias(&moe.gate.forward_with(&hb, &idx, mm)?, &ex.gate_bias, &idx)?;
-    let u = add_expert_bias(&moe.up.forward_with(&hb, &idx, mm)?, &ex.up_bias, &idx)?;
-    let a = swiglu_oai(&g, &u, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?;
-    let y = add_expert_bias(&moe.down.forward_with(&a, &idx, mm)?, &ex.down_bias, &idx)?;
+    let a = match (mm, &moe.gate, &moe.up) {
+        (MatmulImpl::Fast, Experts::Gguf { w: gw }, Experts::Gguf { w: uw }) => {
+            hb.try_fast_gather_gguf_swiglu_oai(
+                &idx,
+                gw,
+                uw,
+                &ex.gate_bias,
+                &ex.up_bias,
+                SWIGLU_OAI_ALPHA,
+                SWIGLU_OAI_LIMIT,
+            )?
+        }
+        _ => {
+            let g = add_expert_bias(&moe.gate.forward_with(&hb, &idx, mm)?, &ex.gate_bias, &idx)?;
+            let u = add_expert_bias(&moe.up.forward_with(&hb, &idx, mm)?, &ex.up_bias, &idx)?;
+            swiglu_oai(&g, &u, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?
+        }
+    };
+    let y = match (mm, &moe.down) {
+        (MatmulImpl::Fast, Experts::Gguf { w: dw }) => {
+            a.try_fast_gather_gguf_matmul_bias(&idx, dw, &ex.down_bias)?
+        }
+        _ => add_expert_bias(&moe.down.forward_with(&a, &idx, mm)?, &ex.down_bias, &idx)?,
+    };
     combine(&w, &y)
 }
 

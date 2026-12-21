@@ -55,6 +55,8 @@ struct SynthInklingOpts {
     dyn_conv_scale: f32,
     extra_tensor: Option<(&'static str, GgmlType, Vec<usize>)>,
     vocab_unpadded_override: Option<u32>,
+    /// Optional override for `(d, h, hkv, hd)` (default `(32, 4, 2, 8)`).
+    dims_override: Option<(usize, usize, usize, usize)>,
 }
 
 impl Default for SynthInklingOpts {
@@ -72,6 +74,7 @@ impl Default for SynthInklingOpts {
             dyn_conv_scale: 1.0,
             extra_tensor: None,
             vocab_unpadded_override: None,
+            dims_override: None,
         }
     }
 }
@@ -107,7 +110,8 @@ fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
 
 fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
     let arch = o.arch;
-    let (d, h, hkv, hd, d_rel, rel_ext, swa_w) = (32usize, 4usize, 2usize, 8usize, 4usize, 8usize, 4usize);
+    let (d, h, hkv, hd) = o.dims_override.unwrap_or((32, 4, 2, 8));
+    let (d_rel, rel_ext, swa_w) = (4usize, 8usize, 4usize);
     let (n_layers, res_blk, k_conv) = (6usize, 2usize, 4usize);
     let (n_exp, top_k, im) = (4usize, 2usize, 32usize);
     let (v_pad, v_unpad_real) = (64usize, 50usize);

@@ -150,6 +150,12 @@ pub(crate) enum Prim {
     GatherGgufGeglu(reference::gguf::GgufFormat),
     /// Tier T1 coalesced K-parallel fused MoE `gate + up + SwiGLU|GeGLU` (`ExecMode::Fast`, decode).
     FastGatherGgufAct { fmt: reference::gguf::GgufFormat, is_geglu: bool },
+    /// Tier T1 coalesced K-parallel fused MoE `gate + gate_bias + up + up_bias + swiglu_oai`
+    /// (`ExecMode::Fast`, gpt-oss decode); inputs `[x, idx, g_qs, g_meta, u_qs, u_meta, g_bias, u_bias]`.
+    FastGatherGgufSwiGluOai { fmt: reference::gguf::GgufFormat, alpha_bits: u32, limit_bits: u32 },
+    /// Tier T1 coalesced K-parallel fused MoE `gather_gguf_matmul + expert bias`
+    /// (`ExecMode::Fast`, gpt-oss decode); inputs `[x, idx, qs, meta, bias]`.
+    FastGatherGgufMatmulBias(reference::gguf::GgufFormat),
     /// Multi-token MoE slot combine: `out[t, d] = sum_{j=0..k-1} w[t, j] * y[t, j, d]`;
     /// inputs `[w [T, k], y [T, k, D]] -> [T, D]` (0-ULP identical to `matmul(w [T, 1, k], y)`).
     MoeCombine,

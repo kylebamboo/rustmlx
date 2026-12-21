@@ -199,6 +199,8 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastQsaAttention { .. } => [21, 0],
         Prim::FastRelSinkAttention { .. } => [22, 0],
         Prim::FastGatherGgufAct { fmt, .. } => [23, fmt as u8],
+        Prim::FastGatherGgufSwiGluOai { fmt, .. } => [38, fmt as u8],
+        Prim::FastGatherGgufMatmulBias(fmt) => [39, fmt as u8],
         Prim::FastGgufAct { fmt, .. } => [24, fmt as u8],
         Prim::MlaAttention { .. } => [25, 0],
         Prim::FastMlaAttention { .. } => [26, 0],

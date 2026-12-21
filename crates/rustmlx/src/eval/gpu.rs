@@ -454,7 +454,9 @@ pub(super) fn encode_gpu(
         | Prim::GatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_)
-        | Prim::FastGatherGgufAct { .. } => {
+        | Prim::FastGatherGgufAct { .. }
+        | Prim::FastGatherGgufSwiGluOai { .. }
+        | Prim::FastGatherGgufMatmulBias(_) => {
             dispatches = crate::moe::encode_gpu((ctx, enc), prim, node, inputs, ins, out, moe_bucket)?;
         }
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => {

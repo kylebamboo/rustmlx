@@ -119,6 +119,61 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 Ok(g.iter().zip(&u).map(|(&a, &b)| odt.store(reference::elementwise::swiglu_f32(odt.load(a), odt.load(b)))).collect())
             }
         }
+        Prim::FastGatherGgufSwiGluOai { fmt, alpha_bits, limit_bits } => {
+            use reference::elementwise::{BinaryOp, binary_f32};
+            use reference::ops::{add, div, mul};
+            let part = |j: usize| {
+                let i = [inputs[0].clone(), inputs[1].clone(), inputs[j].clone(), inputs[j + 1].clone()];
+                let s = [ins[0].clone(), ins[1].clone(), ins[j].clone(), ins[j + 1].clone()];
+                run_cpu(Prim::GatherGgufMatmul(fmt), node, &i, &s)
+            };
+            let (g, u) = (part(2)?, part(4)?);
+            let (idx, gb_arr, ub_arr) = (&inputs[1], &inputs[6], &inputs[7]);
+            let (ib, gbb, ubb) = (bits_of(&ins[1], idx)?, bits_of(&ins[6], gb_arr)?, bits_of(&ins[7], ub_arr)?);
+            let (e_count, n) = (inputs[2].shape()[0], node.shape()[2]);
+            let (alpha, limit) = (f32::from_bits(alpha_bits), f32::from_bits(limit_bits));
+            let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
+            let nan = odt.canonical_nan().unwrap_or(0);
+            let mut out = Vec::with_capacity(rows * n);
+            for r in 0..rows {
+                let e = ib[idx.offset() + r] as usize;
+                if e >= e_count {
+                    out.extend(std::iter::repeat_n(nan, n));
+                    continue;
+                }
+                for c in 0..n {
+                    let gv = add(odt.load(g[r * n + c]), odt.load(gbb[gb_arr.offset() + e * n + c]));
+                    let uv = add(odt.load(u[r * n + c]), odt.load(ubb[ub_arr.offset() + e * n + c]));
+                    let x = binary_f32(BinaryOp::Minimum, gv, limit);
+                    let y = binary_f32(BinaryOp::Maximum, binary_f32(BinaryOp::Minimum, uv, limit), -limit);
+                    let e_val = reference::math::exp_f32(-mul(alpha, x));
+                    let glu = div(x, add(1.0, e_val));
+                    out.push(odt.store(mul(glu, add(y, 1.0))));
+                }
+            }
+            Ok(out)
+        }
+        Prim::FastGatherGgufMatmulBias(fmt) => {
+            let i = [inputs[0].clone(), inputs[1].clone(), inputs[2].clone(), inputs[3].clone()];
+            let s = [ins[0].clone(), ins[1].clone(), ins[2].clone(), ins[3].clone()];
+            let mut y = run_cpu(Prim::GatherGgufMatmul(fmt), node, &i, &s)?;
+            let (idx, b_arr) = (&inputs[1], &inputs[4]);
+            let (ib, bb) = (bits_of(&ins[1], idx)?, bits_of(&ins[4], b_arr)?);
+            let (e_count, n) = (inputs[2].shape()[0], node.shape()[2]);
+            let rows = inputs[0].shape()[0] * inputs[0].shape()[1];
+            for r in 0..rows {
+                let e = ib[idx.offset() + r] as usize;
+                if e >= e_count {
+                    continue;
+                }
+                for c in 0..n {
+                    let v = odt.load(y[r * n + c]);
+                    let bv = odt.load(bb[b_arr.offset() + e * n + c]);
+                    y[r * n + c] = odt.store(reference::ops::add(v, bv));
+                }
+            }
+            Ok(y)
+        }
         Prim::GatherMatmulDw { e } => {
             let (x, idx, g) = (&inputs[0], &inputs[1], &inputs[2]);
             let (xb, ib, gb) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?, bits_of(&ins[2], g)?);

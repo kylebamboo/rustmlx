@@ -1,7 +1,7 @@
 // Tier T1 bucketed coalesced K-parallel MoE GGUF QMV (`ExecMode::Fast`, sparse batches
 // `FAST_GATHER_BUCKET_MIN_ROWS <= rows <= E * 4`, e.g. Qwen4-35B `B = 4` MTP `M_tot = 16`):
-//   - `t1_moe_gguf_bucket_qmv_<fmt>_<dt>`: single bucketed expert matvec (`down_proj`)
-//   - `t1_moe_gguf_bucket_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1)`
+//   - `t1_moe_gguf_bucket_qmv_<fmt>_<dt>`: single bucketed expert matvec (`down_proj`, optional expert bias when `aux==1`)
+//   - `t1_moe_gguf_bucket_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1) | biased swiglu_oai (aux==2)`
 // Consumes `moe_bucket` (`sc` in buffer(7)), streaming each active expert's quantized weights ONCE
 // across up to 4 rows per chunk (`BN = 8`, 4 SGs, `NR = 2`, 0 SRAM, 0 barriers, 0 stack spills).
 // Grid: indirect `{ceil(N / 8), n_active_items, 1}`, 128 threads.
@@ -29,11 +29,16 @@ static inline float4 t1_moe_load4(
         t1_to_f32(X[x_row + long(ko + 3u) * x_cs]));
 }
 
+static inline float t1_moe_add_bias(float s, float b, bool has_bias) {
+    return has_bias ? (s + b) : s;
+}
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv(
     device const T*               X     [[buffer(0)]],
     device const uint*            QS    [[buffer(1)]],
     device const uint*            MT    [[buffer(2)]],
+    device const T*               BIAS  [[buffer(3)]],
     device T*                     Y     [[buffer(4)]],
     constant T1MoeGatherParams&   P     [[buffer(5)]],
     device const uint*            sc    [[buffer(7)]],
@@ -71,6 +76,9 @@ template <typename T, typename F>
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
+    const bool has_bias = (P.aux != 0u);
+    const float b0 = has_bias ? t1_to_f32(BIAS[ulong(e) * P.n + n_base]) : 0.0f;
+    const float b1 = (has_bias && has_c1) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
 
     // Stream up to 4 rows per weight pass with zero `xv[16]` arrays (0 stack spills, 1 weight read for M=1..4).
     for (uint m_off = 0u; m_off < len; m_off += 4u) {
@@ -114,8 +122,8 @@ template <typename T, typename F>
             const ulong y0 = ulong(r0_id) * P.n;
             const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(s0);
-                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(s1);
+                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s0, b0, has_bias));
+                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s1, b1, has_bias));
             }
         } else {
             const uint r1_id = rows[m_off + 1u];
@@ -174,28 +182,37 @@ template <typename T, typename F>
             const float s31 = (rem > 3u) ? simd_sum(acc1.w) : 0.0f;
             if (lane == 0u) {
                 const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
-                Y[y0 + n_base] = t1_from_f32<T>(s00);
-                Y[y1 + n_base] = t1_from_f32<T>(s10);
+                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s00, b0, has_bias));
+                Y[y1 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s10, b0, has_bias));
                 if (has_c1) {
-                    Y[y0 + n_base + 1u] = t1_from_f32<T>(s01);
-                    Y[y1 + n_base + 1u] = t1_from_f32<T>(s11);
+                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s01, b1, has_bias));
+                    Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s11, b1, has_bias));
                 }
                 if (rem > 2u) {
                     const ulong y2 = ulong(r2_id) * P.n;
-                    Y[y2 + n_base] = t1_from_f32<T>(s20);
-                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(s21);
+                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s20, b0, has_bias));
+                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s21, b1, has_bias));
                 }
                 if (rem > 3u) {
                     const ulong y3 = ulong(r3_id) * P.n;
-                    Y[y3 + n_base] = t1_from_f32<T>(s30);
-                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(s31);
+                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s30, b0, has_bias));
+                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s31, b1, has_bias));
                 }
             }
         }
     }
 }
 
-static inline float t1_moe_apply_act(float g, float u, uint aux) {
+static inline float t1_moe_apply_act(
+    float g, float u, uint aux, float gb, float ub, float alpha, float limit
+) {
+    if (aux == 2u) {
+        const float x = min(g + gb, limit);
+        const float y = clamp(u + ub, -limit, limit);
+        const float ax = alpha * x;
+        const float glu = (ax < -80.0f) ? 0.0f : (x / (1.0f + fast::exp(-ax)));
+        return glu * (y + 1.0f);
+    }
     float act;
     if (aux != 0u) {
         const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
@@ -208,17 +225,19 @@ static inline float t1_moe_apply_act(float g, float u, uint aux) {
 
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
-    device const T*               X     [[buffer(0)]],
-    device const uint*            G_QS  [[buffer(1)]],
-    device const uint*            G_MT  [[buffer(2)]],
-    device const uint*            U_QS  [[buffer(3)]],
-    device const uint*            U_MT  [[buffer(4)]],
-    device T*                     Y     [[buffer(5)]],
-    constant T1MoeGatherParams&   P     [[buffer(6)]],
-    device const uint*            sc    [[buffer(7)]],
-    uint3                         tg    [[threadgroup_position_in_grid]],
-    uint                          sg_id [[simdgroup_index_in_threadgroup]],
-    uint                          lane  [[thread_index_in_simdgroup]]
+    device const T*               X      [[buffer(0)]],
+    device const uint*            G_QS   [[buffer(1)]],
+    device const uint*            G_MT   [[buffer(2)]],
+    device const uint*            U_QS   [[buffer(3)]],
+    device const uint*            U_MT   [[buffer(4)]],
+    device T*                     Y      [[buffer(5)]],
+    constant T1MoeGatherParams&   P      [[buffer(6)]],
+    device const uint*            sc     [[buffer(7)]],
+    device const T*               G_BIAS [[buffer(8)]],
+    device const T*               U_BIAS [[buffer(9)]],
+    uint3                         tg     [[threadgroup_position_in_grid]],
+    uint                          sg_id  [[simdgroup_index_in_threadgroup]],
+    uint                          lane   [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2u;
     constexpr uint W_PER_SEG = 16u / F::PER;
@@ -250,6 +269,13 @@ template <typename T, typename F>
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
+    const bool is_oai = (P.aux == 2u);
+    const float gb0 = is_oai ? t1_to_f32(G_BIAS[ulong(e) * P.n + n_base]) : 0.0f;
+    const float ub0 = is_oai ? t1_to_f32(U_BIAS[ulong(e) * P.n + n_base]) : 0.0f;
+    const float gb1 = (is_oai && has_c1) ? t1_to_f32(G_BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
+    const float ub1 = (is_oai && has_c1) ? t1_to_f32(U_BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
+    const float oai_alpha = is_oai ? as_type<float>(uint(P.w_ns)) : 0.0f;
+    const float oai_limit = is_oai ? as_type<float>(uint(P.w_ks)) : 0.0f;
 
     for (uint m_off = 0u; m_off < len; m_off += 4u) {
         const uint rem = len - m_off;
@@ -307,8 +333,8 @@ template <typename T, typename F>
             const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
             const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg0, su0, P.aux));
-                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux));
+                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg0, su0, P.aux, gb0, ub0, oai_alpha, oai_limit));
+                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux, gb1, ub1, oai_alpha, oai_limit));
             }
         } else {
             const uint r1_id = rows[m_off + 1u];
@@ -375,21 +401,21 @@ template <typename T, typename F>
             const float sg31 = (rem > 3u) ? simd_sum(g1.w) : 0.0f, su31 = (rem > 3u) ? simd_sum(u1.w) : 0.0f;
             if (lane == 0u) {
                 const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg00, su00, P.aux));
-                Y[y1 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg10, su10, P.aux));
+                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg00, su00, P.aux, gb0, ub0, oai_alpha, oai_limit));
+                Y[y1 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg10, su10, P.aux, gb0, ub0, oai_alpha, oai_limit));
                 if (has_c1) {
-                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg01, su01, P.aux));
-                    Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg11, su11, P.aux));
+                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg01, su01, P.aux, gb1, ub1, oai_alpha, oai_limit));
+                    Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg11, su11, P.aux, gb1, ub1, oai_alpha, oai_limit));
                 }
                 if (rem > 2u) {
                     const ulong y2 = ulong(r2_id) * P.n;
-                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg20, su20, P.aux));
-                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg21, su21, P.aux));
+                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg20, su20, P.aux, gb0, ub0, oai_alpha, oai_limit));
+                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg21, su21, P.aux, gb1, ub1, oai_alpha, oai_limit));
                 }
                 if (rem > 3u) {
                     const ulong y3 = ulong(r3_id) * P.n;
-                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg30, su30, P.aux));
-                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg31, su31, P.aux));
+                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg30, su30, P.aux, gb0, ub0, oai_alpha, oai_limit));
+                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg31, su31, P.aux, gb1, ub1, oai_alpha, oai_limit));
                 }
             }
         }
@@ -399,13 +425,14 @@ template <typename T, typename F>
 #define RX_T1_MOE_BQMV_INST(FTAG, FTYPE, DTAG, DTYPE)                                              \
     template [[host_name("t1_moe_gguf_bucket_qmv_" #FTAG "_" #DTAG)]]                              \
     [[kernel]] void t1_moe_gguf_bucket_qmv<DTYPE, FTYPE>(                                          \
-        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
-        constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);                       \
+        device const DTYPE*, device const uint*, device const uint*, device const DTYPE*,          \
+        device DTYPE*, constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);        \
     template [[host_name("t1_moe_gguf_bucket_qmv_act_" #FTAG "_" #DTAG)]]                          \
     [[kernel]] void t1_moe_gguf_bucket_qmv_act<DTYPE, FTYPE>(                                      \
         device const DTYPE*, device const uint*, device const uint*,                               \
         device const uint*, device const uint*, device DTYPE*,                                     \
-        constant T1MoeGatherParams&, device const uint*, uint3, uint, uint);
+        constant T1MoeGatherParams&, device const uint*,                                           \
+        device const DTYPE*, device const DTYPE*, uint3, uint, uint);
 
 #define RX_T1_MOE_BQMV_FMT(FTAG, FTYPE)                                                            \
     RX_T1_MOE_BQMV_INST(FTAG, FTYPE, f32, float)                                                   \

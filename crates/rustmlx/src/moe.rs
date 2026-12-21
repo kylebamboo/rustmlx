@@ -116,6 +116,8 @@ pub(crate) fn bucket_spec(
             | Prim::GatherGgufMatmul(_)
             | Prim::FastGatherGgufMatmul(_)
             | Prim::FastGatherGgufAct { .. }
+            | Prim::FastGatherGgufSwiGluOai { .. }
+            | Prim::FastGatherGgufMatmulBias(_)
             | Prim::GatherGgufMatmulT(_)
     );
     if !is_gather {
@@ -134,14 +136,23 @@ pub(crate) fn bucket_spec(
             Prim::FastGatherGgufMatmul(fmt) => {
                 fast_bucket && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
             }
-            Prim::FastGatherGgufAct { fmt, .. } => {
+            Prim::FastGatherGgufAct { fmt, .. }
+            | Prim::FastGatherGgufSwiGluOai { fmt, .. }
+            | Prim::FastGatherGgufMatmulBias(fmt) => {
                 fast_bucket
                     && k.is_multiple_of(32)
                     && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
             }
             _ => false,
         };
-    if !is_fast_bucketed && matches!(prim, Prim::FastGatherGgufAct { .. }) {
+    if !is_fast_bucketed
+        && matches!(
+            prim,
+            Prim::FastGatherGgufAct { .. }
+                | Prim::FastGatherGgufSwiGluOai { .. }
+                | Prim::FastGatherGgufMatmulBias(_)
+        )
+    {
         return Ok(None);
     }
     if !is_fast_bucketed
@@ -169,7 +180,12 @@ pub(crate) fn bucket_spec(
     {
         return Ok(None);
     }
-    let is_fast_act = matches!(prim, Prim::FastGatherGgufAct { .. });
+    let is_fast_act = matches!(
+        prim,
+        Prim::FastGatherGgufAct { .. }
+            | Prim::FastGatherGgufSwiGluOai { .. }
+            | Prim::FastGatherGgufMatmulBias(_)
+    );
     let small = is_fast_act || rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
     let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
     let max_items = rows.div_ceil(bm) + e + 1;
@@ -437,6 +453,93 @@ impl Array {
             Prim::GatherGgufGeglu(gate.format())
         };
         Array::op(prim, self.dtype(), shape, self.device(), ins)
+    }
+
+    /// Tier T1 fast fused `swiglu_oai(gather_gguf(gate) + gate_bias, gather_gguf(up) + up_bias)`
+    /// for gpt-oss decode (`rows <= E * 4`, `k % 32 == 0`, supported T1 GGUF format). Falls back
+    /// cleanly to the separate Fast matmuls + expert bias + `swiglu_oai` on prefill or ineligible shapes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fast_gather_gguf_swiglu_oai(
+        &self,
+        idx: &Array,
+        gate: &GgufWeight,
+        up: &GgufWeight,
+        gate_bias: &Array,
+        up_bias: &Array,
+        alpha: f32,
+        limit: f32,
+    ) -> Result<Array> {
+        let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
+        let (ui, _) = self.gguf_gather_inputs(idx, up)?;
+        let (e, n, k) = (gate.shape()[0], shape[2], self.shape()[2]);
+        for (name, b) in [("gate_bias", gate_bias), ("up_bias", up_bias)] {
+            if b.shape() != [e, n] || !b.dtype().is_float() || b.device() != self.device() {
+                return Err(invalid(format!(
+                    "fast_gather_gguf_swiglu_oai: {name} {:?} {:?} on {:?} must be float [{e}, {n}] on {:?}",
+                    b.shape(),
+                    b.dtype(),
+                    b.device(),
+                    self.device()
+                )));
+            }
+        }
+        let rows = shape[0] * shape[1];
+        let can_fuse = self.device() == crate::Device::Gpu
+            && crate::eval::fast_norm::fast_fusion_caps().0
+            && fusable_experts(gate, up)
+            && crate::eval::fast_quant::supports_t1_fused_gguf(gate.format())
+            && k.is_multiple_of(32)
+            && rows <= e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT);
+        if !can_fuse {
+            let g = crate::gpt_oss::add_expert_bias(&self.try_fast_gather_gguf_matmul(idx, gate)?, gate_bias, idx)?;
+            let u = crate::gpt_oss::add_expert_bias(&self.try_fast_gather_gguf_matmul(idx, up)?, up_bias, idx)?;
+            return crate::gpt_oss::swiglu_oai(&g, &u, alpha, limit);
+        }
+        let gb = gate_bias.try_astype(self.dtype())?.try_contiguous()?;
+        let ub = up_bias.try_astype(self.dtype())?.try_contiguous()?;
+        let mut ins: Vec<Array> = gi.into_iter().chain(ui.into_iter().skip(2)).collect();
+        ins.push(gb);
+        ins.push(ub);
+        Array::op(
+            Prim::FastGatherGgufSwiGluOai {
+                fmt: gate.format(),
+                alpha_bits: alpha.to_bits(),
+                limit_bits: limit.to_bits(),
+            },
+            self.dtype(),
+            shape,
+            self.device(),
+            ins,
+        )
+    }
+
+    /// Tier T1 fast fused `gather_gguf_matmul(w) + bias[idx]` for gpt-oss decode (`down_proj` +
+    /// `down_bias`, `rows <= E * 4`, `k % 32 == 0`, supported T1 GGUF format). Falls back cleanly
+    /// to `try_fast_gather_gguf_matmul` + `add_expert_bias` on prefill or ineligible shapes.
+    pub fn try_fast_gather_gguf_matmul_bias(&self, idx: &Array, w: &GgufWeight, bias: &Array) -> Result<Array> {
+        let (mut ins, shape) = self.gguf_gather_inputs(idx, w)?;
+        let (e, n, k) = (w.shape()[0], shape[2], self.shape()[2]);
+        if bias.shape() != [e, n] || !bias.dtype().is_float() || bias.device() != self.device() {
+            return Err(invalid(format!(
+                "fast_gather_gguf_matmul_bias: bias {:?} {:?} on {:?} must be float [{e}, {n}] on {:?}",
+                bias.shape(),
+                bias.dtype(),
+                bias.device(),
+                self.device()
+            )));
+        }
+        let rows = shape[0] * shape[1];
+        let can_fuse = self.device() == crate::Device::Gpu
+            && crate::eval::fast_norm::fast_fusion_caps().0
+            && crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
+            && k.is_multiple_of(32)
+            && rows <= e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT);
+        if !can_fuse {
+            let y = self.try_fast_gather_gguf_matmul(idx, w)?;
+            return crate::gpt_oss::add_expert_bias(&y, bias, idx);
+        }
+        ins.push(bias.try_astype(self.dtype())?.try_contiguous()?);
+        Array::op(Prim::FastGatherGgufMatmulBias(w.format()), self.dtype(), shape, self.device(), ins)
     }
 
     /// The inputs [x, idx, qs, meta] and output shape [T, slots, N] of a GGUF gathered matmul.
