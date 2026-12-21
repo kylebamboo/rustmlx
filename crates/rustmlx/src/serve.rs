@@ -27,6 +27,7 @@ pub mod encoder;
 pub use encoder::{EncoderLimits, refuse_decoder_options, serve_encoder_with_limits, serve_encoder_with_listener};
 pub mod engine;
 pub mod http;
+pub mod ingress;
 mod loader;
 pub mod media;
 pub mod logprobs;
@@ -65,10 +66,11 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use chat::{ChatRenderConfig, json_quote};
 use engine::{SharedScheduler, run_engine_loop};
-use watcher::ConnQueue;
-use http::{HttpRequest, read_request, write_cors_preflight, write_error, write_json};
+use http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
+use ingress::{IngressHandler, IngressSizing, IngressSpec, Lane};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 /// Configuration for [`serve_with_listener`] / [`serve_blocking`].
 #[derive(Clone, Debug)]
@@ -105,6 +107,10 @@ pub struct ServeConfig {
     pub lora: Vec<LoraSpec>,
     /// Load every `lora` adapter with global scale 0 (`--lora-init-without-apply`).
     pub lora_init_without_apply: bool,
+    /// Per-model bounded scheduler queue depth (`0` = unbounded scheduler queue; default `64`).
+    pub max_queue_depth: usize,
+    /// Optional override for the whole-request HTTP read deadline (headers + body).
+    pub request_read_timeout: Option<Duration>,
 }
 
 impl Default for ServeConfig {
@@ -131,6 +137,8 @@ impl Default for ServeConfig {
             persist: PersistConfig::default(),
             lora: Vec::new(),
             lora_init_without_apply: false,
+            max_queue_depth: 64,
+            request_read_timeout: None,
         }
     }
 }
@@ -172,7 +180,7 @@ impl ShutdownHandle {
 
     pub fn shutdown(&self) {
         self.sched.signal_shutdown();
-        let _ = TcpStream::connect(self.addr);
+        ingress::wake_listener(self.addr);
     }
 }
 
@@ -259,10 +267,16 @@ pub fn serve_with_listener_spec(
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("--slot-save-path {}: {e}", dir.display())))?;
     }
     sched.set_persist(cfg.persist.clone());
+    sched.set_max_queue_depth(cfg.max_queue_depth);
 
-    let max_conns = (cfg.slots.saturating_mul(64)).max(1024);
-    let http_workers = cfg.slots.saturating_mul(4).clamp(8, 32);
-    let conn_q = ConnQueue::new(max_conns);
+    let sizing = IngressSizing::for_single_model(cfg.slots, cfg.max_queue_depth);
+    let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
+    let spec = IngressSpec {
+        sizing,
+        write_timeout: Duration::from_secs(30),
+        ingress_full_error: (429, "rate_limit_error", "too many concurrent HTTP connections"),
+    };
+    let ingress_handler = SingleModelIngress { sched: &sched, tok, read_timeout };
     let prefill_chunk = cfg.prefill_chunk;
     let mut kv_cfg = cfg.kv_config;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
@@ -272,42 +286,7 @@ pub fn serve_with_listener_spec(
             let sched_watch = Arc::clone(&sched);
             scope.spawn(move || watcher.run_loop(|| sched_watch.is_shutdown()));
         }
-        for _ in 0..http_workers {
-            let q = Arc::clone(&conn_q);
-            let st_sched = Arc::clone(&sched);
-            scope.spawn(move || {
-                while let Some(mut stream) = q.pop() {
-                    handle_connection(&mut stream, &st_sched, tok);
-                }
-            });
-        }
-        let sched_accept = Arc::clone(&sched);
-        let q_accept = Arc::clone(&conn_q);
-        let _ = listener.set_nonblocking(true);
-        scope.spawn(move || {
-            while !sched_accept.is_shutdown() {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-                        if let Err(mut full_stream) = q_accept.try_push(stream)
-                            && !sched_accept.is_shutdown()
-                        {
-                            let _ = full_stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
-                            let _ = write_error(&mut full_stream, 503, "server_busy", "too many concurrent HTTP connections");
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                }
-            }
-            q_accept.close();
-        });
+        let queues = ingress::spawn_dual_lane(scope, listener, spec, &ingress_handler);
 
         if let Some(tx) = on_ready {
             let _ = tx.send(handle.clone());
@@ -318,11 +297,48 @@ pub fn serve_with_listener_spec(
             model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k, draft, cfg.spec,
         );
         sched.signal_shutdown();
-        conn_q.close();
-        let _ = TcpStream::connect(addr);
+        queues.close();
+        ingress::wake_listener(addr);
         res
     });
     Ok((handle, engine_res))
+}
+
+struct SingleModelIngress<'a> {
+    sched: &'a Arc<SharedScheduler>,
+    tok: &'a Tokenizer,
+    read_timeout: Duration,
+}
+
+impl IngressHandler for SingleModelIngress<'_> {
+    fn is_shutdown(&self) -> bool {
+        self.sched.is_shutdown()
+    }
+
+    fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    fn check_auth(&self, req: &HttpRequest) -> bool {
+        check_auth(req, self.sched.api_key.as_deref())
+    }
+
+    fn classify(&self, method: &str, path: &str) -> Lane {
+        ingress::classify_decoder_lane(method, path)
+    }
+
+    fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) {
+        handle_control_request(stream, &req, self.sched, self.tok);
+    }
+
+    fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) {
+        handle_generation_request(stream, &req, self.sched, self.tok);
+    }
+
+    fn on_generation_full(&self, stream: &mut TcpStream, req: &HttpRequest) {
+        self.sched.metrics.inc_rejected_429();
+        ingress::write_lane_full_429(stream, &req.path, "server generation queue is full");
+    }
 }
 
 fn check_auth(req: &HttpRequest, expected: Option<&str>) -> bool {
@@ -340,29 +356,7 @@ fn check_auth(req: &HttpRequest, expected: Option<&str>) -> bool {
     false
 }
 
-fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
-    let req = match read_request(stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(Error::InvalidArgument(msg)) if msg.contains("32 MiB") => {
-            let _ = write_error(stream, 413, "invalid_request_error", &msg);
-            return;
-        }
-        Err(e) => {
-            let _ = write_error(stream, 400, "invalid_request_error", &e.to_string());
-            return;
-        }
-    };
-
-    if req.method == "OPTIONS" {
-        let _ = write_cors_preflight(stream);
-        return;
-    }
-    if !check_auth(&req, sched.api_key.as_deref()) {
-        let _ = write_error(stream, 401, "authentication_error", "invalid or missing Bearer API key");
-        return;
-    }
-
+fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health" | "/v1/health") => {
             let _ = write_json(stream, 200, "{\"status\":\"ok\"}");
@@ -401,59 +395,29 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
             let body = format!("[{}]", items.join(","));
             let _ = write_json(stream, 200, &body);
         }
-        ("GET" | "POST", "/lora-adapters" | "/v1/lora-adapters") => lora_set::handle_lora_adapters(stream, &req, sched),
-        ("POST", "/v1/embeddings" | "/embeddings") => {
-            if let Err((code, kind, msg)) = embed::handle_embeddings(stream, &req, sched, tok) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/rerank" | "/rerank") => {
-            if let Err((code, kind, msg)) = embed::handle_rerank(stream, &req, sched, tok) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/messages" | "/messages") => {
-            if let Err((code, kind, msg)) = anthropic::handle_messages(stream, &req, sched, tok) {
-                anthropic::write_anthropic_error(stream, code, kind, &msg);
-            }
-        }
+        ("GET" | "POST", "/lora-adapters" | "/v1/lora-adapters") => lora_set::handle_lora_adapters(stream, req, sched),
         ("POST", "/v1/messages/count_tokens" | "/messages/count_tokens") => {
-            if let Err((code, kind, msg)) = anthropic::handle_count_tokens(stream, &req, sched, tok) {
+            if let Err((code, kind, msg)) = anthropic::handle_count_tokens(stream, req, sched, tok) {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/chat/completions" | "/chat/completions") => {
-            if let Err((code, kind, msg)) = openai::handle_chat_completions(stream, &req, sched, tok) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/responses" | "/responses") => {
-            if let Err((code, kind, msg)) = responses::handle_responses(stream, &req, sched, tok) {
-                let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/responses/input_tokens" | "/responses/input_tokens") => {
-            if let Err((code, kind, msg)) = responses::handle_input_tokens(stream, &req, sched, tok) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/completions" | "/completions" | "/completion") => {
-            if let Err((code, kind, msg)) = openai::handle_raw_completions(stream, &req, sched, tok) {
+            if let Err((code, kind, msg)) = responses::handle_input_tokens(stream, req, sched, tok) {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/tokenize") => {
-            if let Err((code, kind, msg)) = tokenize::handle_tokenize(stream, &req, tok) {
+            if let Err((code, kind, msg)) = tokenize::handle_tokenize(stream, req, tok) {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/detokenize") => {
-            if let Err((code, kind, msg)) = tokenize::handle_detokenize(stream, &req, tok) {
+            if let Err((code, kind, msg)) = tokenize::handle_detokenize(stream, req, tok) {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/apply-template") => {
-            if let Err((code, kind, msg)) = tokenize::handle_apply_template(stream, &req, sched, tok) {
+            if let Err((code, kind, msg)) = tokenize::handle_apply_template(stream, req, sched, tok) {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
@@ -461,28 +425,8 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
         ("GET", "/api/version") => ollama::handle_version(stream),
         ("GET", "/api/tags") => ollama::handle_tags(stream, sched),
         ("GET", "/api/ps") => ollama::handle_ps(stream, sched),
-        ("POST", "/api/chat") => {
-            if let Err((code, msg)) = ollama::handle_chat(stream, &req, sched, tok) {
-                ollama::write_ollama_error(stream, code, &msg);
-            }
-        }
-        ("POST", "/api/generate") => {
-            if let Err((code, msg)) = ollama::handle_generate(stream, &req, sched, tok) {
-                ollama::write_ollama_error(stream, code, &msg);
-            }
-        }
-        ("POST", "/api/embed") => {
-            if let Err((code, msg)) = ollama::handle_embed(stream, &req, sched, tok, false) {
-                ollama::write_ollama_error(stream, code, &msg);
-            }
-        }
-        ("POST", "/api/embeddings") => {
-            if let Err((code, msg)) = ollama::handle_embed(stream, &req, sched, tok, true) {
-                ollama::write_ollama_error(stream, code, &msg);
-            }
-        }
         ("POST", p) if p.starts_with("/slots/") => {
-            if let Err((code, kind, msg)) = slot_store::handle_slot_action(stream, &req, sched, &p["/slots/".len()..]) {
+            if let Err((code, kind, msg)) = slot_store::handle_slot_action(stream, req, sched, &p["/slots/".len()..]) {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
@@ -491,6 +435,64 @@ fn handle_connection(stream: &mut TcpStream, sched: &Arc<SharedScheduler>, tok: 
         }
         _ => {
             let _ = write_error(stream, 405, "invalid_request_error", &format!("unsupported method {}", req.method));
+        }
+    }
+}
+
+fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/embeddings" | "/embeddings") => {
+            if let Err((code, kind, msg)) = embed::handle_embeddings(stream, req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/rerank" | "/rerank") => {
+            if let Err((code, kind, msg)) = embed::handle_rerank(stream, req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/messages" | "/messages") => {
+            if let Err((code, kind, msg)) = anthropic::handle_messages(stream, req, sched, tok) {
+                anthropic::write_anthropic_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/chat/completions" | "/chat/completions") => {
+            if let Err((code, kind, msg)) = openai::handle_chat_completions(stream, req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/responses" | "/responses") => {
+            if let Err((code, kind, msg)) = responses::handle_responses(stream, req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/completions" | "/completions" | "/completion") => {
+            if let Err((code, kind, msg)) = openai::handle_raw_completions(stream, req, sched, tok) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/api/chat") => {
+            if let Err((code, msg)) = ollama::handle_chat(stream, req, sched, tok) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/generate") => {
+            if let Err((code, msg)) = ollama::handle_generate(stream, req, sched, tok) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/embed") => {
+            if let Err((code, msg)) = ollama::handle_embed(stream, req, sched, tok, false) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        ("POST", "/api/embeddings") => {
+            if let Err((code, msg)) = ollama::handle_embed(stream, req, sched, tok, true) {
+                ollama::write_ollama_error(stream, code, &msg);
+            }
+        }
+        _ => {
+            let _ = write_error(stream, 404, "not_found_error", &format!("unknown endpoint {}", req.path));
         }
     }
 }

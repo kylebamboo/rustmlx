@@ -39,6 +39,7 @@ impl ModelEntryConfig {
     pub fn from_serve(alias: impl Into<String>, path: Option<PathBuf>, mut serve: ServeConfig) -> Self {
         let alias = alias.into();
         serve.alias = alias.clone();
+        let max_queue_depth = serve.max_queue_depth;
         ModelEntryConfig {
             alias,
             path,
@@ -47,7 +48,7 @@ impl ModelEntryConfig {
             image_tokens: (None, None),
             serve,
             weight: 1,
-            max_queue_depth: 64,
+            max_queue_depth,
             pinned: false,
             preload: true,
             auto_load: None,

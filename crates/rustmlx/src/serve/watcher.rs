@@ -5,65 +5,11 @@
 //! `stream: false` GPU jobs immediately instead of burning full `max_tokens`.
 
 use kernels::metal::sys::{PollEvent, Poller};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Bounded FIFO connection queue feeding a fixed HTTP worker pool (replaces unbounded
-/// thread-per-connection spawning while preserving `max_conns` backpressure).
-pub(crate) struct ConnQueue {
-    cap: usize,
-    inner: Mutex<(VecDeque<TcpStream>, bool)>,
-    cv: Condvar,
-}
-
-impl ConnQueue {
-    pub(crate) fn new(cap: usize) -> Arc<Self> {
-        Arc::new(ConnQueue {
-            cap: cap.max(1),
-            inner: Mutex::new((VecDeque::with_capacity(cap.min(256)), false)),
-            cv: Condvar::new(),
-        })
-    }
-
-    /// Enqueue `stream` if capacity permits; returns `Err(stream)` when full or closed.
-    pub(crate) fn try_push(&self, stream: TcpStream) -> std::result::Result<(), TcpStream> {
-        let Ok(mut g) = self.inner.lock() else {
-            return Err(stream);
-        };
-        if g.1 || g.0.len() >= self.cap {
-            return Err(stream);
-        }
-        g.0.push_back(stream);
-        self.cv.notify_one();
-        Ok(())
-    }
-
-    /// Block until a connection arrives or the queue is closed.
-    pub(crate) fn pop(&self) -> Option<TcpStream> {
-        let mut g = self.inner.lock().ok()?;
-        loop {
-            if g.1 {
-                return None;
-            }
-            if let Some(s) = g.0.pop_front() {
-                return Some(s);
-            }
-            g = self.cv.wait(g).ok()?;
-        }
-    }
-
-    /// Discard queued idle sockets and wake all worker threads so they exit promptly.
-    pub(crate) fn close(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.1 = true;
-            g.0.clear();
-            self.cv.notify_all();
-        }
-    }
-}
+use std::sync::{Arc, Mutex};
 
 /// Shared handle to the `kqueue` disconnect watcher.
 pub(crate) struct DisconnectWatcher {

@@ -172,6 +172,8 @@ pub struct Router {
     coordinator_stopped: AtomicBool,
     /// How long a load waits for the coordinator to attach it (tests shorten it).
     attach_timeout_ms: AtomicU64,
+    /// Whole-request HTTP read deadline in milliseconds (defaults to `DEFAULT_REQUEST_READ_TIMEOUT`).
+    request_read_timeout_ms: AtomicU64,
 }
 
 /// Refuse two entries with one alias: requests select a model by alias, so the second would be
@@ -207,6 +209,9 @@ impl Router {
             step_hook: RwLock::new(None),
             coordinator_stopped: AtomicBool::new(false),
             attach_timeout_ms: AtomicU64::new(u64::try_from(LOAD_WAIT_TIMEOUT.as_millis()).unwrap_or(u64::MAX)),
+            request_read_timeout_ms: AtomicU64::new(
+                u64::try_from(super::http::DEFAULT_REQUEST_READ_TIMEOUT.as_millis()).unwrap_or(30_000),
+            ),
         })
     }
 
@@ -223,6 +228,17 @@ impl Router {
     pub fn set_attach_timeout(&self, timeout: Duration) {
         let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.attach_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Override the whole-request HTTP read deadline (headers + body).
+    #[doc(hidden)]
+    pub fn set_request_read_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.request_read_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn request_read_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_read_timeout_ms.load(Ordering::Relaxed))
     }
 
     pub(super) fn mark_coordinator_stopped(&self) {

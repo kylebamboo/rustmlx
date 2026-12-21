@@ -2,14 +2,93 @@
 
 use crate::{Error, Result};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_LINE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 128;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total deadline covering both HTTP headers and request body.
+pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on each individual socket read timeout so shutdown checks stay responsive.
+const SHUTDOWN_CHECK_SLICE: Duration = Duration::from_millis(100);
+
+/// Classified error from reading an HTTP/1.1 request with a whole-request deadline.
+#[derive(Debug)]
+pub enum ReadRequestError {
+    /// Whole-request read deadline expired before headers + body completed (`408`).
+    Timeout,
+    /// Request body exceeded `MAX_BODY_BYTES` (`413`).
+    PayloadTooLarge(String),
+    /// Malformed HTTP syntax or unexpected peer I/O failure (`400`).
+    BadRequest(String),
+    /// Server shutdown interrupted an idle/partial read; drop the connection silently.
+    Aborted,
+}
+
+impl ReadRequestError {
+    fn into_crate_error(self) -> Error {
+        match self {
+            ReadRequestError::Timeout => Error::Io("HTTP request read timed out".into()),
+            ReadRequestError::PayloadTooLarge(msg) => Error::InvalidArgument(msg),
+            ReadRequestError::BadRequest(msg) => Error::Format(msg),
+            ReadRequestError::Aborted => Error::Io("server is shutting down".into()),
+        }
+    }
+}
+
+/// [`Read`] adapter that enforces a single wall-clock `deadline` across every underlying
+/// `TcpStream::read` call (headers + body) while periodically checking `is_shutdown`.
+struct DeadlineReader<'a, F> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+    is_shutdown: F,
+    timed_out: bool,
+    aborted: bool,
+}
+
+impl<F: Fn() -> bool> Read for DeadlineReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if (self.is_shutdown)() {
+                self.aborted = true;
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "server shutting down"));
+            }
+            let Some(rem) = self.deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                self.timed_out = true;
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "request read deadline exceeded"));
+            };
+            let slice = rem.min(SHUTDOWN_CHECK_SLICE).max(Duration::from_millis(1));
+            let _ = self.stream.set_read_timeout(Some(slice));
+            match (&*self.stream).read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    if (self.is_shutdown)() {
+                        self.aborted = true;
+                        return Err(std::io::Error::new(ErrorKind::Interrupted, "server shutting down"));
+                    }
+                    if Instant::now() >= self.deadline {
+                        self.timed_out = true;
+                        return Err(std::io::Error::new(ErrorKind::TimedOut, "request read deadline exceeded"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn classify_io_err<F>(reader: &BufReader<DeadlineReader<'_, F>>, ctx: &str, e: &std::io::Error) -> ReadRequestError {
+    if reader.get_ref().aborted {
+        ReadRequestError::Aborted
+    } else if reader.get_ref().timed_out || matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        ReadRequestError::Timeout
+    } else {
+        ReadRequestError::BadRequest(format!("{ctx}: {e}"))
+    }
+}
 
 /// Parsed HTTP/1.1 request.
 #[derive(Debug)]
@@ -22,10 +101,16 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
-fn read_crlf_line(reader: &mut BufReader<&TcpStream>, max_len: usize) -> Result<Option<String>> {
+fn read_crlf_line<F: Fn() -> bool>(
+    reader: &mut BufReader<DeadlineReader<'_, F>>,
+    max_len: usize,
+) -> std::result::Result<Option<String>, ReadRequestError> {
     let mut buf = Vec::new();
     loop {
-        let available = reader.fill_buf().map_err(|e| Error::Io(format!("http read: {e}")))?;
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) => return Err(classify_io_err(reader, "http read", &e)),
+        };
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
@@ -35,7 +120,7 @@ fn read_crlf_line(reader: &mut BufReader<&TcpStream>, max_len: usize) -> Result<
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if buf.len() + take > max_len {
-                return Err(Error::Format("http header line exceeds 16 KiB limit".into()));
+                return Err(ReadRequestError::BadRequest("http header line exceeds 16 KiB limit".into()));
             }
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
@@ -43,7 +128,7 @@ fn read_crlf_line(reader: &mut BufReader<&TcpStream>, max_len: usize) -> Result<
         }
         let len = available.len();
         if buf.len() + len > max_len {
-            return Err(Error::Format("http header line exceeds 16 KiB limit".into()));
+            return Err(ReadRequestError::BadRequest("http header line exceeds 16 KiB limit".into()));
         }
         buf.extend_from_slice(available);
         reader.consume(len);
@@ -51,64 +136,96 @@ fn read_crlf_line(reader: &mut BufReader<&TcpStream>, max_len: usize) -> Result<
     while matches!(buf.last(), Some(b'\r' | b'\n')) {
         buf.pop();
     }
-    String::from_utf8(buf).map(Some).map_err(|_| Error::Format("http header is not valid UTF-8".into()))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ReadRequestError::BadRequest("http header is not valid UTF-8".into()))
 }
 
-fn read_chunked_body(reader: &mut BufReader<&TcpStream>) -> Result<Vec<u8>> {
+fn read_chunked_body<F: Fn() -> bool>(
+    reader: &mut BufReader<DeadlineReader<'_, F>>,
+) -> std::result::Result<Vec<u8>, ReadRequestError> {
     let mut out = Vec::new();
     loop {
         let Some(size_line) = read_crlf_line(reader, MAX_HEADER_LINE)? else {
-            return Err(Error::Format("unexpected EOF in chunked request body".into()));
+            return Err(ReadRequestError::BadRequest("unexpected EOF in chunked request body".into()));
         };
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| Error::Format(format!("invalid chunk size {hex_part:?}")))?;
+            .map_err(|_| ReadRequestError::BadRequest(format!("invalid chunk size {hex_part:?}")))?;
         if chunk_len == 0 {
             let mut trailer_count = 0usize;
             loop {
                 let Some(trailer) = read_crlf_line(reader, MAX_HEADER_LINE)? else {
-                    return Err(Error::Format("unexpected EOF in chunked trailers".into()));
+                    return Err(ReadRequestError::BadRequest("unexpected EOF in chunked trailers".into()));
                 };
                 if trailer.is_empty() {
                     break;
                 }
                 trailer_count += 1;
                 if trailer_count > MAX_HEADERS {
-                    return Err(Error::Format("chunked trailers exceed 128-header limit".into()));
+                    return Err(ReadRequestError::BadRequest("chunked trailers exceed 128-header limit".into()));
                 }
             }
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            return Err(Error::InvalidArgument("request body exceeds 32 MiB limit".into()));
+            return Err(ReadRequestError::PayloadTooLarge("request body exceeds 32 MiB limit".into()));
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..]).map_err(|e| Error::Io(format!("chunked body read: {e}")))?;
+        if let Err(e) = reader.read_exact(&mut out[start..]) {
+            return Err(classify_io_err(reader, "chunked body read", &e));
+        }
         match read_crlf_line(reader, MAX_HEADER_LINE)? {
             Some(s) if s.is_empty() => {}
-            _ => return Err(Error::Format("missing CRLF delimiter after chunk payload".into())),
+            _ => return Err(ReadRequestError::BadRequest("missing CRLF delimiter after chunk payload".into())),
         }
     }
     Ok(out)
 }
 
-/// Read one HTTP/1.1 request from `stream`. Returns `Ok(None)` on clean EOF before a request line.
-pub fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
-    let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
-    let mut reader = BufReader::new(stream);
-    let Some(req_line) = read_crlf_line(&mut reader, MAX_HEADER_LINE)? else {
+/// Read one HTTP/1.1 request from `stream` with a total `timeout` spanning headers + body.
+/// Returns `Ok(None)` on clean EOF before a request line.
+pub fn read_request_classified(
+    stream: &TcpStream,
+    timeout: Duration,
+    is_shutdown: impl Fn() -> bool,
+) -> std::result::Result<Option<HttpRequest>, ReadRequestError> {
+    let dr = DeadlineReader {
+        stream,
+        deadline: Instant::now() + timeout,
+        is_shutdown,
+        timed_out: false,
+        aborted: false,
+    };
+    let mut reader = BufReader::new(dr);
+    let res = read_request_inner(&mut reader);
+    let _ = stream.set_read_timeout(None);
+    res
+}
+
+fn read_request_inner<F: Fn() -> bool>(
+    reader: &mut BufReader<DeadlineReader<'_, F>>,
+) -> std::result::Result<Option<HttpRequest>, ReadRequestError> {
+    let Some(req_line) = read_crlf_line(reader, MAX_HEADER_LINE)? else {
         return Ok(None);
     };
     if req_line.is_empty() {
         return Ok(None);
     }
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().ok_or_else(|| Error::Format("missing HTTP method".into()))?.to_ascii_uppercase();
-    let raw_target = parts.next().ok_or_else(|| Error::Format("missing HTTP target".into()))?;
-    let _version = parts.next().ok_or_else(|| Error::Format("missing HTTP version".into()))?;
+    let method = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP method".into()))?
+        .to_ascii_uppercase();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP target".into()))?;
+    let _version = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP version".into()))?;
     if parts.next().is_some() {
-        return Err(Error::Format("malformed HTTP request line".into()));
+        return Err(ReadRequestError::BadRequest("malformed HTTP request line".into()));
     }
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -118,53 +235,82 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
     let mut headers = HashMap::new();
     let mut saw_blank_terminator = false;
     for _ in 0..=MAX_HEADERS {
-        let Some(line) = read_crlf_line(&mut reader, MAX_HEADER_LINE)? else {
-            return Err(Error::Format("unexpected EOF in HTTP headers".into()));
+        let Some(line) = read_crlf_line(reader, MAX_HEADER_LINE)? else {
+            return Err(ReadRequestError::BadRequest("unexpected EOF in HTTP headers".into()));
         };
         if line.is_empty() {
             saw_blank_terminator = true;
             break;
         }
         if headers.len() >= MAX_HEADERS {
-            return Err(Error::Format("HTTP request exceeds 128-header limit".into()));
+            return Err(ReadRequestError::BadRequest("HTTP request exceeds 128-header limit".into()));
         }
         let Some((name, val)) = line.split_once(':') else {
-            return Err(Error::Format(format!("malformed HTTP header {line:?}")));
+            return Err(ReadRequestError::BadRequest(format!("malformed HTTP header {line:?}")));
         };
         let key = name.trim().to_ascii_lowercase();
         let val = val.trim().to_string();
         if (key == "content-length" || key == "transfer-encoding") && headers.contains_key(&key) {
-            return Err(Error::Format(format!("duplicate HTTP {key} header")));
+            return Err(ReadRequestError::BadRequest(format!("duplicate HTTP {key} header")));
         }
         headers.insert(key, val);
     }
     if !saw_blank_terminator {
-        return Err(Error::Format("HTTP request exceeds 128-header limit".into()));
+        return Err(ReadRequestError::BadRequest("HTTP request exceeds 128-header limit".into()));
     }
     if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
-        return Err(Error::Format("conflicting Transfer-Encoding and Content-Length headers".into()));
+        return Err(ReadRequestError::BadRequest("conflicting Transfer-Encoding and Content-Length headers".into()));
     }
 
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(reader)?
     } else if let Some(cl) = headers.get("content-length") {
-        let len: usize = cl.parse().map_err(|_| Error::Format(format!("invalid Content-Length {cl:?}")))?;
+        let len: usize = cl
+            .parse()
+            .map_err(|_| ReadRequestError::BadRequest(format!("invalid Content-Length {cl:?}")))?;
         if len > MAX_BODY_BYTES {
-            return Err(Error::InvalidArgument("request body exceeds 32 MiB limit".into()));
+            return Err(ReadRequestError::PayloadTooLarge("request body exceeds 32 MiB limit".into()));
         }
         let mut buf = vec![0u8; len];
-        if len > 0 {
-            reader.read_exact(&mut buf).map_err(|e| Error::Io(format!("http body read: {e}")))?;
+        if len > 0 && let Err(e) = reader.read_exact(&mut buf) {
+            return Err(classify_io_err(reader, "http body read", &e));
         }
         buf
     } else {
         Vec::new()
     };
-    let _ = stream.set_read_timeout(None);
     Ok(Some(HttpRequest { method, path, query, headers, body }))
+}
+
+/// Read one HTTP/1.1 request from `stream` with [`DEFAULT_REQUEST_READ_TIMEOUT`].
+/// Returns `Ok(None)` on clean EOF before a request line.
+pub fn read_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
+    read_request_with_timeout(stream, DEFAULT_REQUEST_READ_TIMEOUT)
+}
+
+/// Read one HTTP/1.1 request from `stream` with an explicit whole-request `timeout`.
+pub fn read_request_with_timeout(stream: &TcpStream, timeout: Duration) -> Result<Option<HttpRequest>> {
+    read_request_classified(stream, timeout, || false).map_err(ReadRequestError::into_crate_error)
+}
+
+/// Write the appropriate HTTP error response (`408`, `413`, or `400`) for a [`ReadRequestError`].
+pub fn write_read_error(stream: &mut TcpStream, err: &ReadRequestError) {
+    match err {
+        ReadRequestError::Aborted => {}
+        ReadRequestError::Timeout => {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = write_error(stream, 408, "request_timeout", "HTTP request read timed out");
+        }
+        ReadRequestError::PayloadTooLarge(msg) => {
+            let _ = write_error(stream, 413, "invalid_request_error", msg);
+        }
+        ReadRequestError::BadRequest(msg) => {
+            let _ = write_error(stream, 400, "invalid_request_error", msg);
+        }
+    }
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -175,6 +321,7 @@ fn status_reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",

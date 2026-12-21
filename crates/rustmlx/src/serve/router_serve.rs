@@ -22,7 +22,7 @@ impl RouterShutdownHandle {
 
     pub fn shutdown(&self) {
         self.router.signal_shutdown();
-        let _ = TcpStream::connect(self.addr);
+        ingress::wake_listener(self.addr);
     }
 }
 
@@ -113,57 +113,25 @@ fn serve_router_inner(
 ) -> Result<(RouterShutdownHandle, Result<()>)> {
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let handle = RouterShutdownHandle { addr, router: Arc::clone(&router) };
-    let total_slots: usize = router
-        .handles()
-        .iter()
-        .map(|h| h.cfg.serve.slots)
-        .sum::<usize>()
-        .max(2);
-    let max_conns = (total_slots.saturating_mul(64)).max(1024);
-    let http_workers = total_slots.saturating_mul(4).clamp(8, 32);
-    let conn_q = ConnQueue::new(max_conns);
+    let sizing = IngressSizing::for_router(
+        router
+            .handles()
+            .iter()
+            .map(|h| (h.cfg.serve.slots, h.cfg.max_queue_depth)),
+    );
+    let spec = IngressSpec {
+        sizing,
+        write_timeout: Duration::from_secs(30),
+        ingress_full_error: (429, "rate_limit_error", "too many concurrent HTTP connections"),
+    };
+    let ingress_handler = RouterIngress { router: &router };
 
     let engine_res = std::thread::scope(|scope| {
         if let Some(watcher) = router.watcher() {
             let r_watch = Arc::clone(&router);
             scope.spawn(move || watcher.run_loop(|| r_watch.is_shutdown()));
         }
-        for _ in 0..http_workers {
-            let q = Arc::clone(&conn_q);
-            let r_worker = Arc::clone(&router);
-            scope.spawn(move || {
-                while let Some(mut stream) = q.pop() {
-                    handle_router_connection(&mut stream, &r_worker);
-                }
-            });
-        }
-        let r_accept = Arc::clone(&router);
-        let q_accept = Arc::clone(&conn_q);
-        let _ = listener.set_nonblocking(true);
-        scope.spawn(move || {
-            while !r_accept.is_shutdown() {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-                        if let Err(mut full_stream) = q_accept.try_push(stream)
-                            && !r_accept.is_shutdown()
-                        {
-                            let _ = full_stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
-                            let _ = write_error(&mut full_stream, 503, "server_busy", "too many concurrent HTTP connections");
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                }
-            }
-            q_accept.close();
-        });
+        let queues = ingress::spawn_dual_lane(scope, listener, spec, &ingress_handler);
 
         let res = coordinator::run_router_loop(&router, initial, || {
             if let Some(tx) = on_ready {
@@ -171,11 +139,45 @@ fn serve_router_inner(
             }
         });
         router.signal_shutdown();
-        conn_q.close();
-        let _ = TcpStream::connect(addr);
+        queues.close();
+        ingress::wake_listener(addr);
         res
     });
     Ok((handle, engine_res))
+}
+
+struct RouterIngress<'a> {
+    router: &'a Arc<Router>,
+}
+
+impl IngressHandler for RouterIngress<'_> {
+    fn is_shutdown(&self) -> bool {
+        self.router.is_shutdown()
+    }
+
+    fn read_timeout(&self) -> Duration {
+        self.router.request_read_timeout()
+    }
+
+    fn check_auth(&self, req: &HttpRequest) -> bool {
+        check_auth(req, self.router.cfg.api_key.as_deref())
+    }
+
+    fn classify(&self, method: &str, path: &str) -> Lane {
+        ingress::classify_decoder_lane(method, path)
+    }
+
+    fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) {
+        handle_router_control(stream, &req, self.router);
+    }
+
+    fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) {
+        handle_router_generation(stream, &req, self.router);
+    }
+
+    fn on_generation_full(&self, stream: &mut TcpStream, req: &HttpRequest) {
+        ingress::write_lane_full_429(stream, &req.path, "router generation queue is full");
+    }
 }
 
 fn query_model_param(query: &str) -> Option<String> {
@@ -236,38 +238,16 @@ fn resolve_ready_from_query(
     router.acquire_ready(&handle)
 }
 
-fn handle_router_connection(stream: &mut TcpStream, router: &Arc<Router>) {
-    let req = match read_request(stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(Error::InvalidArgument(msg)) if msg.contains("32 MiB") => {
-            let _ = write_error(stream, 413, "invalid_request_error", &msg);
-            return;
-        }
-        Err(e) => {
-            let _ = write_error(stream, 400, "invalid_request_error", &e.to_string());
-            return;
-        }
-    };
-
-    if req.method == "OPTIONS" {
-        let _ = write_cors_preflight(stream);
-        return;
-    }
-    if !check_auth(&req, router.cfg.api_key.as_deref()) {
-        let _ = write_error(stream, 401, "authentication_error", "invalid or missing Bearer API key");
-        return;
-    }
-
+fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc<Router>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health" | "/v1/health") => router.handle_health(stream),
         ("GET", "/v1/models" | "/models") => {
             let body = router.render_v1_models_json();
             let _ = write_json(stream, 200, &body);
         }
-        ("POST", "/models/load" | "/v1/models/load") => router.handle_model_lifecycle(stream, &req, true),
-        ("POST", "/models/unload" | "/v1/models/unload") => router.handle_model_lifecycle(stream, &req, false),
-        ("GET", "/props") => match resolve_ready_from_query(router, &req) {
+        ("POST", "/models/load" | "/v1/models/load") => router.handle_model_lifecycle(stream, req, true),
+        ("POST", "/models/unload" | "/v1/models/unload") => router.handle_model_lifecycle(stream, req, false),
+        ("GET", "/props") => match resolve_ready_from_query(router, req) {
             Ok(lh) => {
                 let mode = match lh.sched.exec_mode {
                     crate::ExecMode::Fast => "fast",
@@ -307,85 +287,43 @@ fn handle_router_connection(stream: &mut TcpStream, router: &Arc<Router>) {
             }
             let _ = write_json(stream, 200, &format!("[{}]", items.join(",")));
         }
-        ("GET" | "POST", "/lora-adapters" | "/v1/lora-adapters") => match resolve_ready_from_query(router, &req) {
-            Ok(lh) => lora_set::handle_lora_adapters(stream, &req, &lh.sched),
+        ("GET" | "POST", "/lora-adapters" | "/v1/lora-adapters") => match resolve_ready_from_query(router, req) {
+            Ok(lh) => lora_set::handle_lora_adapters(stream, req, &lh.sched),
             Err((code, kind, msg)) => {
                 let _ = write_error(stream, code, kind, &msg);
             }
         },
-        ("POST", "/v1/embeddings" | "/embeddings") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| embed::handle_embeddings(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/rerank" | "/rerank") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| embed::handle_rerank(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/messages" | "/messages") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| anthropic::handle_messages(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                anthropic::write_anthropic_error(stream, code, kind, &msg);
-            }
-        }
         ("POST", "/v1/messages/count_tokens" | "/messages/count_tokens") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| anthropic::handle_count_tokens(stream, &req, &lh.sched, &lh.tok));
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| anthropic::handle_count_tokens(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/chat/completions" | "/chat/completions") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| openai::handle_chat_completions(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/responses" | "/responses") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| responses::handle_responses(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/responses/input_tokens" | "/responses/input_tokens") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| responses::handle_input_tokens(stream, &req, &lh.sched, &lh.tok));
-            if let Err((code, kind, msg)) = res {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/v1/completions" | "/completions" | "/completion") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| openai::handle_raw_completions(stream, &req, &lh.sched, &lh.tok));
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| responses::handle_input_tokens(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/tokenize") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| tokenize::handle_tokenize(stream, &req, &lh.tok));
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| tokenize::handle_tokenize(stream, req, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/detokenize") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| tokenize::handle_detokenize(stream, &req, &lh.tok));
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| tokenize::handle_detokenize(stream, req, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/apply-template") => {
-            let res = resolve_ready_from_body(router, &req)
-                .and_then(|lh| tokenize::handle_apply_template(stream, &req, &lh.sched, &lh.tok));
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| tokenize::handle_apply_template(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
@@ -414,41 +352,9 @@ fn handle_router_connection(stream: &mut TcpStream, router: &Arc<Router>) {
         ("GET", "/api/version") => ollama::handle_version(stream),
         ("GET", "/api/tags") => ollama::handle_router_tags(stream, router),
         ("GET", "/api/ps") => ollama::handle_router_ps(stream, router),
-        ("POST", "/api/chat") => match resolve_ready_from_body(router, &req) {
-            Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_chat(stream, &req, &lh.sched, &lh.tok) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                }
-            }
-            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
-        },
-        ("POST", "/api/generate") => match resolve_ready_from_body(router, &req) {
-            Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_generate(stream, &req, &lh.sched, &lh.tok) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                }
-            }
-            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
-        },
-        ("POST", "/api/embed") => match resolve_ready_from_body(router, &req) {
-            Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_embed(stream, &req, &lh.sched, &lh.tok, false) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                }
-            }
-            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
-        },
-        ("POST", "/api/embeddings") => match resolve_ready_from_body(router, &req) {
-            Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_embed(stream, &req, &lh.sched, &lh.tok, true) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                }
-            }
-            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
-        },
         ("POST", p) if p.starts_with("/slots/") => {
-            let res = resolve_ready_from_query(router, &req)
-                .and_then(|lh| slot_store::handle_slot_action(stream, &req, &lh.sched, &p["/slots/".len()..]));
+            let res = resolve_ready_from_query(router, req)
+                .and_then(|lh| slot_store::handle_slot_action(stream, req, &lh.sched, &p["/slots/".len()..]));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
@@ -458,6 +364,88 @@ fn handle_router_connection(stream: &mut TcpStream, router: &Arc<Router>) {
         }
         _ => {
             let _ = write_error(stream, 405, "invalid_request_error", &format!("unsupported method {}", req.method));
+        }
+    }
+}
+
+fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &Arc<Router>) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/embeddings" | "/embeddings") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| embed::handle_embeddings(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/rerank" | "/rerank") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| embed::handle_rerank(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/messages" | "/messages") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| anthropic::handle_messages(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                anthropic::write_anthropic_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/chat/completions" | "/chat/completions") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| openai::handle_chat_completions(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/responses" | "/responses") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| responses::handle_responses(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/v1/completions" | "/completions" | "/completion") => {
+            let res = resolve_ready_from_body(router, req)
+                .and_then(|lh| openai::handle_raw_completions(stream, req, &lh.sched, &lh.tok));
+            if let Err((code, kind, msg)) = res {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/api/chat") => match resolve_ready_from_body(router, req) {
+            Ok(lh) => {
+                if let Err((code, msg)) = ollama::handle_chat(stream, req, &lh.sched, &lh.tok) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                }
+            }
+            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
+        },
+        ("POST", "/api/generate") => match resolve_ready_from_body(router, req) {
+            Ok(lh) => {
+                if let Err((code, msg)) = ollama::handle_generate(stream, req, &lh.sched, &lh.tok) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                }
+            }
+            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
+        },
+        ("POST", "/api/embed") => match resolve_ready_from_body(router, req) {
+            Ok(lh) => {
+                if let Err((code, msg)) = ollama::handle_embed(stream, req, &lh.sched, &lh.tok, false) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                }
+            }
+            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
+        },
+        ("POST", "/api/embeddings") => match resolve_ready_from_body(router, req) {
+            Ok(lh) => {
+                if let Err((code, msg)) = ollama::handle_embed(stream, req, &lh.sched, &lh.tok, true) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                }
+            }
+            Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
+        },
+        _ => {
+            let _ = write_error(stream, 404, "not_found_error", &format!("unknown endpoint {}", req.path));
         }
     }
 }

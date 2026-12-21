@@ -9,8 +9,8 @@
 
 use super::chat::json_quote;
 use super::embed::EmbedEncodingFormat;
-use super::http::{HttpRequest, read_request, write_cors_preflight, write_error, write_json};
-use super::watcher::ConnQueue;
+use super::http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
+use super::ingress::{self, IngressHandler, IngressSizing, IngressSpec, Lane};
 use super::{ServeConfig, check_auth, parse_json_body};
 use crate::bert::Pooling;
 use crate::embed::encode_f32_le_base64;
@@ -21,7 +21,8 @@ use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 type EncoderReply = std::result::Result<Vec<Vec<f32>>, (u16, String)>;
 
@@ -51,14 +52,14 @@ pub struct EncoderLimits {
 }
 
 impl EncoderLimits {
-    /// The defaults for `cfg`: `4 * slots` workers (8 to 32) as the decoder server, 4 queued
+    /// The defaults for `cfg`: `max(4 * slots, 8)` work workers (no 32-worker cap), 4 queued
     /// connections per worker, 2048 inputs / 300k tokens per request (the OpenAI limits), and
     /// 8 GiB of attention scores per forward.
     pub fn for_config(cfg: &ServeConfig) -> EncoderLimits {
-        let http_workers = cfg.slots.saturating_mul(4).clamp(8, 32);
+        let http_workers = cfg.slots.saturating_mul(4).clamp(8, ingress::MAX_GENERATION_WORKERS);
         EncoderLimits {
             http_workers,
-            max_queued_conns: http_workers * 4,
+            max_queued_conns: http_workers.saturating_mul(4),
             max_inputs: 2048,
             max_total_tokens: 300_000,
             attn_bytes_budget: 8 << 30,
@@ -110,6 +111,7 @@ pub fn serve_encoder_with_limits(
     if limits.http_workers == 0 || limits.max_inputs == 0 || limits.max_total_tokens == 0 {
         return Err(Error::InvalidArgument("encoder server limits must be >= 1".into()));
     }
+    let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let ctx = ConnCtx {
         tok,
         alias: cfg.alias.clone(),
@@ -119,47 +121,83 @@ pub fn serve_encoder_with_limits(
         heads: model.num_heads(),
         always_unfused: model.attention_always_unfused(),
     };
+    let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
+    let spec = IngressSpec {
+        sizing: IngressSizing::for_encoder(limits.http_workers, limits.max_queued_conns),
+        write_timeout: Duration::from_secs(60),
+        ingress_full_error: (503, "server_busy", "too many concurrent HTTP connections"),
+    };
     let (job_tx, job_rx) = mpsc::channel::<EncoderJob>();
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| Error::Io(format!("listener set_nonblocking: {e}")))?;
-    let conn_q = ConnQueue::new(limits.max_queued_conns);
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
+    std::thread::scope(|outer| {
+        outer.spawn(move || {
             while let Ok(job) = job_rx.recv() {
                 let res = run_encoder_job(&model, &job, limits.attn_bytes_budget);
                 let _ = job.tx.send(res);
             }
         });
-        for _ in 0..limits.http_workers {
-            let (q, tx, ctx) = (Arc::clone(&conn_q), job_tx.clone(), &ctx);
-            scope.spawn(move || {
-                while let Some(mut stream) = q.pop() {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(60)));
-                    handle_encoder_conn(&mut stream, &tx, ctx);
+        {
+            let handler = EncoderIngress {
+                job_tx: Mutex::new(job_tx),
+                ctx: &ctx,
+                shutdown: &shutdown,
+                read_timeout,
+            };
+            std::thread::scope(|inner| {
+                let queues = ingress::spawn_dual_lane(inner, listener, spec, &handler);
+                while !shutdown.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
+                queues.close();
+                ingress::wake_listener(addr);
             });
         }
-        drop(job_tx);
-        while !shutdown.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    if let Err(mut full) = conn_q.try_push(stream) {
-                        let _ = full.set_write_timeout(Some(std::time::Duration::from_millis(250)));
-                        let _ = write_error(&mut full, 503, "server_busy", "too many concurrent HTTP connections");
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-        conn_q.close();
     });
     Ok(())
+}
+
+struct EncoderIngress<'a> {
+    job_tx: Mutex<mpsc::Sender<EncoderJob>>,
+    ctx: &'a ConnCtx,
+    shutdown: &'a AtomicBool,
+    read_timeout: Duration,
+}
+
+impl IngressHandler for EncoderIngress<'_> {
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    fn check_auth(&self, req: &HttpRequest) -> bool {
+        check_auth(req, self.ctx.api_key.as_deref())
+    }
+
+    fn unauth_message(&self) -> &'static str {
+        "invalid or missing API key"
+    }
+
+    fn classify(&self, method: &str, path: &str) -> Lane {
+        ingress::classify_encoder_lane(method, path)
+    }
+
+    fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) {
+        handle_encoder_control(stream, &req, self.ctx);
+    }
+
+    fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) {
+        let Ok(tx) = self.job_tx.lock().map(|g| g.clone()) else {
+            let _ = write_error(stream, 500, "server_error", "encoder queue lock poisoned");
+            return;
+        };
+        handle_encoder_work(stream, &req, &tx, self.ctx);
+    }
+
+    fn on_generation_full(&self, stream: &mut TcpStream, req: &HttpRequest) {
+        ingress::write_lane_full_429(stream, &req.path, "encoder request queue is full");
+    }
 }
 
 /// What every HTTP worker shares.
@@ -262,45 +300,18 @@ fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result
     Ok(())
 }
 
-fn handle_encoder_conn(stream: &mut TcpStream, job_tx: &mpsc::Sender<EncoderJob>, ctx: &ConnCtx) {
-    let (alias, api_key) = (ctx.alias.as_str(), ctx.api_key.as_deref());
-    let req = match read_request(stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(e) => {
-            let _ = write_error(stream, 400, "invalid_request_error", &e.to_string());
-            return;
-        }
-    };
-    if req.method == "OPTIONS" {
-        let _ = write_cors_preflight(stream);
-        return;
-    }
-    if !check_auth(&req, api_key) {
-        let _ = write_error(stream, 401, "authentication_error", "invalid or missing API key");
-        return;
-    }
+fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
-        ("GET", "/health") => {
+        ("GET", "/health" | "/v1/health") => {
             let _ = write_json(stream, 200, "{\"status\":\"ok\"}");
         }
-        ("GET", "/v1/models") => {
-            let m = json_quote(alias);
+        ("GET", "/v1/models" | "/models") => {
+            let m = json_quote(&ctx.alias);
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":{m},\"object\":\"model\",\"owned_by\":\"rustmlx\"}}]}}"
             );
             let _ = write_json(stream, 200, &body);
-        }
-        ("POST", "/v1/embeddings" | "/embeddings") => {
-            if let Err((code, kind, msg)) = handle_openai_embeddings(stream, &req, job_tx, ctx) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
-        }
-        ("POST", "/api/embed") => {
-            if let Err((code, kind, msg)) = handle_ollama_embed(stream, &req, job_tx, ctx) {
-                let _ = write_error(stream, code, kind, &msg);
-            }
         }
         ("POST", "/v1/chat/completions" | "/v1/completions" | "/completion" | "/v1/messages") => {
             let _ = write_error(
@@ -309,6 +320,25 @@ fn handle_encoder_conn(stream: &mut TcpStream, job_tx: &mpsc::Sender<EncoderJob>
                 "invalid_request_error",
                 "loaded model is a bidirectional encoder (use POST /v1/embeddings)",
             );
+        }
+        _ => {
+            let _ = write_error(stream, 404, "not_found", &format!("unknown endpoint {} {path}", req.method));
+        }
+    }
+}
+
+fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc::Sender<EncoderJob>, ctx: &ConnCtx) {
+    let path = req.path.split('?').next().unwrap_or(&req.path);
+    match (req.method.as_str(), path) {
+        ("POST", "/v1/embeddings" | "/embeddings") => {
+            if let Err((code, kind, msg)) = handle_openai_embeddings(stream, req, job_tx, ctx) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
+        ("POST", "/api/embed") => {
+            if let Err((code, kind, msg)) = handle_ollama_embed(stream, req, job_tx, ctx) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
         }
         _ => {
             let _ = write_error(stream, 404, "not_found", &format!("unknown endpoint {} {path}", req.method));
