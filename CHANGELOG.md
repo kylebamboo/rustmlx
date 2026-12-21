@@ -16,6 +16,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Dual-lane blocking HTTP ingress across single-model, multi-model router, and bidirectional encoder servers (`serve/ingress.rs`): a dedicated control lane keeps `/health`, `/metrics`, `/v1/models`, `/slots`, and router lifecycle endpoints responsive behind saturated SSE streams; generation workers size to `total_slots + max_queue_depth` (lifting the 32-worker cap) with endpoint-native `429 Too Many Requests` + `Retry-After: 1` backpressure; blocking `listener.accept()` with loopback-safe shutdown wakeup replaces the 5 ms poll; whole-request `408 Request Timeout` read deadlines guard headers and body.
+- T1 Fast-tier flash prefill support for symmetric `AttnMask::BidirectionalWindow` (`|i - j| <= half_window`, tile-skipping on both sides) across `D ∈ {64, 128, 256, 512}` (`flash_attn_t1.metal`, `flash_attn_wide_t1.metal`), with `ExecMode::Fast` encoder attention routed to it for ModernBERT and EmbeddingGemma (`ExecMode::Exact` stays on the T2 0-ULP path).
 - GGUF quant types `NVFP4` (ggml type 40: UE4M3 scale per 16 weights, E2M1 nibbles; the file's F32 `<name>.scale` tensor
   is folded into the planes at load, `.input_scale` is not needed without activation quantisation), `Q1_0` (41),
   `Q2_0` (42) and `PTQ1_0` (143, ternary, group 128): CPU reference, exact GPU kernels (0 ULP against it and against
@@ -26,8 +28,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Fast-tier gpt-oss MoE decode fuses `gate`/`up` expert biases + clamped `swiglu_oai` (`aux == 2`) and `down` expert bias (`aux == 1`) into `t1_moe_gguf_[bucket_]qmv[_act]` (Exact tier untouched); Inkling 2 decode (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast`.
 - A GGUF file with `prism.hadamard.*` metadata (PrismML's Hadamard-folded weights, whose matmul inputs are rotated) is refused
   at load with `Error::Unsupported`; it used to load as a different, broken model.
+
+### Fixed
+
+- Fixed catastrophic cancellation on massive activations over zero weights in the T1 interleaved `Q4_K`, `Q5_K`, and `Q6_K` decode kernels (`gguf_q4k_t1.metal`, `gguf_q5k_t1.metal`, `gguf_q6k_t1.metal`), reducing max relative error from `1.6e-5..3.2e-5` to `~2.1e-8..2.6e-8` (T2 untouched).
+- Fixed `fast_rel_sink.rs` decode vector-load alignment gate to check `EPT = D / 32` (`2/4/8`-element alignment for `D = 64/128/256`) and row-major `q`/`rt`, and dropped its unnecessary `simdgroup_f16_f32` gate on the `simd_sum`-only decode path.
 
 ## [0.4.0] - 2026-12-20
 
